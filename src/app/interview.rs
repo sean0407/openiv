@@ -862,7 +862,7 @@ fn prepare(ui: &mut Ui, st: &mut State) {
         w::card(ui, |ui| {
             let c = &mut st.consent;
             for (label, tip, on) in [
-                ("They know I use AI", "You told them before this interview, and they said yes.", &mut c.told),
+                ("AI-assisted notes and transcript (they were told)", "Only for key points, the transcript and a summary of the interview. It takes no part in the hiring decision.", &mut c.told),
                 ("Turning their words into text", "Done on this Mac. The text is gone when you close it, unless you save it (last item).", &mut c.transcript),
                 ("Suggestions during the interview", "Your own cards show up when they fit the question.", &mut c.suggestions),
                 ("Sending the text to a cloud AI", "The latest words and your cards go to Claude, which picks your points. Needs suggestions too.", &mut c.cloud),
