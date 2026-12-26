@@ -21,6 +21,7 @@ use crate::interview::import::{self, Organizer, Page};
 use crate::interview::look::{self, Way};
 use crate::interview::coach::Setup;
 use crate::interview::once::Running;
+use crate::interview::past::{self, Past};
 use crate::interview::practice;
 use crate::interview::prefs::Prefs;
 use crate::interview::review::{self, Review};
@@ -70,6 +71,15 @@ pub struct State {
     /// Claude thinks of questions for a practice interview.
     asking: Option<Running<Vec<String>>>,
     review: Option<Running<Review>>,
+    /// The review is in the saved file.
+    review_saved: bool,
+    /// Interviews saved on this Mac, and how many can't be read.
+    past: (Vec<(std::path::PathBuf, Past)>, usize),
+    /// They are shown: all, or one.
+    looking: Option<Option<usize>>,
+    /// Delete was clicked once.
+    deleting: bool,
+    past_problem: Option<String>,
     /// What Claude reads on the screen.
     way: Option<Way>,
     /// An area is being marked.
@@ -182,6 +192,11 @@ impl State {
             leaving: false,
             asking: None,
             review: None,
+            review_saved: false,
+            past: past::list(&past::dir()),
+            looking: None,
+            deleting: false,
+            past_problem: None,
             way: None,
             marking: None,
         }
@@ -281,8 +296,28 @@ impl State {
         }
         let source = Source::Practice(questions, aloud);
         let mic = self.mic(&source);
+        let denied = mic.is_none() && aloud;
         let cards = self.cards.clone();
         self.live = Some(Interview::start(Agreed::practice(), source, Plan { cards, job: self.job.clone(), lang: self.lang, mic }, Arc::new(super::wake)));
+        if denied && let Some(l) = &self.live {
+            l.log().mine.problem = Some(NO_MIC.into());
+        }
+    }
+
+    /// Saved ones, for the window's self-test.
+    pub fn past_for_test(&mut self, one: Option<usize>) {
+        for p in past::samples() {
+            past::save(&past::new_path(&past::dir()), &p).expect("saved");
+        }
+        self.refresh();
+        self.looking = Some(one);
+    }
+
+    /// Delete a saved interview, or all of them.
+    fn delete(&mut self, one: Option<&std::path::Path>) {
+        let r = one.map_or_else(|| past::remove_all(&past::dir()), past::remove);
+        self.past_problem = r.err().map(|e| format!("{e:#}"));
+        (self.past, self.deleting) = (past::list(&past::dir()), false);
     }
 
     /// For the window's self-test.
@@ -314,6 +349,7 @@ impl State {
     pub fn refresh(&mut self) {
         self.book = Book::load(&Book::path()).ok();
         self.has_key = KEY.exists();
+        self.past = past::list(&past::dir());
     }
 
     /// Change the limit or the model.
@@ -325,6 +361,7 @@ impl State {
     fn again(&mut self) {
         self.live = None;
         (self.marking, self.asking, self.review) = (None, None, None);
+        (self.review_saved, self.looking, self.deleting, self.past_problem) = (false, None, false, None);
         self.key.clear();
         self.refresh();
         self.consent = Consent::default();
@@ -379,6 +416,12 @@ pub fn window(ui: &mut Ui, st: &mut State) {
                             st.leaving = false;
                         }
                     }
+                    None if st.looking.is_some() => {
+                        if ui.button(t("Back")).clicked() {
+                            st.looking = st.looking.flatten().map(|_| None);
+                            (st.deleting, st.past_problem) = (false, None);
+                        }
+                    }
                     None => {}
                     Some(Phase::Ended(_)) => {
                         if ui.button(t("New Interview")).on_hover_text(t("Clears this one's text. The next one needs its own consent.")).clicked() {
@@ -401,10 +444,15 @@ pub fn window(ui: &mut Ui, st: &mut State) {
     if log.as_ref().is_some_and(|l| l.phase != Phase::Listening) {
         st.marking = None;
     }
+    // A practice that was being thought of doesn't begin behind another page.
+    if log.is_some() || st.import.is_some() || st.looking.is_some() {
+        st.asking = None;
+    }
     match &log {
         _ if st.marking.is_some() => marking(ui, st),
         Some(log) => running(ui, st, log),
         None if st.import.is_some() => importing(ui, st),
+        None if st.looking.is_some() => saved(ui, st),
         None => prepare(ui, st),
     }
 }
@@ -477,7 +525,7 @@ fn practicing(ui: &mut Ui, st: &mut State) {
             ui.label(RichText::new(t("Claude is thinking of questions…")).size(SECONDARY + 1.0).color(theme::accent()));
         } else {
             let cost = format!("{:.2}", practice::most(&st.cards, &st.job, st.lang) + 0.005);
-            w::hint(ui, &tf("Claude thinks of {} questions, this Mac says them aloud, and you answer. No one else hears it. The questions cost at most US${}.", &[&practice::QUESTIONS.to_string(), &cost]));
+            w::hint(ui, &tf("Claude thinks of {} questions, this Mac says them aloud, and you answer. The questions cost at most US${}; suggestions while you practice cost what they do in an interview.", &[&practice::QUESTIONS.to_string(), &cost]));
         }
         if !st.has_key {
             w::hint(ui, "Needs a Claude API key.");
@@ -486,6 +534,149 @@ fn practicing(ui: &mut Ui, st: &mut State) {
             ui.add(Label::new(RichText::new(e).size(SECONDARY + 1.0).color(ORANGE)).wrap());
         }
     });
+}
+
+/// Deleting can't be undone: a second click.
+fn delete_button(ui: &mut Ui, sure: &mut bool, text: &str, really: &str) -> bool {
+    let b = ui.button(if *sure { RichText::new(t(really)).color(ORANGE) } else { t(text).into() });
+    let yes = b.clicked() && *sure;
+    if b.clicked() {
+        *sure = !*sure;
+    } else if b.clicked_elsewhere() {
+        *sure = false;
+    }
+    yes
+}
+
+fn past_title(p: &Past) -> String {
+    match (p.title.is_empty(), p.practice) {
+        (true, true) => t("Practice interview").into(),
+        (true, false) => t("Interview").into(),
+        (false, true) => tf("{} (practice)", &[&p.title]),
+        (false, false) => p.title.clone(),
+    }
+}
+
+/// The interviews saved on this Mac, or one of them.
+fn saved(ui: &mut Ui, st: &mut State) {
+    let one = st.looking.flatten().and_then(|i| st.past.0.get(i).cloned());
+    body(ui, ("past", st.looking), |ui| {
+        ui.add_space(14.0);
+        if let Some(e) = &st.past_problem {
+            ui.add(Label::new(RichText::new(tf("It couldn't be deleted: {}", &[e])).size(SECONDARY + 1.0).color(ORANGE)).wrap());
+        }
+        let Some((path, p)) = one else {
+            let mut open = None;
+            for (i, (_, p)) in st.past.0.iter().enumerate() {
+                w::card(ui, |ui| {
+                    ui.add(Label::new(RichText::new(past_title(p)).font(theme::semibold(BODY))).wrap());
+                    ui.allocate_ui_with_layout(vec2(ui.available_width(), 26.0), Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button(t("View")).clicked() {
+                            open = Some(i);
+                        }
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            let text = format!("{} · {}", p.date(), tf("{} min", &[&p.secs.div_ceil(60).to_string()]));
+                            let color = if p.is_old() { ORANGE } else { theme::pal(ui).secondary };
+                            ui.add(Label::new(RichText::new(text).size(SECONDARY + 1.0).color(color)).truncate());
+                        });
+                    });
+                });
+                ui.add_space(8.0);
+            }
+            if open.is_some() {
+                st.looking = Some(open);
+            }
+            if st.past.1 > 0 {
+                w::hint(ui, &tf("{} can't be read. Delete All removes them too.", &[&st.past.1.to_string()]));
+            }
+            if st.past.0.is_empty() && st.past.1 == 0 {
+                w::hint(ui, "Nothing is saved.");
+                return;
+            }
+            let mut sure = st.deleting;
+            if delete_button(ui, &mut sure, "Delete All…", "Delete all for good?") {
+                st.delete(None);
+                return;
+            }
+            st.deleting = sure;
+            return;
+        };
+        ui.add(Label::new(RichText::new(past_title(&p)).font(theme::semibold(BODY + 1.0))).wrap());
+        w::hint(ui, &p.date());
+        ui.add_space(6.0);
+        let mut sure = st.deleting;
+        if delete_button(ui, &mut sure, "Delete…", "Delete for good?") {
+            st.delete(Some(&path));
+            if st.past_problem.is_none() {
+                st.looking = Some(None);
+            }
+            return;
+        }
+        st.deleting = sure;
+        ui.add_space(8.0);
+        if let Some(r) = &p.review {
+            label(ui, "Review");
+            review_items(ui, r);
+        }
+        for l in &p.lines {
+            ui.add_space(4.0);
+            let me = l.who == Who::Me;
+            ui.label(RichText::new(t(if me { "Me" } else { "Them" })).size(SECONDARY).color(if me { theme::accent() } else { theme::pal(ui).secondary }));
+            ui.add(Label::new(RichText::new(&l.text).size(BODY)).wrap().selectable(true));
+        }
+    });
+}
+
+/// Whether the text of the interview that just ended is saved.
+fn kept(ui: &mut Ui, st: &mut State, log: &Log) {
+    let mut now = None;
+    if let Some(e) = &log.not_saved {
+        ui.add(Label::new(RichText::new(tf("The text couldn't be saved: {}", &[e])).size(SECONDARY + 1.0).color(ORANGE)).wrap());
+    }
+    if let Some(path) = &log.saved {
+        w::card(ui, |ui| {
+            w::row(ui, "The text is saved on this Mac", |ui| {
+                let mut sure = st.deleting;
+                if delete_button(ui, &mut sure, "Delete…", "Delete for good?") {
+                    st.delete(Some(path));
+                    now = st.past_problem.is_none().then_some(None);
+                } else {
+                    st.deleting = sure;
+                }
+            });
+        });
+        ui.add_space(10.0);
+    } else if log.practice.is_some() && !log.lines.is_empty() {
+        w::card(ui, |ui| {
+            w::row(ui, "Keep this practice on this Mac", |ui| {
+                if ui.button(t("Save")).clicked() {
+                    let path = past::new_path(&past::dir());
+                    let at = past::now() - log.since.map_or(0, |s| s.elapsed().as_secs() as i64);
+                    now = Some(match past::save(&path, &log.past(past::title(&st.job), at)) {
+                        Ok(()) => Some(path),
+                        Err(e) => {
+                            eprintln!("rec: interview: {e:#}");
+                            None
+                        }
+                    });
+                }
+            });
+        });
+        ui.add_space(10.0);
+    }
+    if let (Some(to), Some(l)) = (now, &st.live) {
+        l.log().saved = to;
+        st.review_saved = false;
+    }
+    // With its review, once that is done.
+    if !st.review_saved
+        && let (Some(path), Some((r, import::State::Done(_)))) = (&log.saved, st.review.as_ref().map(Running::now))
+    {
+        if let Err(e) = past::reviewed(path, &r) {
+            eprintln!("rec: interview: {e:#}");
+        }
+        st.review_saved = true;
+    }
 }
 
 /// Where a practice interview is.
@@ -505,7 +696,9 @@ fn question(ui: &mut Ui, st: &State, p: &practice::Shown) {
             });
         });
         if let Some(q) = p.questions.get(p.at) {
-            ui.add(Label::new(RichText::new(q).size(BODY)).wrap());
+            ScrollArea::vertical().id_salt(("question", p.at)).max_height(88.0).show(ui, |ui| {
+                ui.add(Label::new(RichText::new(q).size(BODY)).wrap());
+            });
         }
     });
 }
@@ -578,6 +771,9 @@ fn review_items(ui: &mut Ui, r: &Review) {
         });
         ui.add_space(8.0);
     }
+    if r.cut {
+        w::hint(ui, "The interview was very long, so its beginning isn't in the review.");
+    }
     if r.dropped > 0 {
         ui.label(RichText::new(tf("{} lines were left out: their numbers or cards don't exist.", &[&r.dropped.to_string()])).size(SECONDARY).color(p.secondary));
     }
@@ -616,15 +812,31 @@ fn prepare(ui: &mut Ui, st: &mut State) {
         });
     body(ui, "prepare", |ui| {
         let mut editing = false;
+        if st.past.0.len() + st.past.1 > 0 {
+            heading(ui, "Past interviews");
+            w::card(ui, |ui| {
+                w::row(ui, &tf("{} saved on this Mac", &[&(st.past.0.len() + st.past.1).to_string()]), |ui| {
+                    if ui.button(t("View")).clicked() {
+                        st.looking = Some(None);
+                    }
+                });
+                let old = st.past.0.iter().filter(|(_, p)| p.is_old()).count();
+                if old > 0 {
+                    let text = tf("{} are more than 30 days old. Delete what you no longer need.", &[&old.to_string()]);
+                    ui.add(Label::new(RichText::new(text).size(SECONDARY + 1.0).color(ORANGE)).wrap());
+                }
+            });
+        }
         heading(ui, "What did they agree to this time?");
         w::card(ui, |ui| {
             let c = &mut st.consent;
             for (label, tip, on) in [
                 ("They know I use AI", "You told them before this interview, and they said yes.", &mut c.told),
-                ("Turning their words into text", "Done on this Mac. The text isn't saved, and is gone when you close it.", &mut c.transcript),
+                ("Turning their words into text", "Done on this Mac. The text is gone when you close it, unless you save it (last item).", &mut c.transcript),
                 ("Suggestions during the interview", "Your own cards show up when they fit the question.", &mut c.suggestions),
                 ("Sending the text to a cloud AI", "The latest words and your cards go to Claude, which picks your points. Needs suggestions too.", &mut c.cloud),
                 ("Reading what they show on the screen", "Pictures of a window or area you choose go to Claude when you press the button. They aren't saved. Needs the cloud AI too.", &mut c.screen),
+                ("Saving the text on this Mac", "For you to read again. Only on this Mac, not in Time Machine, until you delete it.", &mut c.keep),
             ] {
                 w::row(ui, label, |ui| w::switch(ui, on, true)).on_hover_text(t(tip));
                 w::hint(ui, tip);
@@ -982,8 +1194,7 @@ fn ways(ui: &mut Ui, st: &mut State, width: f32) {
 /// What is watched is another thing now.
 fn changed(st: &State) {
     if let Some(l) = &st.live {
-        let on = l.log().look.auto.is_some();
-        l.watch(st.way.clone().filter(|_| on));
+        l.moved(st.way.clone());
     }
 }
 
@@ -1175,6 +1386,7 @@ fn running(ui: &mut Ui, st: &mut State, log: &Log) {
         }
         ui.add_space(14.0);
         if matches!(log.phase, Phase::Ended(_)) {
+            kept(ui, st, log);
             reviewed(ui, st, log);
         }
         let c = &log.coach;
@@ -1348,7 +1560,7 @@ mod tests {
         st.for_test(vec![]);
         st.start(Source::File("/none".into()));
         assert!(st.live.is_none(), "not without consent");
-        st.consent = Consent { told: true, transcript: true, suggestions: true, cloud: false, screen: false };
+        st.consent = Consent { told: true, transcript: true, suggestions: true, cloud: false, screen: false, keep: false };
         st.start(Source::File("/none".into()));
         assert!(st.open(), "an update waits");
         st.closed();

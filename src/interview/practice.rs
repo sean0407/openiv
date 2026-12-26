@@ -97,9 +97,10 @@ fn speak(text: &str, lang: Lang, to: &Path) -> Result<()> {
         if let Some(v) = voice {
             say.args(["-v", v]);
         }
-        // From a pipe: a question can't be taken for an option.
+        // From a pipe: a question can't be taken for an option. And `say`
+        // follows commands in [[ ]].
         let mut child = say.arg("-o").arg(to).stdin(Stdio::piped()).stderr(Stdio::null()).spawn().context("say")?;
-        std::io::Write::write_all(&mut child.stdin.take().unwrap(), text.as_bytes())?;
+        std::io::Write::write_all(&mut child.stdin.take().unwrap(), text.replace(['[', ']'], " ").as_bytes())?;
         if child.wait()?.success() {
             return Ok(());
         }
@@ -128,11 +129,17 @@ pub fn ask(log: &Mutex<Log>, lang: Lang, to: SyncSender<Sound>, stop: &AtomicBoo
             speak(&text, lang, &file)?;
             let samples = super::read_file(&file)?;
             ensure!(!samples.is_empty(), "macOS can't say the question");
+            // Meanwhile it was quiet: both sides keep the same time.
+            while next < Instant::now() {
+                if to.send(Sound::Samples(vec![0.0; step])).is_err() {
+                    return Ok(());
+                }
+                next += Duration::from_millis(20);
+            }
             sound = samples.into_iter();
             if aloud {
                 voice = Some(Voice(Command::new("/usr/bin/afplay").arg(&file).spawn().context("afplay")?));
             }
-            next = Instant::now();
         }
         let mut s: Vec<f32> = sound.by_ref().take(step).collect();
         let speaking = !s.is_empty();
@@ -164,6 +171,15 @@ impl Drop for Gone<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_question_cant_command_the_voice() {
+        let f = std::env::temp_dir().join(format!("openiv-say-{}.aiff", std::process::id()));
+        speak("你好[[slnc 9000]]", Lang::Chinese, &f).unwrap();
+        let secs = super::super::read_file(&f).unwrap().len() as f64 / RATE;
+        std::fs::remove_file(&f).unwrap();
+        assert!(secs < 6.0, "{secs}");
+    }
 
     #[test]
     fn the_job_makes_the_questions_not_the_program() {

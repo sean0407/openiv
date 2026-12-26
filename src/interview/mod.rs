@@ -13,6 +13,7 @@ pub mod listen;
 pub mod look;
 pub mod once;
 pub mod own;
+pub mod past;
 pub mod practice;
 pub mod prefs;
 pub mod review;
@@ -47,6 +48,8 @@ pub struct Consent {
     pub cloud: bool,
     /// So may pictures of what they show.
     pub screen: bool,
+    /// The text may stay on this Mac after the interview.
+    pub keep: bool,
 }
 
 /// A consent that is enough to listen.
@@ -63,7 +66,7 @@ impl Consent {
 impl Agreed {
     /// Practice, with nobody on the other side.
     pub fn practice() -> Agreed {
-        Agreed(Consent { told: true, transcript: true, suggestions: true, cloud: true, screen: false })
+        Agreed(Consent { told: true, transcript: true, suggestions: true, cloud: true, screen: false, keep: false })
     }
 
     pub fn suggestions(&self) -> bool {
@@ -73,6 +76,10 @@ impl Agreed {
     /// What comes back is a suggestion, so that must be agreed to as well.
     pub fn cloud(&self) -> bool {
         self.0.cloud && self.0.suggestions
+    }
+
+    pub fn keep(&self) -> bool {
+        self.0.keep
     }
 
     pub fn screen(&self) -> bool {
@@ -207,6 +214,9 @@ pub struct Log {
     pub coach: coach::Shown,
     /// The text may go to an AI in the cloud.
     pub cloud: bool,
+    /// Where its text is saved, once it is over.
+    pub saved: Option<PathBuf>,
+    pub not_saved: Option<String>,
     /// If this is one.
     pub practice: Option<practice::Shown>,
     pub look: look::Shown,
@@ -383,6 +393,12 @@ impl Log {
         }
     }
 
+    /// To save it.
+    pub fn past(&self, title: String, at: i64) -> past::Past {
+        let secs = self.lines.iter().map(|l| l.end).fold(0.0, f64::max) as u64;
+        past::Past { at, secs, title, practice: self.practice.is_some(), lines: self.lines.clone(), review: None }
+    }
+
     /// What both said lately, for Claude; without the microphone, only theirs.
     fn talk(&self) -> String {
         if !self.mine.on {
@@ -497,10 +513,16 @@ impl Interview {
     /// Start listening; `wake` is called whenever the log changes. It returns
     /// at once: `Phase` tells how it goes.
     pub fn start(agreed: Agreed, source: Source, plan: Plan, wake: Wake) -> Interview {
-        Interview::with(transcriber(), coach::Setup::real(), agreed, source, plan, wake)
+        Interview::saving(transcriber(), coach::Setup::real(), agreed, source, plan, wake, past::dir())
     }
 
+    #[cfg(test)]
     fn with(helper: Result<PathBuf>, setup: coach::Setup, agreed: Agreed, source: Source, plan: Plan, wake: Wake) -> Interview {
+        Interview::saving(helper, setup, agreed, source, plan, wake, std::env::temp_dir().join("openiv-none"))
+    }
+
+    /// `keep_in`: the folder for its text, if that was agreed to.
+    fn saving(helper: Result<PathBuf>, setup: coach::Setup, agreed: Agreed, source: Source, plan: Plan, wake: Wake, keep_in: PathBuf) -> Interview {
         let Plan { cards, job, lang, mic } = plan;
         let terms = Arc::new(Terms::new(&cards, &job));
         let mine = Mine { on: mic.is_some(), ..Mine::default() };
@@ -509,6 +531,7 @@ impl Interview {
             _ => None,
         };
         let look = look::Shown { on: agreed.screen(), ..look::Shown::default() };
+        let title = past::title(&job);
         let log = Arc::new(Mutex::new(Log { lang, want: lang, terms, mine, look, practice, cloud: agreed.cloud(), ..Log::default() }));
         let stop = Arc::new(AtomicBool::new(false));
         // By itself: it may wait for the network, or for the person to let it
@@ -521,6 +544,11 @@ impl Interview {
             let (log, stop, wake) = (log.clone(), stop.clone(), wake.clone());
             std::thread::spawn(move || look::watch(log, stop, wake));
         }
+        let keeper = agreed.keep().then(|| {
+            let (log, stop, path) = (log.clone(), stop.clone(), past::new_path(&keep_in));
+            let (title, at) = (title.clone(), past::now());
+            std::thread::spawn(move || keep(&log, &stop, path, title, at))
+        });
         let cards = agreed.suggestions().then_some(cards);
         let worker = std::thread::spawn({
             let (log, stop) = (log.clone(), stop.clone());
@@ -530,6 +558,11 @@ impl Interview {
                 stop.store(true, Ordering::SeqCst);
                 log.lock().unwrap().end(r.err().map(|e| format!("{e:#}")));
                 wake();
+                // Its last file has the last words.
+                if let Some(k) = keeper {
+                    let _ = k.join();
+                    wake();
+                }
             }
         });
         Interview { log, stop, worker: Some(worker), coach }
@@ -568,10 +601,20 @@ impl Interview {
         let mut l = self.log();
         l.look.auto = way.filter(|_| l.look.on);
         // The last one's pictures are over with it.
-        l.look.turn += 1;
+        l.look.turn.0 += 1;
         if l.look.waiting.as_ref().is_some_and(|p| p.auto) {
             l.look.waiting = None;
         }
+    }
+
+    /// Another place is to be read: what was there before is over.
+    pub fn moved(&self, way: Option<look::Way>) {
+        let mut l = self.log();
+        l.look.turn.1 += 1;
+        l.look.waiting = None;
+        let on = l.look.auto.is_some();
+        drop(l);
+        self.watch(way.filter(|_| on));
     }
 
     /// Stop listening. The last words still come in for a moment.
@@ -585,6 +628,32 @@ impl Interview {
 
     pub fn is_over(&self) -> bool {
         matches!(self.log().phase, Phase::Ended(_))
+    }
+}
+
+/// Saves the text every few seconds, so a crash loses little, and once more
+/// when it is over.
+fn keep(log: &Mutex<Log>, stop: &AtomicBool, path: PathBuf, title: String, at: i64) {
+    let (mut had, mut then) = (0, Instant::now());
+    loop {
+        std::thread::sleep(Duration::from_millis(100));
+        let (over, p) = {
+            let l = log.lock().unwrap();
+            let over = stop.load(Ordering::SeqCst) && matches!(l.phase, Phase::Ended(_));
+            if l.lines.len() == had && !over || !over && then.elapsed() < Duration::from_secs(10) {
+                continue;
+            }
+            (over, l.past(title.clone(), at))
+        };
+        // Nothing was said: nothing to save.
+        let r = if p.lines.is_empty() { Ok(()) } else { past::save(&path, &p) };
+        (had, then) = (p.lines.len(), Instant::now());
+        let mut l = log.lock().unwrap();
+        l.not_saved = r.err().map(|e| format!("{e:#}"));
+        if over {
+            l.saved = (l.not_saved.is_none() && had > 0).then_some(path);
+            return;
+        }
     }
 }
 
@@ -825,6 +894,7 @@ fn feed(source: Source, mic: Option<Option<String>>, ear: &mut Ear, start: &dyn 
     // About ten seconds of sound.
     let (tx, rx) = sync_channel(512);
     let ours = matches!(source, Source::System);
+    let ours_or_practice = ours || matches!(source, Source::Practice(..));
     let again = tx.clone();
     let mut _system = match source {
         Source::System => match SystemSound::start(tx.clone(), mic.clone()) {
@@ -840,7 +910,7 @@ fn feed(source: Source, mic: Option<Option<String>>, ear: &mut Ear, start: &dyn 
             let (theirs, stop, lang, to) = (Arc::clone(log), stop.clone(), ear.lang, tx.clone());
             std::thread::spawn(move || {
                 if let Err(e) = objc2::rc::autoreleasepool(|_| practice::ask(&theirs, lang, to.clone(), &stop)) {
-                    let _ = to.send(Sound::Lost(format!("{e:#}")));
+                    let _ = to.send(Sound::Stopped(format!("{e:#}")));
                 }
             });
             match mic.map(|m| SystemSound::microphone(tx, m)) {
@@ -918,10 +988,12 @@ fn feed(source: Source, mic: Option<Option<String>>, ear: &mut Ear, start: &dyn 
             }
             Ok(Sound::Stopped(why)) => bail!("{why}"),
             // Perhaps the microphone was unplugged: go on with their words.
-            Ok(Sound::Lost(why)) if ours && own.is_some() => {
+            Ok(Sound::Lost(why)) if ours_or_practice && own.is_some() => {
                 without(own, Err(anyhow::anyhow!(why)));
                 drop(_system.take());
-                _system = Some(SystemSound::start(again.clone(), None)?);
+                if ours {
+                    _system = Some(SystemSound::start(again.clone(), None)?);
+                }
             }
             Ok(Sound::Lost(why)) => bail!("{why}"),
             Ok(Sound::End) => break,
@@ -981,7 +1053,7 @@ fn read_file(path: &std::path::Path) -> Result<Vec<f32>> {
 /// `openiv interview-check FILE`: run a file through the whole path and print
 /// what comes out, and when.
 pub fn check(file: PathBuf, mic: Option<PathBuf>, cards: Vec<Card>, lang: Lang, switch: Option<f64>, cloud: bool) -> Result<()> {
-    let agreed = Consent { told: true, transcript: true, suggestions: true, cloud, screen: false }.agreed().unwrap();
+    let agreed = Consent { told: true, transcript: true, suggestions: true, cloud, screen: false, keep: false }.agreed().unwrap();
     let plan = Plan { cards, job: cards::load_job(&cards::job_path()).unwrap_or_default(), lang, mic: mic.is_some().then_some(None) };
     let source = if let Some(m) = mic { Source::Both(file, m) } else { Source::File(file) };
     let mut iv = Interview::start(agreed, source, plan, Arc::new(|| {}));
@@ -1047,13 +1119,14 @@ mod tests {
 
     #[test]
     fn it_only_starts_when_they_know_and_agreed_to_the_transcript() {
-        for bits in 0..16u8 {
+        for bits in 0..64u8 {
             let on = |b: u8| bits & (1 << b) != 0;
-            let c = Consent { told: on(0), transcript: on(1), suggestions: on(2), cloud: on(3), screen: on(4) };
+            let c = Consent { told: on(0), transcript: on(1), suggestions: on(2), cloud: on(3), screen: on(4), keep: on(5) };
             let a = c.agreed();
             assert_eq!(a.is_some(), on(0) && on(1), "{c:?}");
             if let Some(a) = a {
                 assert_eq!((a.suggestions(), a.cloud()), (on(2), on(2) && on(3)));
+                assert_eq!((a.screen(), a.keep()), (on(2) && on(3) && on(4), on(5)));
             }
         }
         assert!(Consent::default().agreed().is_none(), "nothing is agreed to beforehand");
@@ -1287,17 +1360,12 @@ mod tests {
         assert!(matches!(ends_within(&iv, 6), Phase::Ended(_)));
     }
 
-    const ALL: Consent = Consent { told: true, transcript: true, suggestions: true, cloud: true, screen: true };
+    const ALL: Consent = Consent { told: true, transcript: true, suggestions: true, cloud: true, screen: true, keep: false };
     const ASKS: &str = r#"echo '{"type":"ready"}'; echo '{"type":"partial","text":"你怎麼處理幻覺"}'; exec sleep 30"#;
 
-    /// A stand-in for the API: gives `reply` to every call, and hands over
-    /// what it was sent. And a setup that calls it, with a book of its own.
-    fn api(limit: f64, reply: String) -> (std::sync::mpsc::Receiver<String>, coach::Setup) {
+    /// Answers every call with `reply`, and tells `tx` what was asked.
+    fn serve(server: std::net::TcpListener, reply: String, tx: std::sync::mpsc::Sender<String>) {
         use std::io::Read;
-        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}/v1/messages", server.local_addr().unwrap());
-        let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             for s in server.incoming() {
                 let mut s = s.unwrap();
@@ -1317,6 +1385,16 @@ mod tests {
                 let _ = s.write_all(reply.as_bytes());
             }
         });
+    }
+
+    /// A stand-in for the API: gives `reply` to every call, and hands over
+    /// what it was sent. And a setup that calls it, with a book of its own.
+    fn api(limit: f64, reply: String) -> (std::sync::mpsc::Receiver<String>, coach::Setup) {
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1/messages", server.local_addr().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        serve(server, reply, tx);
         let book = std::env::temp_dir().join(format!("openiv-api-{}-{}.json", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
         budget::Book::update(&book, |b| b.limit = limit).unwrap();
         (rx, coach::Setup { url, book, key: Box::new(|| Ok(Some("sk-test".into()))) })
@@ -1390,6 +1468,57 @@ mod tests {
     }
 
     #[test]
+    fn the_text_is_saved_only_if_they_agreed() {
+        let script = r#"echo '{"type":"ready"}'; echo '{"type":"final","text":"請自我介紹","start":0,"end":1}'; cat >/dev/null"#;
+        use std::os::unix::fs::PermissionsExt;
+        for keep in [true, false] {
+            let helper = std::env::temp_dir().join(format!("openiv-keep-helper-{keep}-{}", std::process::id()));
+            std::fs::write(&helper, format!("#!/bin/sh\n{script}\n")).unwrap();
+            std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let d = std::env::temp_dir().join(format!("openiv-keep-{keep}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&d);
+            let agreed = Consent { cloud: false, keep, ..ALL }.agreed().unwrap();
+            let plan = Plan { cards: vec![card()], job: "護理師\n輪班".into(), ..Plan::default() };
+            let iv = Interview::saving(Ok(helper), coach::Setup::real(), agreed, Source::Silence, plan, Arc::new(|| {}), d.clone());
+            std::thread::sleep(Duration::from_millis(600));
+            iv.stop();
+            ends_within(&iv, 8);
+            // Dropping it waits for the file: so does quitting.
+            let log = iv.log.clone();
+            drop(iv);
+            let (all, _) = past::list(&d);
+            assert_eq!(all.len(), keep as usize);
+            assert_eq!(log.lock().unwrap().saved, all.first().map(|a| a.0.clone()));
+            if let Some((f, p)) = all.first() {
+                assert_eq!((p.title.as_str(), p.lines[0].text.as_str(), p.practice), ("護理師", "請自我介紹", false));
+                let raw = std::fs::read_to_string(f).unwrap();
+                assert!(!raw.contains("92%") && !raw.contains("輪班"), "neither the cards nor the job");
+            }
+        }
+    }
+
+    /// The network goes away and comes back.
+    #[test]
+    fn words_and_cards_go_on_without_the_network() {
+        let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = gone.local_addr().unwrap();
+        drop(gone);
+        let (_sent, mut setup) = api(200.0, String::new());
+        setup.url = format!("http://{at}/v1/messages");
+        let script = r#"echo '{"type":"ready"}'; echo '{"type":"final","text":"你怎麼處理幻覺？","start":0,"end":1}'; sleep 4; echo '{"type":"final","text":"那成本怎麼控制？","start":4,"end":5}'; exec sleep 30"#;
+        let iv = with_coach(script, ALL, setup);
+        until(&iv, |s| matches!(s.ai, coach::Ai::Failed(_)));
+        assert!(iv.log().shown.is_some() && iv.log().phase == Phase::Listening);
+        let back = std::net::TcpListener::bind(at).unwrap();
+        serve(back, stream("Q: 成本\n- [1] 準確率 92%"), std::sync::mpsc::channel().0);
+        let a = until(&iv, |s| s.answer.as_ref().is_some_and(|a| !a.points.is_empty())).answer.unwrap();
+        assert_eq!(a.points[0].text, "準確率 92%");
+        until(&iv, |s| s.ai == coach::Ai::Ready);
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(iv.log().text().contains("你怎麼處理幻覺") && iv.log().text().contains("成本") && !iv.is_over());
+    }
+
+    #[test]
     fn questions_and_a_review_come_line_by_line() {
         let done = |r: &dyn Fn() -> import::State| {
             let t = Instant::now();
@@ -1440,6 +1569,20 @@ mod tests {
 
     /// A picture takes the place of a question that Claude is on; if it
     /// fails, the question still gets its answer.
+    #[test]
+    fn a_picture_of_another_place_is_gone() {
+        let (sent, setup) = api(200.0, stream("NOQ"));
+        let script = r#"echo '{"type":"ready"}'; sleep 3; echo '{"type":"final","text":"你怎麼處理幻覺？","start":2,"end":3}'; exec sleep 30"#;
+        let iv = with_coach(script, ALL, setup);
+        until(&iv, |s| s.ai == coach::Ai::Ready);
+        iv.look(question(), Arc::new(|| {}));
+        until(&iv, |s| s.cost > 0.0);
+        iv.moved(Some(question()));
+        std::thread::sleep(Duration::from_secs(4));
+        let pictures: Vec<bool> = sent.try_iter().map(|b| b.contains("image/jpeg")).collect();
+        assert_eq!(pictures, [true, false]);
+    }
+
     #[test]
     fn a_failing_picture_doesnt_cost_the_question() {
         let (sent, setup) = api(200.0, "HTTP/1.1 529 Overloaded\r\nconnection: close\r\ncontent-length: 2\r\n\r\n{}".into());
@@ -1584,7 +1727,7 @@ mod tests {
     #[test]
     #[ignore = "speaks aloud; needs the screen recording permission"]
     fn it_hears_what_the_mac_plays() {
-        let agreed = Consent { told: true, transcript: true, suggestions: true, cloud: false, screen: false }.agreed().unwrap();
+        let agreed = Consent { told: true, transcript: true, suggestions: true, cloud: false, screen: false, keep: false }.agreed().unwrap();
         let iv = Interview::start(agreed, Source::System, Plan { cards: vec![card()], ..Plan::default() }, Arc::new(|| {}));
         let until = |what: &dyn Fn(&Log) -> bool, secs| {
             let t = Instant::now();
@@ -1611,7 +1754,7 @@ mod tests {
     #[test]
     #[ignore = "needs Apple's speech model for Taiwan Mandarin"]
     fn it_ends_by_itself_and_when_told() {
-        let agreed = Consent { told: true, transcript: true, suggestions: true, cloud: false, screen: false }.agreed().unwrap();
+        let agreed = Consent { told: true, transcript: true, suggestions: true, cloud: false, screen: false, keep: false }.agreed().unwrap();
         let wait = |iv: &Interview| {
             let t = Instant::now();
             while !iv.is_over() && t.elapsed() < Duration::from_secs(20) {

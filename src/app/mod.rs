@@ -2044,7 +2044,7 @@ impl SelfTest {
                         iv.import_for_test(f.into());
                     }
                     if let Some(f) = std::env::var_os("REC_INTERVIEW_FILE") {
-                        let consent = crate::interview::Consent { told: true, transcript: true, suggestions: true, cloud: crate::interview::coach::stand_in().is_some(), screen: std::env::var_os("REC_INTERVIEW_LOOK").is_some() };
+                        let consent = crate::interview::Consent { told: true, transcript: true, suggestions: true, cloud: crate::interview::coach::stand_in().is_some(), screen: std::env::var_os("REC_INTERVIEW_LOOK").is_some(), keep: std::env::var_os("REC_INTERVIEW_KEEP").is_some() };
                         iv.start(crate::interview::Source::File(f.clone().into()));
                         println!("selftest: started without consent={}", iv.running());
                         iv.consent = consent;
@@ -2059,6 +2059,9 @@ impl SelfTest {
                     }
                     if std::env::var_os("REC_INTERVIEW_PRACTICE").is_some() {
                         iv.practice(vec!["請你介紹一個跟這個職位最相關的專案，你負責什麼，結果怎麼樣？".into(), "如果上線前一天發現答案會出錯，你會怎麼決定要不要延後？".into()], false);
+                    }
+                    if let Ok(n) = std::env::var("REC_INTERVIEW_PAST") {
+                        iv.past_for_test(n.parse().ok());
                     }
                     if std::env::var_os("REC_INTERVIEW_REVIEW").is_some() {
                         iv.review_for_test();

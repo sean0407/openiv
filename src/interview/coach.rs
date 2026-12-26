@@ -648,7 +648,7 @@ fn follow(setup: Setup, cards: Vec<Card>, job: String, log: &Arc<Mutex<Log>>, st
     // Before the last question, to ask it once more if that failed.
     let (mut before, mut again) = (None::<usize>, false);
     // What was on the screen last, and since when; and whether to try it again.
-    let (mut seen, mut retry) = (None::<(Arc<Picture>, Instant, usize)>, false);
+    let (mut seen, mut retry) = (None::<(Arc<Picture>, Instant, (usize, usize))>, false);
     let r = loop {
         if stop.load(Ordering::SeqCst) {
             break Ok(());
@@ -680,7 +680,7 @@ fn follow(setup: Setup, cards: Vec<Card>, job: String, log: &Arc<Mutex<Log>>, st
             let go = Instant::now() >= wait_until && l.look.waiting.as_ref().is_some_and(|p| !p.auto || (coach.now.is_none() && !question));
             (if go { l.look.waiting.take() } else { None }, l.look.turn)
         };
-        seen = seen.filter(|s| s.1.elapsed() < STAYS && (!s.0.auto || s.2 == turn));
+        seen = seen.filter(|s| s.1.elapsed() < STAYS && s.2.1 == turn.1 && (!s.0.auto || s.2.0 == turn.0));
         if let Some(p) = picture {
             retry = !seen.as_ref().is_some_and(|s| Arc::ptr_eq(&s.0, &p));
             // A question that this one takes the place of.

@@ -63,8 +63,8 @@ pub struct Shown {
     pub busy: bool,
     /// What is watched for changes.
     pub auto: Option<Way>,
-    /// Counts the changes of `auto`.
-    pub turn: usize,
+    /// Counts the changes of `auto`, and of the place that is read.
+    pub turn: (usize, usize),
     pub problem: Option<String>,
     /// Claude found nothing to answer in the one the person asked for.
     pub empty: bool,
