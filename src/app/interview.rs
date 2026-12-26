@@ -34,6 +34,8 @@ pub struct State {
     /// The file is there but unreadable: it must not be replaced.
     locked: bool,
     live: Option<Interview>,
+    /// The card whose Remove was clicked once.
+    removing: Option<usize>,
 }
 
 impl State {
@@ -42,12 +44,17 @@ impl State {
             Ok(c) => (c, None),
             Err(e) => (vec![], Some(format!("{e:#}"))),
         };
-        State { consent: Consent::default(), cards, unsaved: false, locked: problem.is_some(), problem, live: None }
+        State { consent: Consent::default(), cards, unsaved: false, locked: problem.is_some(), problem, live: None, removing: None }
     }
 
     /// It is listening, or about to.
     pub fn running(&self) -> bool {
         self.live.as_ref().is_some_and(|l| !l.is_over())
+    }
+
+    /// An interview runs or its text is still there: an update must wait.
+    pub fn open(&self) -> bool {
+        self.live.is_some()
     }
 
     fn save(&mut self) {
@@ -61,7 +68,7 @@ impl State {
 
     pub fn start(&mut self, source: Source) {
         self.save();
-        if self.running() {
+        if self.running() || super::updater::installing() {
             return;
         }
         if let Some(agreed) = self.consent.agreed() {
@@ -155,10 +162,11 @@ fn status(ui: &mut Ui, log: &Log) {
     ui.label(RichText::new(text).font(theme::semibold(SECONDARY + 1.0)).color(color));
 }
 
-fn body(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+/// `id`: what is shown, each with its own scroll position.
+fn body(ui: &mut Ui, id: impl std::hash::Hash + std::fmt::Debug, add: impl FnOnce(&mut Ui)) {
     let p = theme::pal(ui);
     egui::CentralPanel::default().frame(egui::Frame::NONE.fill(p.sidebar)).show(ui, |ui| {
-        ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+        ScrollArea::vertical().id_salt(id).auto_shrink(false).show(ui, |ui| {
             egui::Frame::NONE.inner_margin(Margin { left: 16, right: 16, top: 0, bottom: 16 }).show(ui, add);
         });
     });
@@ -178,7 +186,8 @@ fn prepare(ui: &mut Ui, st: &mut State) {
         .frame(egui::Frame::NONE.fill(p.window).inner_margin(Margin::symmetric(16, 10)))
         .show(ui, |ui| {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let ready = st.consent.agreed().is_some();
+                let installing = super::updater::installing();
+                let ready = st.consent.agreed().is_some() && !installing;
                 let text = RichText::new(t("Start Listening")).font(theme::semibold(BODY));
                 let text = if ready { text.color(Color32::WHITE) } else { text };
                 let mut button = Button::new(text).min_size(vec2(120.0, 32.0));
@@ -188,7 +197,9 @@ fn prepare(ui: &mut Ui, st: &mut State) {
                 if ui.add_enabled(ready, button).clicked() {
                     st.start(Source::System);
                 }
-                let why = if !ready {
+                let why = if installing {
+                    "Installing an update; OpenIV reopens in a moment."
+                } else if !ready {
                     "Turn on the first two to start."
                 } else if !st.consent.suggestions {
                     "Only the text: cards stay hidden without consent to suggestions."
@@ -199,7 +210,7 @@ fn prepare(ui: &mut Ui, st: &mut State) {
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| w::hint(ui, why));
             });
         });
-    body(ui, |ui| {
+    body(ui, "prepare", |ui| {
         heading(ui, "What did they agree to this time?");
         w::card(ui, |ui| {
             let c = &mut st.consent;
@@ -233,8 +244,15 @@ fn prepare(ui: &mut Ui, st: &mut State) {
                     };
                     ui.horizontal(|ui| {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.button(t("Remove")).clicked() {
+                            // It can't be undone: a second click.
+                            let sure = st.removing == Some(i);
+                            let b = ui.button(if sure { RichText::new(t("Remove?")).color(ORANGE) } else { t("Remove").into() });
+                            if b.clicked() && sure {
                                 gone = Some(i);
+                            } else if b.clicked() {
+                                st.removing = Some(i);
+                            } else if sure && b.clicked_elsewhere() {
+                                st.removing = None;
                             }
                             edit(ui, &mut c.title, "Title, such as RAG support bot", 1);
                         });
@@ -250,6 +268,7 @@ fn prepare(ui: &mut Ui, st: &mut State) {
         });
         if let Some(i) = gone {
             st.cards.remove(i);
+            st.removing = None;
             st.unsaved = true;
         }
         // Once the typing in a field is done.
@@ -263,7 +282,7 @@ fn running(ui: &mut Ui, st: &State, log: &Log) {
     let p = theme::pal(ui);
     let tall = ui.available_height();
     egui::Panel::bottom("interview-text")
-        .exact_size((tall * 0.42).max(120.0))
+        .exact_size((tall * 0.34).max(110.0))
         .frame(egui::Frame::NONE.fill(p.window).inner_margin(Margin::symmetric(16, 10)))
         .show(ui, |ui| {
             ui.label(RichText::new(t("What they say")).font(theme::semibold(SECONDARY)).color(p.secondary));
@@ -286,7 +305,7 @@ fn running(ui: &mut Ui, st: &State, log: &Log) {
                 }
             });
         });
-    body(ui, |ui| {
+    body(ui, ("card", log.shown.as_ref().map(|s| s.at)), |ui| {
         if let Phase::Ended(Some(why)) = &log.phase {
             ui.add_space(12.0);
             ui.add(Label::new(RichText::new(tf("Listening stopped: {}", &[&t(why)])).color(ORANGE)).wrap());
@@ -323,14 +342,14 @@ mod tests {
 
     #[test]
     fn closing_the_window_ends_it_and_forgets_the_consent() {
-        let mut st = State { consent: Consent::default(), cards: vec![], unsaved: false, problem: None, locked: true, live: None };
+        let mut st = State { consent: Consent::default(), cards: vec![], unsaved: false, problem: None, locked: true, live: None, removing: None };
         st.start(Source::File("/none".into()));
         assert!(st.live.is_none(), "not without consent");
         st.consent = Consent { told: true, transcript: true, suggestions: true, cloud: true };
         st.start(Source::File("/none".into()));
-        assert!(st.live.is_some());
+        assert!(st.open(), "an update waits");
         st.closed();
-        assert!(st.live.is_none() && !st.running());
+        assert!(!st.open() && !st.running());
         assert_eq!(st.consent, Consent::default());
     }
 }

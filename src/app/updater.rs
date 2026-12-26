@@ -94,6 +94,8 @@ pub enum Busy {
     Recording,
     /// Keeping the replay buffer.
     Replay,
+    /// An interview runs, or its text is still open.
+    Interview,
 }
 
 thread_local! {
@@ -229,6 +231,7 @@ fn tell_later(busy: Busy) {
         Busy::No => return,
         Busy::Recording => t("The update installs once the recording is saved."),
         Busy::Replay => t("The update installs once the replay buffer is off or OpenIV quits."),
+        Busy::Interview => t("The update installs once the interview window is closed."),
     };
     alerts::update(t("OpenIV will update later"), why, false);
 }
@@ -457,7 +460,7 @@ mod tests {
         let unattended = |busy, idle| may_install(busy, false, true, idle, IDLE);
         assert!(unattended(Busy::No, min(10)));
         assert!(!unattended(Busy::No, min(9)), "someone may be back in a moment");
-        for busy in [Busy::Recording, Busy::Replay] {
+        for busy in [Busy::Recording, Busy::Replay, Busy::Interview] {
             assert!(!unattended(busy, min(600)), "a recording runs unattended for hours");
             assert!(!may_install(busy, true, true, min(600), IDLE), "even when asked for");
         }

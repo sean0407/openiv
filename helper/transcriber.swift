@@ -104,9 +104,15 @@ func run() async throws {
     let analyzer = SpeechAnalyzer(modules: [transcriber])
     let (stream, sink) = AsyncStream<AnalyzerInput>.makeStream()
     let results = Task {
-        for try await r in transcriber.results {
-            let text = String(r.text.characters)
-            emit(r.isFinal ? "final" : "partial", ["text": text, "start": r.range.start.seconds, "end": r.range.end.seconds])
+        do {
+            for try await r in transcriber.results {
+                let text = String(r.text.characters)
+                emit(r.isFinal ? "final" : "partial", ["text": text, "start": r.range.start.seconds, "end": r.range.end.seconds])
+            }
+        } catch {
+            // At once: the input may go on for an hour.
+            emit("error", ["text": error.localizedDescription])
+            exit(1)
         }
     }
     try await analyzer.start(inputSequence: stream)
@@ -120,7 +126,7 @@ func run() async throws {
         }.start()
     }
     try await analyzer.finalizeAndFinishThroughEndOfInput()
-    try await results.value
+    await results.value
 }
 
 @main struct Transcriber {

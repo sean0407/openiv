@@ -132,6 +132,8 @@ const ZH: &[(&str, &str)] = &[
     ("The card whose keywords come up shows its first three points. Use only what you really did.", "對方提到關鍵字時，會顯示那張卡的前三個重點。請只寫真實經歷。"),
     ("The cards can't be read or saved: {}", "經歷卡無法讀取或儲存：{}"),
     ("Remove", "移除"),
+    ("Remove?", "確定移除？"),
+    ("The update installs once the interview window is closed.", "關閉面試視窗後就會安裝更新。"),
     ("Title, such as RAG support bot", "標題，例如：RAG 客服系統"),
     ("Keywords, separated by commas", "關鍵字，用逗號分開"),
     ("Points, one a line", "重點，一行一個"),

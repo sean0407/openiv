@@ -253,6 +253,8 @@ impl State {
     fn busy(&self) -> updater::Busy {
         if self.recording.is_some() || self.finishing || !self.replay_saves.is_empty() || record::running_elsewhere() {
             updater::Busy::Recording
+        } else if self.interview.open() {
+            updater::Busy::Interview
         } else if self.settings.replay_enabled {
             updater::Busy::Replay
         } else {

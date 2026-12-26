@@ -8,10 +8,11 @@ pub mod cards;
 pub mod listen;
 
 use std::io::{BufRead, BufReader, Write};
+use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{RecvTimeoutError, SyncSender, sync_channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -63,6 +64,9 @@ pub enum Source {
     System,
     /// An audio file, at the speed of talk (for tests and trials).
     File(PathBuf),
+    /// Nothing, for a minute.
+    #[cfg(test)]
+    Silence,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -187,6 +191,10 @@ impl Interview {
     /// Start listening; `wake` is called whenever the log changes. It returns
     /// at once: `Phase` tells how it goes.
     pub fn start(agreed: Agreed, source: Source, cards: Vec<Card>, locale: &str, wake: Wake) -> Interview {
+        Interview::with(transcriber(), agreed, source, cards, locale, wake)
+    }
+
+    fn with(helper: Result<PathBuf>, agreed: Agreed, source: Source, cards: Vec<Card>, locale: &str, wake: Wake) -> Interview {
         let log = Arc::new(Mutex::new(Log::default()));
         let stop = Arc::new(AtomicBool::new(false));
         let locale = locale.to_string();
@@ -194,7 +202,7 @@ impl Interview {
         let worker = std::thread::spawn({
             let (log, stop) = (log.clone(), stop.clone());
             move || {
-                let r = objc2::rc::autoreleasepool(|_| run(source, cards, &locale, &log, &stop, &wake));
+                let r = objc2::rc::autoreleasepool(|_| run(&helper?, source, cards, &locale, &log, &stop, &wake));
                 log.lock().unwrap().end(r.err().map(|e| format!("{e:#}")));
                 wake();
             }
@@ -266,16 +274,24 @@ impl Drop for Helper {
     }
 }
 
-fn run(source: Source, cards: Option<Vec<Card>>, locale: &str, log: &Arc<Mutex<Log>>, stop: &Arc<AtomicBool>, wake: &Wake) -> Result<()> {
-    let mut child = Command::new(transcriber()?)
+fn run(program: &std::path::Path, source: Source, cards: Option<Vec<Card>>, locale: &str, log: &Arc<Mutex<Log>>, stop: &Arc<AtomicBool>, wake: &Wake) -> Result<()> {
+    let mut child = Command::new(program)
         .arg(locale)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
         .context("starting the transcriber")?;
-    let mut input = child.stdin.take().unwrap();
+    let input = child.stdin.take().unwrap();
     let output = child.stdout.take().unwrap();
     let mut helper = Helper(child);
+    // The app leaves SIGPIPE at its default (see main): without this, a
+    // transcriber that dies would take the app and a recording with it.
+    // From sys/fcntl.h; the libc crate doesn't have it.
+    const F_SETNOSIGPIPE: libc::c_int = 73;
+    // SAFETY: a plain call on a file descriptor of ours.
+    if unsafe { libc::fcntl(input.as_raw_fd(), F_SETNOSIGPIPE, 1) } == -1 {
+        return Err(std::io::Error::last_os_error()).context("starting the transcriber");
+    }
     let reader = std::thread::spawn({
         let (log, wake) = (log.clone(), wake.clone());
         move || {
@@ -285,17 +301,40 @@ fn run(source: Source, cards: Option<Vec<Card>>, locale: &str, log: &Arc<Mutex<L
             }
         }
     });
-    let r = feed(source, &mut input, log, stop, &mut helper);
-    drop(input);
+    // Writing waits when the transcriber does: not on the thread that stops
+    // the capture. About ten seconds of sound.
+    let (tx, rx) = sync_channel::<Vec<u8>>(512);
+    let writer = std::thread::spawn(move || write(input, rx));
+    let r = feed(source, &tx, log, stop, &mut helper);
+    drop(tx);
+    // The capture is over, whatever the reason.
+    {
+        let mut log = log.lock().unwrap();
+        if !matches!(log.phase, Phase::Ended(_)) {
+            log.phase = Phase::Stopping;
+        }
+    }
+    wake();
     let finished = helper.finish();
+    // This also ends a write that waits.
     drop(helper);
+    let _ = writer.join();
     let _ = reader.join();
     // Stopped before it was ready: nothing went wrong.
     if stop.load(Ordering::SeqCst) { r } else { r.and(finished) }
 }
 
+/// Until `from` or the transcriber ends; then its input is closed.
+fn write(mut input: ChildStdin, from: Receiver<Vec<u8>>) {
+    while let Ok(b) = from.recv() {
+        if input.write_all(&b).is_err() {
+            return;
+        }
+    }
+}
+
 /// Sound from `source` to the transcriber until it ends or is stopped.
-fn feed(source: Source, input: &mut ChildStdin, log: &Mutex<Log>, stop: &Arc<AtomicBool>, helper: &mut Helper) -> Result<()> {
+fn feed(source: Source, input: &SyncSender<Vec<u8>>, log: &Mutex<Log>, stop: &Arc<AtomicBool>, helper: &mut Helper) -> Result<()> {
     // Loading the model takes a moment, fetching it for the first time longer.
     loop {
         if stop.load(Ordering::SeqCst) {
@@ -322,15 +361,32 @@ fn feed(source: Source, input: &mut ChildStdin, log: &Mutex<Log>, stop: &Arc<Ato
             std::thread::spawn(move || play(samples, tx, &stop));
             None
         }
+        #[cfg(test)]
+        Source::Silence => {
+            let stop = stop.clone();
+            std::thread::spawn(move || play(vec![0.0; RATE as usize * 60], tx, &stop));
+            None
+        }
     };
     while !stop.load(Ordering::SeqCst) {
+        // Its last words may say why.
+        if matches!(log.lock().unwrap().phase, Phase::Ended(_)) {
+            return Ok(());
+        }
+        if let Some(s) = helper.0.try_wait()? {
+            bail!("the transcriber stopped ({s})");
+        }
         match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(Sound::Samples(s)) => {
                 if s.iter().any(|v| v.abs() > 0.001) {
                     log.lock().unwrap().heard_sound = true;
                 }
                 let bytes: Vec<u8> = s.iter().flat_map(|v| v.to_le_bytes()).collect();
-                input.write_all(&bytes).context("the transcriber stopped")?;
+                match input.try_send(bytes) {
+                    Ok(()) => {}
+                    Err(TrySendError::Full(_)) => bail!("the transcriber doesn't keep up"),
+                    Err(TrySendError::Disconnected(_)) => bail!("the transcriber stopped"),
+                }
             }
             Ok(Sound::Lost(why)) => bail!("{why}"),
             Ok(Sound::End) => break,
@@ -463,6 +519,60 @@ mod tests {
         log.end(None);
         assert_eq!(log.lines[0].text, "最後一句");
         assert!(log.partial.is_empty());
+    }
+
+    /// Start with a shell script for a transcriber.
+    fn with_script(script: &str) -> Interview {
+        use std::os::unix::fs::PermissionsExt;
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let path = std::env::temp_dir().join(format!("openiv-helper-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+        std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let agreed = Consent { told: true, transcript: true, ..Default::default() }.agreed().unwrap();
+        let iv = Interview::with(Ok(path.clone()), agreed, Source::Silence, vec![], "zh-TW", Arc::new(|| {}));
+        let t = Instant::now();
+        while iv.log().since.is_none() && !iv.is_over() && t.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let _ = std::fs::remove_file(&path);
+        iv
+    }
+
+    fn ends_within(iv: &Interview, secs: u64) -> Phase {
+        let t = Instant::now();
+        while !iv.is_over() && t.elapsed() < Duration::from_secs(secs) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        iv.log().phase.clone()
+    }
+
+    #[test]
+    fn a_transcriber_that_dies_ends_the_interview_not_the_app() {
+        // As main does. The test program is gone if a write raises it.
+        unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+        for end in ["exit 0", "exit 3", "exec 0<&-; sleep 1; exit 1"] {
+            let iv = with_script(&format!("echo '{{\"type\":\"ready\"}}'; sleep 0.1; {end}"));
+            assert!(matches!(ends_within(&iv, 5), Phase::Ended(Some(_))), "{end}");
+        }
+        unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
+    }
+
+    #[test]
+    fn a_transcriber_with_an_error_ends_the_interview() {
+        let iv = with_script(r#"echo '{"type":"ready"}'; echo '{"type":"error","text":"gone"}'; exec sleep 30"#);
+        assert_eq!(ends_within(&iv, 2), Phase::Ended(Some("gone".into())));
+        let t = Instant::now();
+        drop(iv);
+        assert!(t.elapsed() < Duration::from_secs(6), "it doesn't outlive the interview");
+    }
+
+    /// It takes nothing in, so its pipe is full in half a second.
+    #[test]
+    fn a_stuck_transcriber_can_be_stopped() {
+        let iv = with_script(r#"echo '{"type":"ready"}'; exec sleep 30"#);
+        std::thread::sleep(Duration::from_secs(1));
+        iv.stop();
+        assert!(matches!(ends_within(&iv, 6), Phase::Ended(_)));
     }
 
     /// The real path: what this Mac plays becomes text. Speaks aloud, and

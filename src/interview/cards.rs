@@ -104,7 +104,7 @@ fn last_mention(text: &[String], cue: &[String]) -> Option<usize> {
     }
     let same = |a: &String, b: &String| {
         let n = b.chars().count();
-        a == b || (n >= 5 && b.chars().all(latin) && a.chars().all(latin) && distance(a, b) <= n.div_ceil(6))
+        a == b || (n >= 7 && b.chars().all(latin) && a.chars().all(latin) && distance(a, b) <= n / 6)
     };
     // One of several Latin words may be off by more, if the rest is right.
     let close = |w: &[String]| {
@@ -226,6 +226,9 @@ mod tests {
         assert_eq!(best(&c, "please check your email"), None);
         assert_eq!(best(&c, "你怎麼看ＡＩ的發展"), Some(0));
         assert_eq!(best(&c, "怎麼算ROI呢"), Some(1));
+        let c = [card("甲", "sales"), card("乙", "hallucination")];
+        assert_eq!(best(&c, "how it scales"), None);
+        assert_eq!(best(&c, "about halucination"), Some(1));
     }
 
     #[test]

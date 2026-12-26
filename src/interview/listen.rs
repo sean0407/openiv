@@ -106,8 +106,10 @@ impl SystemSound {
                     .addStreamOutput_type_sampleHandlerQueue_error(ProtocolObject::from_ref(&*output), kind, Some(&queue))
                     .map_err(|e| anyhow!("{}", e.localizedDescription()))?;
             }
-            wait_err(|b| stream.startCaptureWithCompletionHandler(Some(b))).context("listening to the Mac's sound")?;
-            Ok(SystemSound { stream, _output: output, _queue: queue })
+            // Before it starts: it is stopped too if the answer is only late.
+            let sound = SystemSound { stream, _output: output, _queue: queue };
+            wait_err(|b| sound.stream.startCaptureWithCompletionHandler(Some(b))).context("listening to the Mac's sound")?;
+            Ok(sound)
         }
     }
 }
