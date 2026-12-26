@@ -1,6 +1,7 @@
 //! A single question to Claude that may take a while, outside an interview.
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -9,6 +10,8 @@ use serde_json::Value;
 use super::budget::{self, Model, Usage};
 use super::claude::{Client, Out, Trouble};
 use super::coach::Setup;
+use super::import::State;
+use super::Wake;
 
 /// The most `body` can cost: no text has more tokens than bytes.
 pub fn worst(model: Model, body: &Value) -> f64 {
@@ -49,5 +52,55 @@ pub fn ask(setup: Setup, model: Model, body: &Value, stop: &AtomicBool, mut text
     match end {
         Ok(reason) => Ok(reason == "end_turn"),
         Err(why) => bail!("{why}"),
+    }
+}
+
+/// A question under way whose answer is taken in a line at a time. Dropping
+/// it cancels the call.
+pub struct Running<T> {
+    now: Arc<Mutex<(T, State)>>,
+    stop: Arc<AtomicBool>,
+}
+
+impl<T: Clone + Default + Send + 'static> Running<T> {
+    /// `line` puts a line of the answer into what there is so far.
+    pub fn start(setup: Setup, model: Model, body: Value, wake: Wake, mut line: impl FnMut(&mut T, &str) + Send + 'static) -> Running<T> {
+        let r = Running { now: Arc::default(), stop: Arc::default() };
+        let (now, stop) = (r.now.clone(), r.stop.clone());
+        std::thread::spawn(move || {
+            let mut rest = String::new();
+            let end = objc2::rc::autoreleasepool(|_| {
+                ask(setup, model, &body, &stop, |t| {
+                    rest += t;
+                    while let Some(n) = rest.find('\n') {
+                        let l: String = rest.drain(..=n).collect();
+                        line(&mut now.lock().unwrap().0, l.trim());
+                    }
+                    wake();
+                })
+            });
+            let mut n = now.lock().unwrap();
+            // One that was cut off isn't what it was going to say.
+            if matches!(end, Ok(true)) {
+                line(&mut n.0, rest.trim());
+            }
+            n.1 = match end {
+                Ok(whole) => State::Done(whole),
+                Err(e) => State::Failed(format!("{e:#}")),
+            };
+            drop(n);
+            wake();
+        });
+        r
+    }
+
+    pub fn now(&self) -> (T, State) {
+        self.now.lock().unwrap().clone()
+    }
+}
+
+impl<T> Drop for Running<T> {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
     }
 }

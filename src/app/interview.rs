@@ -19,14 +19,19 @@ use crate::interview::claude::KEY;
 use crate::interview::coach::{Ai, Shown};
 use crate::interview::import::{self, Organizer, Page};
 use crate::interview::look::{self, Way};
+use crate::interview::coach::Setup;
+use crate::interview::once::Running;
+use crate::interview::practice;
 use crate::interview::prefs::Prefs;
-use crate::interview::{Consent, Interview, Lang, Log, Phase, Plan, Source, Who};
+use crate::interview::review::{self, Review};
+use crate::interview::{Agreed, Consent, Interview, Lang, Line, Log, Phase, Plan, Source, Who};
 use crate::settings::Settings;
 use crate::tcc::{self, Status};
 
 const ORANGE: Color32 = Color32::from_rgb(0xff, 0x95, 0x00);
 const GREEN: Color32 = Color32::from_rgb(0x28, 0xa7, 0x45);
 const LANGS: [(Lang, &str, bool, &str); 2] = [(Lang::Chinese, "Chinese", true, ""), (Lang::English, "English", true, "")];
+const WATCHING: &str = "● Watching: a picture goes to Claude whenever it changes.";
 const NO_MIC: &str = "OpenIV may not use the microphone. Allow it in System Settings > Privacy & Security > Microphone.";
 /// Quiet for this long after the start: something may be set up wrong.
 const QUIET: Duration = Duration::from_secs(12);
@@ -62,6 +67,9 @@ pub struct State {
     import: Option<Importing>,
     /// Back was clicked once while there were drafts.
     leaving: bool,
+    /// Claude thinks of questions for a practice interview.
+    asking: Option<Running<Vec<String>>>,
+    review: Option<Running<Review>>,
     /// What Claude reads on the screen.
     way: Option<Way>,
     /// An area is being marked.
@@ -172,6 +180,8 @@ impl State {
             job_unsaved: false,
             import: None,
             leaving: false,
+            asking: None,
+            review: None,
             way: None,
             marking: None,
         }
@@ -223,7 +233,7 @@ impl State {
     /// The microphone to listen to, if it is wanted: the one for recordings.
     fn mic(&self, source: &Source) -> Option<Option<String>> {
         match source {
-            Source::System if self.prefs.mic && tcc::mic_status() == Status::Granted => {
+            Source::System | Source::Practice(_, true) if (self.prefs.mic || matches!(source, Source::Practice(..))) && tcc::mic_status() == Status::Granted => {
                 let s = Settings::load();
                 Some(s.mic.as_deref().and_then(|m| crate::camera::pick_mic(m, s.mic_name.as_deref()).id))
             }
@@ -263,6 +273,24 @@ impl State {
         }
     }
 
+    /// A practice interview with these questions.
+    pub fn practice(&mut self, questions: Vec<String>, aloud: bool) {
+        self.save();
+        if self.running() || super::updater::installing() {
+            return;
+        }
+        let source = Source::Practice(questions, aloud);
+        let mic = self.mic(&source);
+        let cards = self.cards.clone();
+        self.live = Some(Interview::start(Agreed::practice(), source, Plan { cards, job: self.job.clone(), lang: self.lang, mic }, Arc::new(super::wake)));
+    }
+
+    /// For the window's self-test.
+    pub fn review_for_test(&mut self) {
+        let lines = [Line { text: "你怎麼處理幻覺".into(), ..Line::default() }];
+        self.review = Some(review::start(Setup::real(), &lines, self.cards.clone(), &self.job, Arc::new(super::wake)));
+    }
+
     /// The window closes: nothing goes on listening unseen, and the text and
     /// the consent are gone.
     pub fn closed(&mut self) {
@@ -296,7 +324,7 @@ impl State {
     /// Ready for the next one, which needs its own consent.
     fn again(&mut self) {
         self.live = None;
-        self.marking = None;
+        (self.marking, self.asking, self.review) = (None, None, None);
         self.key.clear();
         self.refresh();
         self.consent = Consent::default();
@@ -370,6 +398,9 @@ pub fn window(ui: &mut Ui, st: &mut State) {
                 });
             });
         });
+    if log.as_ref().is_some_and(|l| l.phase != Phase::Listening) {
+        st.marking = None;
+    }
     match &log {
         _ if st.marking.is_some() => marking(ui, st),
         Some(log) => running(ui, st, log),
@@ -410,6 +441,146 @@ fn heading(ui: &mut Ui, title: &str) {
     ui.add_space(16.0);
     ui.label(RichText::new(t(title)).font(theme::semibold(BODY)));
     ui.add_space(6.0);
+}
+
+/// Practice for this job, with Claude's questions.
+fn practicing(ui: &mut Ui, st: &mut State) {
+    heading(ui, "Practice first");
+    let now = st.asking.as_ref().map(Running::now);
+    let mut problem = None;
+    match &now {
+        Some((q, import::State::Done(_))) if !q.is_empty() => {
+            st.asking = None;
+            st.practice(q.clone(), true);
+            return;
+        }
+        Some((_, import::State::Done(_))) => problem = Some(t("Claude had no questions. Try again.").to_string()),
+        Some((_, import::State::Failed(e))) => problem = Some(tf("Claude didn't answer: {}", &[&t(e)])),
+        _ => {}
+    }
+    let working = matches!(now, Some((_, import::State::Working)));
+    w::card(ui, |ui| {
+        w::row(ui, "A short interview for this job", |ui| {
+            let some = !st.job.trim().is_empty() || st.cards.iter().any(|c| !c.points.trim().is_empty());
+            if working {
+                if ui.button(t("Cancel")).clicked() {
+                    st.asking = None;
+                }
+            } else if ui.add_enabled(some && st.has_key, Button::new(t("Practice"))).clicked() {
+                if tcc::mic_status() != Status::Granted {
+                    tcc::request_all(false, true, false, Duration::ZERO);
+                }
+                st.asking = Some(practice::questions(Setup::real(), &st.cards, &st.job, st.lang, Arc::new(super::wake)));
+            }
+        });
+        if working {
+            ui.label(RichText::new(t("Claude is thinking of questions…")).size(SECONDARY + 1.0).color(theme::accent()));
+        } else {
+            let cost = format!("{:.2}", practice::most(&st.cards, &st.job, st.lang) + 0.005);
+            w::hint(ui, &tf("Claude thinks of {} questions, this Mac says them aloud, and you answer. No one else hears it. The questions cost at most US${}.", &[&practice::QUESTIONS.to_string(), &cost]));
+        }
+        if !st.has_key {
+            w::hint(ui, "Needs a Claude API key.");
+        }
+        if let Some(e) = &problem {
+            ui.add(Label::new(RichText::new(e).size(SECONDARY + 1.0).color(ORANGE)).wrap());
+        }
+    });
+}
+
+/// Where a practice interview is.
+fn question(ui: &mut Ui, st: &State, p: &practice::Shown) {
+    let pal = theme::pal(ui);
+    egui::Panel::top("interview-question").frame(egui::Frame::NONE.fill(pal.window).inner_margin(Margin::symmetric(16, 8))).show(ui, |ui| {
+        let (n, of) = (p.at + 1, p.questions.len());
+        ui.allocate_ui_with_layout(vec2(ui.available_width(), 26.0), Layout::right_to_left(Align::Center), |ui| {
+            if ui.button(t(if n < of { "Next Question" } else { "Finish" })).clicked()
+                && let Some(l) = &st.live
+            {
+                l.next();
+            }
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                let text = tf("Practice: question {} of {}", &[&n.to_string(), &of.to_string()]);
+                ui.add(Label::new(RichText::new(text).font(theme::semibold(SECONDARY + 1.0)).color(pal.secondary)).truncate());
+            });
+        });
+        if let Some(q) = p.questions.get(p.at) {
+            ui.add(Label::new(RichText::new(q).size(BODY)).wrap());
+        }
+    });
+}
+
+/// After an interview: how it went.
+fn reviewed(ui: &mut Ui, st: &mut State, log: &Log) {
+    let Some(r) = &st.review else {
+        if !log.cloud || log.lines.is_empty() {
+            return;
+        }
+        w::card(ui, |ui| {
+            w::row(ui, "How did each answer go?", |ui| {
+                if ui.add_enabled(st.has_key, Button::new(t("Review"))).clicked() {
+                    st.review = Some(review::start(Setup::real(), &log.lines, st.cards.clone(), &st.job, Arc::new(super::wake)));
+                }
+            });
+            let cost = format!("{:.2}", review::most(&log.lines, &st.cards, &st.job) + 0.005);
+            w::hint(ui, &tf("Sends the whole text and your cards to Claude. It costs at most US${}.", &[&cost]));
+        });
+        ui.add_space(10.0);
+        return;
+    };
+    let (r, state) = r.now();
+    label(ui, "Review");
+    review_items(ui, &r);
+    match &state {
+        import::State::Working => {
+            ui.label(RichText::new(t("Claude is going through it…")).color(theme::accent()));
+        }
+        import::State::Done(true) if r.items.is_empty() => w::hint(ui, "Claude found no questions in the text."),
+        import::State::Done(true) => {}
+        import::State::Done(false) => w::hint(ui, "The answer was too long, so the last questions may be missing."),
+        import::State::Failed(e) => {
+            ui.add(Label::new(RichText::new(tf("Claude didn't answer: {}", &[&t(e)])).size(SECONDARY + 1.0).color(ORANGE)).wrap());
+        }
+    }
+    if matches!(state, import::State::Failed(_)) && ui.button(t("Try Again")).clicked() {
+        st.review = None;
+    }
+    ui.add_space(12.0);
+}
+
+fn review_items(ui: &mut Ui, r: &Review) {
+    let p = theme::pal(ui);
+    for i in &r.items {
+        w::card(ui, |ui| {
+            ui.add(Label::new(RichText::new(&i.question).font(theme::semibold(BODY + 1.0))).wrap());
+            let missed: Vec<String> = i.missed.iter().map(|(text, card)| format!("{text}\n{}", tf("From: {}", &[card]))).collect();
+            for (title, color, points) in [("Went well", GREEN, &i.good), ("Could be better", ORANGE, &i.better), ("You could have said", theme::accent(), &missed)] {
+                if points.is_empty() {
+                    continue;
+                }
+                ui.add_space(4.0);
+                ui.label(RichText::new(t(title)).font(theme::semibold(SECONDARY)).color(color));
+                for point in points {
+                    ui.add(Label::new(RichText::new(point).size(BODY)).wrap());
+                }
+            }
+        });
+        ui.add_space(8.0);
+    }
+    if !r.next.is_empty() {
+        w::card(ui, |ui| {
+            ui.label(RichText::new(t("Practice next")).font(theme::semibold(BODY + 1.0)));
+            for n in &r.next {
+                bullet(ui, |ui| {
+                    ui.add(Label::new(RichText::new(n).size(BODY)).wrap());
+                });
+            }
+        });
+        ui.add_space(8.0);
+    }
+    if r.dropped > 0 {
+        ui.label(RichText::new(tf("{} lines were left out: their numbers or cards don't exist.", &[&r.dropped.to_string()])).size(SECONDARY).color(p.secondary));
+    }
 }
 
 fn prepare(ui: &mut Ui, st: &mut State) {
@@ -498,6 +669,7 @@ fn prepare(ui: &mut Ui, st: &mut State) {
         });
         heading(ui, "Claude");
         claude(ui, st);
+        practicing(ui, st);
         heading(ui, "This job");
         ui.add_enabled_ui(!st.locked, |ui| {
             w::card(ui, |ui| {
@@ -844,7 +1016,7 @@ fn reader(ui: &mut Ui, st: &mut State, log: &Log) {
             ui.add(Label::new(RichText::new(text).size(SECONDARY).color(color)).wrap());
         };
         if log.look.auto.is_some() {
-            say(ui, t("● Watching: a picture goes to Claude whenever it changes.").into(), ORANGE);
+            say(ui, t(WATCHING).into(), ORANGE);
         }
         if let Some(e) = &log.look.problem {
             say(ui, tf("The screen isn't read: {}", &[&t(e)]), ORANGE);
@@ -885,6 +1057,10 @@ fn marking(ui: &mut Ui, st: &mut State) {
         });
     });
     egui::CentralPanel::default().frame(egui::Frame::NONE.fill(p.sidebar).inner_margin(Margin::same(16))).show(ui, |ui| {
+        if st.live.as_ref().is_some_and(|l| l.log().look.auto.is_some()) {
+            ui.add(Label::new(RichText::new(t(WATCHING)).size(SECONDARY).color(ORANGE)).wrap());
+            ui.add_space(4.0);
+        }
         w::hint(ui, "Drag over the part to read. A larger window makes it easier.");
         ui.add_space(8.0);
         if let Some(e) = &m.problem {
@@ -923,6 +1099,9 @@ fn running(ui: &mut Ui, st: &mut State, log: &Log) {
     // The next interview starts in the one that works.
     st.lang = log.lang;
     let p = theme::pal(ui);
+    if let Some(p) = log.practice.as_ref().filter(|_| matches!(log.phase, Phase::Listening)) {
+        question(ui, st, p);
+    }
     if log.look.on && log.phase == Phase::Listening {
         reader(ui, st, log);
     }
@@ -995,6 +1174,9 @@ fn running(ui: &mut Ui, st: &mut State, log: &Log) {
             ui.add(Label::new(RichText::new(tf("Listening stopped: {}", &[&t(why)])).color(ORANGE)).wrap());
         }
         ui.add_space(14.0);
+        if matches!(log.phase, Phase::Ended(_)) {
+            reviewed(ui, st, log);
+        }
         let c = &log.coach;
         ai(ui, c);
         match &log.shown {
@@ -1004,7 +1186,7 @@ fn running(ui: &mut Ui, st: &mut State, log: &Log) {
                 }
                 card(ui, &s.card);
             }
-            None if st.consent.suggestions => w::hint(ui, "The card that fits the question appears here."),
+            None if st.consent.suggestions || log.practice.is_some() => w::hint(ui, "The card that fits the question appears here."),
             None => w::hint(ui, "Suggestions are off: they didn't agree to them."),
         }
     });

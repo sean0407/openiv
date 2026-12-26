@@ -91,9 +91,14 @@ impl Terms {
 
     pub fn fix(&self, text: &str) -> String {
         // Characters the model for Taiwan mixes up.
-        let text = MIXED_UP.iter().fold(text.to_string(), |t, (a, b)| if t.contains(a) { t.replace(a, b) } else { t });
-        // "關係統計" isn't one of them.
-        let text = text.replace("關系統", "關係統");
+        let mut text = text.to_string();
+        for (a, b) in MIXED_UP {
+            // "關係統計" isn't one of them.
+            let at: Vec<usize> = text.match_indices(a).map(|m| m.0).filter(|i| a != "係統" || !text[..*i].ends_with('關')).collect();
+            for i in at.into_iter().rev() {
+                text.replace_range(i..i + a.len(), b);
+            }
+        }
         self.terms(&text)
     }
 
@@ -180,9 +185,9 @@ mod tests {
     #[test]
     fn other_words_stay() {
         let t = terms();
-        for s in ["What is your reputation?", "Tell me about the evolution of the platform.", "你好，沒有英文", "", "other frameworks", "How do you control the costs?", "a contact person", "RAG、hallucination", "we built a platform", "It is a regulation", "關係統計", "GitLab"] {
+        for s in ["What is your reputation?", "Tell me about the evolution of the platform.", "你好，沒有英文", "", "other frameworks", "How do you control the costs?", "a contact person", "RAG、hallucination", "we built a platform", "It is a regulation", "關係統計", "相關系統", "GitLab"] {
             assert_eq!(t.fix(s), s);
         }
-        assert_eq!(Terms::default().fix("Holusonation 的迴答"), "Holusonation 的回答");
+        assert_eq!(Terms::default().fix("係統的迴答"), "系統的回答");
     }
 }

@@ -152,16 +152,27 @@ pub(super) fn plain(s: &str) -> String {
     s.replace('<', "＜").replace('>', "＞")
 }
 
-fn request(model: Model, cards: &[Card], job: &str, heard: &str, picture: Option<&Picture>) -> Value {
-    let mut system = format!("{RULES}\n\n");
+/// The job and the cards, for Claude.
+pub(super) fn about(cards: &[Card], job: &str) -> String {
+    let mut out = String::new();
     if !job.trim().is_empty() {
         let job: String = job.trim().chars().take(super::cards::JOB_ROOM).collect();
-        system += &format!("<職缺>\n{}\n</職缺>\n", plain(&job));
+        out += &format!("<職缺>\n{}\n</職缺>\n", plain(&job));
     }
     for (i, c) in cards.iter().enumerate() {
-        let c = [&c.title, &c.keywords, &c.points].map(|s| plain(s.trim()));
-        system += &format!("<經歷卡 編號=\"{}\">\n標題：{}\n關鍵字：{}\n內容：\n{}\n</經歷卡>\n", i + 1, c[0], c[1], c[2]);
+        let c = [&c.title, &c.keywords, &c.points, &c.missing.join("、")].map(|s| plain(s.trim()));
+        out += &format!("<經歷卡 編號=\"{}\">\n標題：{}\n關鍵字：{}\n內容：\n{}\n", i + 1, c[0], c[1], c[2]);
+        if !c[3].is_empty() {
+            out += &format!("還沒寫清楚的：{}\n", c[3]);
+        }
+        out += "</經歷卡>\n";
     }
+    out
+}
+
+fn request(model: Model, cards: &[Card], job: &str, heard: &str, picture: Option<&Picture>) -> Value {
+    let mut system = format!("{RULES}\n\n");
+    system += &about(cards, job);
     let skip = heard.chars().count().saturating_sub(RECENT);
     let recent: String = heard.chars().skip(skip).collect();
     let mut body = json!({
@@ -613,7 +624,8 @@ fn follow(setup: Setup, cards: Vec<Card>, job: String, log: &Arc<Mutex<Log>>, st
         log.lock().unwrap().coach.ai = ai;
         wake();
     };
-    let cards: Vec<Card> = cards.into_iter().filter(|c| !c.points.trim().is_empty()).collect();
+    // What is still missing on a card is of no help now.
+    let cards: Vec<Card> = cards.into_iter().filter(|c| !c.points.trim().is_empty()).map(|c| Card { missing: vec![], ..c }).collect();
     if cards.is_empty() {
         say(Ai::NoCards);
         return Ok(());
@@ -636,7 +648,7 @@ fn follow(setup: Setup, cards: Vec<Card>, job: String, log: &Arc<Mutex<Log>>, st
     // Before the last question, to ask it once more if that failed.
     let (mut before, mut again) = (None::<usize>, false);
     // What was on the screen last, and since when; and whether to try it again.
-    let (mut seen, mut retry) = (None::<(Arc<Picture>, Instant)>, false);
+    let (mut seen, mut retry) = (None::<(Arc<Picture>, Instant, usize)>, false);
     let r = loop {
         if stop.load(Ordering::SeqCst) {
             break Ok(());
@@ -663,17 +675,20 @@ fn follow(setup: Setup, cards: Vec<Card>, job: String, log: &Arc<Mutex<Log>>, st
         let since = loud.map_or(changed, |t| t.min(changed));
         // A picture doesn't wait for words; one that wasn't asked for waits
         // for the answer before it.
-        let picture = {
+        let (picture, turn) = {
             let mut l = log.lock().unwrap();
             let go = Instant::now() >= wait_until && l.look.waiting.as_ref().is_some_and(|p| !p.auto || (coach.now.is_none() && !question));
-            if go { l.look.waiting.take() } else { None }
+            (if go { l.look.waiting.take() } else { None }, l.look.turn)
         };
-        seen = seen.filter(|s| s.1.elapsed() < STAYS);
+        seen = seen.filter(|s| s.1.elapsed() < STAYS && (!s.0.auto || s.2 == turn));
         if let Some(p) = picture {
             retry = !seen.as_ref().is_some_and(|s| Arc::ptr_eq(&s.0, &p));
+            // A question that this one takes the place of.
+            before = before.filter(|_| coach.now.is_some() || !retry).or(question.then_some(asked));
+            again = false;
             // The words so far go along.
-            (asked, before, asked_at, follow_ups) = (letters(&last), None, Some(Instant::now()), 0);
-            seen = Some((p.clone(), Instant::now()));
+            (asked, asked_at, follow_ups) = (letters(&last), Some(Instant::now()), 0);
+            seen = Some((p.clone(), Instant::now(), turn));
             match coach.ask(&talk, Instant::now(), Some(&p)) {
                 Ok(true) => {}
                 Ok(false) => break Ok(()),
@@ -701,10 +716,11 @@ fn follow(setup: Setup, cards: Vec<Card>, job: String, log: &Arc<Mutex<Log>>, st
             Ok(Some(wait)) if wait > Duration::ZERO => {
                 wait_until = Instant::now() + wait;
                 // Later than this it is no help any more.
-                if wait <= SAME && let Some(b) = before.filter(|_| !again) {
-                    (asked, again) = (b, true);
-                } else if wait <= SAME && std::mem::take(&mut retry) && let Some(s) = &seen {
+                if wait <= SAME && std::mem::take(&mut retry) && let Some(s) = &seen {
                     log.lock().unwrap().look.waiting.get_or_insert(s.0.clone());
+                } else if wait <= SAME && let Some(b) = before.filter(|_| !again) {
+                    // The second time without a picture.
+                    (asked, again, seen) = (b, true, None);
                 }
             }
             Ok(Some(_)) => {}

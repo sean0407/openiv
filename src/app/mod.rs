@@ -2057,6 +2057,12 @@ impl SelfTest {
                         }
                         println!("selftest: started with consent={}", iv.running());
                     }
+                    if std::env::var_os("REC_INTERVIEW_PRACTICE").is_some() {
+                        iv.practice(vec!["請你介紹一個跟這個職位最相關的專案，你負責什麼，結果怎麼樣？".into(), "如果上線前一天發現答案會出錯，你會怎麼決定要不要延後？".into()], false);
+                    }
+                    if std::env::var_os("REC_INTERVIEW_REVIEW").is_some() {
+                        iv.review_for_test();
+                    }
                     self.step = 1;
                 }
                 1 if app.shot.is_none() && t > 2.0 => {

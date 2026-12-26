@@ -23,6 +23,8 @@ pub const RATE: f64 = 48000.0;
 /// What a source of sound hands over.
 pub enum Sound {
     Samples(Vec<f32>),
+    /// The person ended it in macOS's own menu.
+    Stopped(String),
     /// From the microphone.
     Mine(Vec<f32>),
     /// It stopped by itself; why.
@@ -70,7 +72,9 @@ define_class!(
     unsafe impl SCStreamDelegate for Output {
         #[unsafe(method(stream:didStopWithError:))]
         unsafe fn did_stop(&self, _stream: &SCStream, error: &NSError) {
-            self.send(Sound::Lost(error.localizedDescription().to_string()));
+            let why = error.localizedDescription().to_string();
+            // SCStreamErrorUserStopped
+            self.send(if error.code() == -3817 { Sound::Stopped(why) } else { Sound::Lost(why) });
         }
     }
 );
@@ -93,6 +97,15 @@ pub struct SystemSound {
 impl SystemSound {
     /// `mic`: the microphone too, by its ID; None in it for the Mac's own choice.
     pub fn start(to: SyncSender<Sound>, mic: Option<Option<String>>) -> Result<SystemSound> {
+        SystemSound::with(to, mic, true)
+    }
+
+    /// Only the microphone.
+    pub fn microphone(to: SyncSender<Sound>, mic: Option<String>) -> Result<SystemSound> {
+        SystemSound::with(to, Some(mic), false)
+    }
+
+    fn with(to: SyncSender<Sound>, mic: Option<Option<String>>, mac: bool) -> Result<SystemSound> {
         let displays = crate::screen::displays()?;
         let display = &displays.first().context("no display is connected")?.display;
         // SAFETY: plain ScreenCaptureKit calls; `output` and the queue live as
@@ -105,7 +118,7 @@ impl SystemSound {
             conf.setHeight(2);
             conf.setMinimumFrameInterval(CMTime::new(1, 1));
             conf.setShowsCursor(false);
-            conf.setCapturesAudio(true);
+            conf.setCapturesAudio(mac);
             conf.setSampleRate(RATE as isize);
             conf.setChannelCount(2);
             conf.setExcludesCurrentProcessAudio(true);
@@ -117,7 +130,7 @@ impl SystemSound {
             let output: Retained<Output> = msg_send![super(output), init];
             let stream = SCStream::initWithFilter_configuration_delegate(SCStream::alloc(), &filter, &conf, Some(ProtocolObject::from_ref(&*output)));
             let queue = DispatchQueue::new("openiv.interview.sound", None);
-            for kind in [SCStreamOutputType::Screen, SCStreamOutputType::Audio].into_iter().chain(mic.is_some().then_some(SCStreamOutputType::Microphone)) {
+            for kind in [SCStreamOutputType::Screen].into_iter().chain(mac.then_some(SCStreamOutputType::Audio)).chain(mic.is_some().then_some(SCStreamOutputType::Microphone)) {
                 stream
                     .addStreamOutput_type_sampleHandlerQueue_error(ProtocolObject::from_ref(&*output), kind, Some(&queue))
                     .map_err(|e| anyhow!("{}", e.localizedDescription()))?;

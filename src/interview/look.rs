@@ -17,6 +17,7 @@ use objc2_core_graphics::*;
 use objc2_foundation::{NSDataBase64EncodingOptions, NSDictionary, NSError, NSNumber};
 use objc2_screen_capture_kit::{SCScreenshotManager, SCStreamConfiguration};
 
+use super::coach::Ai;
 use super::{Log, Phase, Wake};
 use crate::screen::{Hide, Listed, Pick, Target};
 
@@ -62,6 +63,8 @@ pub struct Shown {
     pub busy: bool,
     /// What is watched for changes.
     pub auto: Option<Way>,
+    /// Counts the changes of `auto`.
+    pub turn: usize,
     pub problem: Option<String>,
     /// Claude found nothing to answer in the one the person asked for.
     pub empty: bool,
@@ -256,6 +259,8 @@ pub fn take(log: &Arc<Mutex<Log>>, way: Way, wake: Wake) {
 fn hand_in(log: &Mutex<Log>, r: Result<Picture>) {
     let mut l = log.lock().unwrap();
     match r {
+        // The one the person asked for goes first.
+        Ok(p) if p.auto && l.look.waiting.as_ref().is_some_and(|w| !w.auto) => {}
         Ok(p) if l.phase == Phase::Listening => (l.look.waiting, l.look.problem) = (Some(Arc::new(p)), None),
         Ok(_) => {}
         Err(e) => l.look.problem = Some(e.to_string()),
@@ -268,7 +273,10 @@ pub fn watch(log: Arc<Mutex<Log>>, stop: Arc<AtomicBool>, wake: Wake) {
     while !stop.load(Ordering::SeqCst) {
         std::thread::sleep(Duration::from_millis(100));
         let want = {
-            let l = log.lock().unwrap();
+            let mut l = log.lock().unwrap();
+            if matches!(l.coach.ai, Ai::NoKey | Ai::NoCards | Ai::Limit | Ai::Stopped(_)) {
+                l.look.auto = None;
+            }
             l.look.auto.clone().filter(|_| l.look.on && l.phase == Phase::Listening)
         };
         if want != on {

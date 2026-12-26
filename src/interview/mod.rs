@@ -13,7 +13,9 @@ pub mod listen;
 pub mod look;
 pub mod once;
 pub mod own;
+pub mod practice;
 pub mod prefs;
+pub mod review;
 pub mod terms;
 
 use std::io::{BufRead, BufReader, Write};
@@ -59,6 +61,11 @@ impl Consent {
 }
 
 impl Agreed {
+    /// Practice, with nobody on the other side.
+    pub fn practice() -> Agreed {
+        Agreed(Consent { told: true, transcript: true, suggestions: true, cloud: true, screen: false })
+    }
+
     pub fn suggestions(&self) -> bool {
         self.0.suggestions
     }
@@ -112,6 +119,8 @@ pub enum Source {
     File(PathBuf),
     /// And another file as the microphone.
     Both(PathBuf, PathBuf),
+    /// Questions that macOS says; aloud, or only to the transcriber.
+    Practice(Vec<String>, bool),
     /// Nothing, for a minute.
     #[cfg(test)]
     Silence,
@@ -196,6 +205,10 @@ pub struct Log {
     base: f64,
     said: Option<(f64, f64)>,
     pub coach: coach::Shown,
+    /// The text may go to an AI in the cloud.
+    pub cloud: bool,
+    /// If this is one.
+    pub practice: Option<practice::Shown>,
     pub look: look::Shown,
     pub mine: Mine,
     terms: Arc<Terms>,
@@ -491,8 +504,12 @@ impl Interview {
         let Plan { cards, job, lang, mic } = plan;
         let terms = Arc::new(Terms::new(&cards, &job));
         let mine = Mine { on: mic.is_some(), ..Mine::default() };
+        let practice = match &source {
+            Source::Practice(questions, aloud) => Some(practice::Shown { questions: questions.clone(), aloud: *aloud, ..practice::Shown::default() }),
+            _ => None,
+        };
         let look = look::Shown { on: agreed.screen(), ..look::Shown::default() };
-        let log = Arc::new(Mutex::new(Log { lang, want: lang, terms, mine, look, ..Log::default() }));
+        let log = Arc::new(Mutex::new(Log { lang, want: lang, terms, mine, look, practice, cloud: agreed.cloud(), ..Log::default() }));
         let stop = Arc::new(AtomicBool::new(false));
         // By itself: it may wait for the network, or for the person to let it
         // read the key, and the interview doesn't.
@@ -527,6 +544,20 @@ impl Interview {
         self.log().want = lang;
     }
 
+    /// The next question of a practice interview; after the last it ends.
+    pub fn next(&self) {
+        let mut l = self.log();
+        let Some(p) = &mut l.practice else { return };
+        let last = p.at + 1 >= p.questions.len();
+        if !last {
+            p.at += 1;
+        }
+        drop(l);
+        if last {
+            self.stop();
+        }
+    }
+
     /// Have Claude read what is on the screen there.
     pub fn look(&self, way: look::Way, wake: Wake) {
         look::take(&self.log, way, wake);
@@ -536,6 +567,11 @@ impl Interview {
     pub fn watch(&self, way: Option<look::Way>) {
         let mut l = self.log();
         l.look.auto = way.filter(|_| l.look.on);
+        // The last one's pictures are over with it.
+        l.look.turn += 1;
+        if l.look.waiting.as_ref().is_some_and(|p| p.auto) {
+            l.look.waiting = None;
+        }
     }
 
     /// Stop listening. The last words still come in for a moment.
@@ -771,7 +807,7 @@ fn change_language(ear: &mut Ear, next: &mut Option<Ear>, start: &dyn Fn(usize, 
 
 /// Sound from `source` to `ear` until it ends or is stopped.
 #[allow(clippy::too_many_arguments)]
-fn feed(source: Source, mic: Option<Option<String>>, ear: &mut Ear, start: &dyn Fn(usize, Lang) -> Result<Ear>, own: &mut Option<Own>, step: &dyn Fn(&mut Own, Lang) -> Result<()>, log: &Mutex<Log>, stop: &Arc<AtomicBool>, wake: &Wake) -> Result<()> {
+fn feed(source: Source, mic: Option<Option<String>>, ear: &mut Ear, start: &dyn Fn(usize, Lang) -> Result<Ear>, own: &mut Option<Own>, step: &dyn Fn(&mut Own, Lang) -> Result<()>, log: &Arc<Mutex<Log>>, stop: &Arc<AtomicBool>, wake: &Wake) -> Result<()> {
     // Loading the model takes a moment, fetching it for the first time longer.
     loop {
         if stop.load(Ordering::SeqCst) {
@@ -800,6 +836,21 @@ fn feed(source: Source, mic: Option<Option<String>>, ear: &mut Ear, start: &dyn 
             }
             r => Some(r?),
         },
+        Source::Practice(..) => {
+            let (theirs, stop, lang, to) = (Arc::clone(log), stop.clone(), ear.lang, tx.clone());
+            std::thread::spawn(move || {
+                if let Err(e) = objc2::rc::autoreleasepool(|_| practice::ask(&theirs, lang, to.clone(), &stop)) {
+                    let _ = to.send(Sound::Lost(format!("{e:#}")));
+                }
+            });
+            match mic.map(|m| SystemSound::microphone(tx, m)) {
+                Some(Err(e)) => {
+                    log.lock().unwrap().mine.problem = Some(format!("{e:#}"));
+                    None
+                }
+                r => r.transpose()?,
+            }
+        }
         Source::File(path) => {
             let mut samples = read_file(&path)?;
             // The other side listens for a while after the last question.
@@ -865,6 +916,7 @@ fn feed(source: Source, mic: Option<Option<String>>, ear: &mut Ear, start: &dyn 
                     without(own, r);
                 }
             }
+            Ok(Sound::Stopped(why)) => bail!("{why}"),
             // Perhaps the microphone was unplugged: go on with their words.
             Ok(Sound::Lost(why)) if ours && own.is_some() => {
                 without(own, Err(anyhow::anyhow!(why)));
@@ -1316,6 +1368,47 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "needs Apple's speech model for Taiwan Mandarin"]
+    fn practice_asks_one_question_after_the_other() {
+        let (_sent, setup) = api(200.0, stream("NOQ"));
+        let questions = vec!["請你介紹一下自己的工作經驗。".to_string(), "你怎麼安排工作的優先順序？".into()];
+        let iv = Interview::with(transcriber(), setup, Agreed::practice(), Source::Practice(questions, false), Plan { cards: vec![card()], ..Plan::default() }, Arc::new(|| {}));
+        let wait = |what: &str| {
+            let t = Instant::now();
+            while !iv.log().text().contains(what) {
+                assert!(t.elapsed() < Duration::from_secs(15) && !iv.is_over(), "{what}: {:?}", iv.log());
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
+        wait("介紹");
+        assert!(!iv.log().text().contains("順序"));
+        iv.next();
+        wait("順序");
+        assert_eq!(iv.log().practice.as_ref().unwrap().at, 1);
+        iv.next();
+        assert_eq!(ends_within(&iv, 8), Phase::Ended(None));
+    }
+
+    #[test]
+    fn questions_and_a_review_come_line_by_line() {
+        let done = |r: &dyn Fn() -> import::State| {
+            let t = Instant::now();
+            while r() == import::State::Working {
+                assert!(t.elapsed() < Duration::from_secs(8));
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let (_sent, setup) = api(200.0, stream("題目如下\n- 請介紹自己的經驗\n- 你怎麼排班？\n- 為什麼想來"));
+        let q = practice::questions(setup, &[card()], "護理師", Lang::Chinese, Arc::new(|| {}));
+        done(&|| q.now().1);
+        assert_eq!(q.now(), (["請介紹自己的經驗", "你怎麼排班？", "為什麼想來"].map(String::from).into(), import::State::Done(true)));
+        let (_sent, setup) = api(0.0001, stream("Q: 甲"));
+        let r = review::start(setup, &[], vec![card()], "", Arc::new(|| {}));
+        done(&|| r.now().1);
+        assert!(matches!(r.now().1, import::State::Failed(e) if e.contains("limit")), "the month's limit holds here too");
+    }
+
+    #[test]
     fn a_picture_of_the_screen_is_asked_about() {
         let (sent, setup) = api(200.0, stream("Q: 知識庫\n- [畫面] 3 秒內回答\n- [1] 準確率 92%\n- [1] 準確率 95%"));
         let iv = with_coach(QUIET, ALL, setup);
@@ -1329,6 +1422,44 @@ mod tests {
         iv.look(look::Way::File("/nowhere.png".into()), Arc::new(|| {}));
         std::thread::sleep(Duration::from_millis(500));
         assert!(iv.log().look.problem.is_some() && sent.try_recv().is_err());
+    }
+
+    /// Not even with the next question.
+    #[test]
+    fn a_watched_picture_is_gone_once_it_is_turned_off() {
+        let (sent, setup) = api(200.0, stream("NOQ"));
+        let script = r#"echo '{"type":"ready"}'; sleep 5; echo '{"type":"final","text":"你怎麼處理幻覺？","start":4,"end":5}'; exec sleep 30"#;
+        let iv = with_coach(script, ALL, setup);
+        iv.watch(Some(question()));
+        std::thread::sleep(Duration::from_millis(3800));
+        iv.watch(None);
+        std::thread::sleep(Duration::from_millis(3500));
+        let pictures: Vec<bool> = sent.try_iter().map(|b| b.contains("image/jpeg")).collect();
+        assert_eq!(pictures, [true, false]);
+    }
+
+    /// A picture takes the place of a question that Claude is on; if it
+    /// fails, the question still gets its answer.
+    #[test]
+    fn a_failing_picture_doesnt_cost_the_question() {
+        let (sent, setup) = api(200.0, "HTTP/1.1 529 Overloaded\r\nconnection: close\r\ncontent-length: 2\r\n\r\n{}".into());
+        let script = r#"echo '{"type":"ready"}'; sleep 1; echo '{"type":"partial","text":"你怎麼處理幻覺"}'; exec sleep 30"#;
+        let iv = with_coach(script, ALL, setup);
+        std::thread::sleep(Duration::from_millis(1300));
+        iv.look(question(), Arc::new(|| {}));
+        std::thread::sleep(Duration::from_secs(8));
+        let pictures: Vec<bool> = sent.try_iter().map(|b| b.contains("image/jpeg")).collect();
+        assert_eq!(pictures, [true, true, false]);
+    }
+
+    #[test]
+    fn it_stops_watching_when_claude_is_gone() {
+        let (_sent, setup) = api(0.0001, stream("NOQ"));
+        let iv = with_coach(ASKS, ALL, setup);
+        iv.watch(Some(question()));
+        until(&iv, |s| s.ai == coach::Ai::Limit);
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(iv.log().look.auto.is_none());
     }
 
     #[test]
