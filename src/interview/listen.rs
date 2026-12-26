@@ -1,0 +1,119 @@
+//! What the Mac plays (the other side of a call), apart from any recording:
+//! a capture of its own, that runs only while an interview does. OpenIV's own
+//! sounds are left out.
+
+use std::sync::Mutex;
+use std::sync::mpsc::{SyncSender, TrySendError};
+
+use anyhow::{Context, Result, anyhow};
+use dispatch2::{DispatchQueue, DispatchRetained};
+use objc2::rc::Retained;
+use objc2::runtime::ProtocolObject;
+use objc2::{AnyThread, DefinedClass, define_class, msg_send};
+use objc2_core_media::{CMSampleBuffer, CMTime};
+use objc2_foundation::{NSArray, NSError, NSObject, NSObjectProtocol};
+use objc2_screen_capture_kit::*;
+
+use crate::screen::wait_err;
+
+/// Samples a second, in mono.
+pub const RATE: f64 = 48000.0;
+
+/// What a source of sound hands over.
+pub enum Sound {
+    Samples(Vec<f32>),
+    /// It stopped by itself; why.
+    Lost(String),
+    /// The file is over.
+    End,
+}
+
+pub struct Ivars {
+    to: Mutex<SyncSender<Sound>>,
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[name = "OpenIVSystemSound"]
+    #[ivars = Ivars]
+    struct Output;
+
+    unsafe impl NSObjectProtocol for Output {}
+
+    unsafe impl SCStreamOutput for Output {
+        #[unsafe(method(stream:didOutputSampleBuffer:ofType:))]
+        unsafe fn did_output(&self, _stream: &SCStream, sb: &CMSampleBuffer, kind: SCStreamOutputType) {
+            // The picture (2 x 2 pixels) is thrown away.
+            if kind != SCStreamOutputType::Audio || !unsafe { sb.is_valid() } {
+                return;
+            }
+            let Some((_, rate, frames)) = crate::mixer::decode(sb) else { return };
+            if rate != RATE {
+                self.send(Sound::Lost(format!("system audio came at {rate} Hz")));
+                return;
+            }
+            self.send(Sound::Samples(frames.iter().map(|f| (f[0] + f[1]) / 2.0).collect()));
+        }
+    }
+
+    unsafe impl SCStreamDelegate for Output {
+        #[unsafe(method(stream:didStopWithError:))]
+        unsafe fn did_stop(&self, _stream: &SCStream, error: &NSError) {
+            self.send(Sound::Lost(error.localizedDescription().to_string()));
+        }
+    }
+);
+
+impl Output {
+    fn send(&self, s: Sound) {
+        // Never wait on the capture's queue; the receiver holds many seconds.
+        if let Err(TrySendError::Full(Sound::Samples(_))) = self.ivars().to.lock().unwrap().try_send(s) {
+            eprintln!("rec: interview: sound dropped, the transcriber is behind");
+        }
+    }
+}
+
+pub struct SystemSound {
+    stream: Retained<SCStream>,
+    _output: Retained<Output>,
+    _queue: DispatchRetained<DispatchQueue>,
+}
+
+impl SystemSound {
+    pub fn start(to: SyncSender<Sound>) -> Result<SystemSound> {
+        let displays = crate::screen::displays()?;
+        let display = &displays.first().context("no display is connected")?.display;
+        // SAFETY: plain ScreenCaptureKit calls; `output` and the queue live as
+        // long as the stream.
+        unsafe {
+            let filter = SCContentFilter::initWithDisplay_excludingWindows(SCContentFilter::alloc(), display, &NSArray::new());
+            let conf = SCStreamConfiguration::new();
+            // There is no capture without a picture: as little as possible.
+            conf.setWidth(2);
+            conf.setHeight(2);
+            conf.setMinimumFrameInterval(CMTime::new(1, 1));
+            conf.setShowsCursor(false);
+            conf.setCapturesAudio(true);
+            conf.setSampleRate(RATE as isize);
+            conf.setChannelCount(2);
+            conf.setExcludesCurrentProcessAudio(true);
+            let output = Output::alloc().set_ivars(Ivars { to: Mutex::new(to) });
+            let output: Retained<Output> = msg_send![super(output), init];
+            let stream = SCStream::initWithFilter_configuration_delegate(SCStream::alloc(), &filter, &conf, Some(ProtocolObject::from_ref(&*output)));
+            let queue = DispatchQueue::new("openiv.interview.sound", None);
+            for kind in [SCStreamOutputType::Screen, SCStreamOutputType::Audio] {
+                stream
+                    .addStreamOutput_type_sampleHandlerQueue_error(ProtocolObject::from_ref(&*output), kind, Some(&queue))
+                    .map_err(|e| anyhow!("{}", e.localizedDescription()))?;
+            }
+            wait_err(|b| stream.startCaptureWithCompletionHandler(Some(b))).context("listening to the Mac's sound")?;
+            Ok(SystemSound { stream, _output: output, _queue: queue })
+        }
+    }
+}
+
+impl Drop for SystemSound {
+    fn drop(&mut self) {
+        let _ = unsafe { wait_err(|b| self.stream.stopCaptureWithCompletionHandler(Some(b))) };
+    }
+}

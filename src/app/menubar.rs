@@ -38,6 +38,10 @@ define_class!(
         fn show_settings(&self, _s: Option<&AnyObject>) {
             super::push(Cmd::ShowSettings);
         }
+        #[unsafe(method(showInterview:))]
+        fn show_interview(&self, _s: Option<&AnyObject>) {
+            super::push(Cmd::ShowInterview);
+        }
         #[unsafe(method(revealLast:))]
         fn reveal_last(&self, _s: Option<&AnyObject>) {
             super::push(Cmd::RevealLast);
@@ -255,6 +259,7 @@ pub fn install_main_menu(mtm: MainThreadMarker) -> Retained<Target> {
             item("Check for Updates…", Some(sel!(checkUpdates:)), "", true),
             NSMenuItem::separatorItem(mtm),
             item("Settings…", Some(sel!(showSettings:)), ",", true),
+            item("Interview…", Some(sel!(showInterview:)), "i", true),
             NSMenuItem::separatorItem(mtm),
             item("Hide OpenIV", Some(sel!(hide:)), "h", false),
             hide_others,

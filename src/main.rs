@@ -8,6 +8,7 @@ mod compose;
 mod disk;
 mod hotkey;
 mod i18n;
+mod interview;
 mod live;
 mod look;
 mod mixer;
@@ -66,6 +67,17 @@ enum Cmd {
     Stop,
     /// Save the replay buffer of the running recorder (CLI or app) to MP4.
     SaveReplay,
+    /// Run an audio file through the interview helper and print the text and
+    /// the cards it brings up, with their times (self-test).
+    #[command(hide = true)]
+    InterviewCheck {
+        file: PathBuf,
+        /// Cards to pick from (default: the app's).
+        #[arg(long)]
+        cards: Option<PathBuf>,
+        #[arg(long, default_value = "zh-TW")]
+        locale: String,
+    },
     /// Pause the running recording (resume with `openiv resume`).
     Pause,
     /// Resume a paused recording.
@@ -702,6 +714,9 @@ fn main() {
             r
         }
         Cmd::Stop => record::stop_running(),
+        Cmd::InterviewCheck { file, cards, locale } => {
+            interview::cards::load(&cards.unwrap_or_else(interview::cards::path)).and_then(|c| interview::check(file, c, &locale))
+        }
         Cmd::Pause => record::signal_running(libc::SIGUSR1),
         Cmd::Resume => record::signal_running(libc::SIGUSR2),
         Cmd::SaveReplay => record::signal_running(libc::SIGINFO),

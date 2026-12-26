@@ -173,7 +173,9 @@ fn fonts() -> egui::FontDefinitions {
         if let Some(font) = chinese_font(weight) {
             let name = "Chinese-".to_string() + weight;
             fonts.font_data.insert(name.clone(), font);
-            fonts.families.entry(family).or_default().push(name);
+            // Before egui's own: its emoji font has a heavy "？".
+            let list = fonts.families.entry(family).or_default();
+            list.insert(list.len().min(1), name);
         }
     }
     if let Some(font) = world_font() {
@@ -450,6 +452,7 @@ mod tests {
                 let list = ctx.fonts(|f| f.definitions().families[&font.family].clone());
                 let place = |n: &str| list.iter().position(|f| f.starts_with(n)).unwrap_or_else(|| panic!("no {n} in {list:?}"));
                 assert!(place("Chinese-") < place("world"), "{list:?}");
+                assert!(place("Chinese-") < place("NotoEmoji"), "{list:?}");
                 // The middle of the character as drawn, and of its row.
                 let middles = |c: char| {
                     let galley = ctx.fonts_mut(|f| f.layout_no_wrap(c.to_string(), font.clone(), Color32::BLACK));

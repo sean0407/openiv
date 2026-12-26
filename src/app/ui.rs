@@ -120,6 +120,9 @@ pub fn main_window(ui: &mut Ui, st: &mut State) {
                     if ui.button(t("Settings…")).on_hover_text(t("Output, codec, resolution, audio (⌘,)")).clicked() {
                         st.cmds.push(Cmd::ShowSettings);
                     }
+                    if ui.button(t("Interview…")).on_hover_text(t("Text and your own notes during an online interview (⌘I)")).clicked() {
+                        st.cmds.push(Cmd::ShowInterview);
+                    }
                     if let Some(v) = st.update.available.as_ref().filter(|_| !recording && !st.finishing)
                         && ui.button(t(if st.update.waiting { "Update Now" } else { "Update…" })).on_hover_text(tf("{} is available", &[v])).clicked()
                     {

@@ -4,7 +4,7 @@
 
 macOS 螢幕與攝影機錄影程式，介面有繁體中文與英文。
 
-**[下載 Mac 安裝檔 OpenIV.dmg](https://github.com/sean0407/openiv/releases/latest/download/OpenIV.dmg)**（Apple 晶片、macOS 15 以上）
+**[下載 Mac 安裝檔 OpenIV.dmg](https://github.com/sean0407/openiv/releases/latest/download/OpenIV.dmg)**（Apple 晶片、macOS 26 以上）
 
 ![主視窗](docs/screenshot.png)
 
@@ -16,7 +16,7 @@ macOS 螢幕與攝影機錄影程式，介面有繁體中文與英文。
 
 ## 安裝
 
-需要 Apple 晶片的 Mac 與 macOS 15 以上。
+需要 Apple 晶片的 Mac 與 macOS 26 以上。
 
 1. 下載 [OpenIV.dmg](https://github.com/sean0407/openiv/releases/latest/download/OpenIV.dmg)，打開後把 OpenIV 拖到旁邊的「Applications」。舊版本在 [Releases](https://github.com/sean0407/openiv/releases)。
 2. 第一次打開時 macOS 會擋下，因為這個 App 還沒有經過 Apple 公證。請到「系統設定 > 隱私權與安全性」，按「強制打開」。

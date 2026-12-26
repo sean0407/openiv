@@ -9,6 +9,7 @@
 
 mod alerts;
 mod dock;
+mod interview;
 mod macos;
 mod menubar;
 mod preview;
@@ -44,6 +45,7 @@ pub enum Cmd {
     TogglePause,
     ShowWindow,
     ShowSettings,
+    ShowInterview,
     RevealLast,
     OpenFolder,
     SaveReplay,
@@ -243,6 +245,7 @@ pub struct State {
     /// Recording time left on the output disk at the current settings.
     pub disk_left: Option<f64>,
     pub update: updater::Status,
+    pub interview: interview::State,
 }
 
 impl State {
@@ -486,12 +489,15 @@ type Finished = (PathBuf, Result<Stats, String>);
 enum Which {
     Main,
     Settings,
+    Interview,
 }
 
 struct App {
     gpu: Option<Gpu>,
     main: Option<Win>,
     settings_win: Option<Win>,
+    interview_win: Option<Win>,
+    interview_above: bool,
     main_visible: bool,
     /// Everything is saved and closed: nothing may start again while macOS
     /// gets around to ending the event loop.
@@ -666,6 +672,7 @@ impl App {
             interrupted: None,
             disk_left: None,
             update: Default::default(),
+            interview: interview::State::new(),
         };
         st.live.set_config(st.settings.live_config());
         load_devices(&mut st);
@@ -679,6 +686,8 @@ impl App {
             gpu: None,
             main: None,
             settings_win: None,
+            interview_win: None,
+            interview_above: false,
             main_visible: true,
             quitting: false,
             leaving: false,
@@ -855,9 +864,41 @@ impl App {
         }
     }
 
+    fn show_interview(&mut self, el: &ActiveEventLoop) {
+        if self.interview_win.is_none() {
+            // REC_INTERVIEW_SIZE=WxH: open at this size (layout checks).
+            let size = std::env::var("REC_INTERVIEW_SIZE")
+                .ok()
+                .and_then(|v| v.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?))))
+                .unwrap_or((460.0, 680.0));
+            self.interview_win = Some(self.open_window(el, t("OpenIV Interview"), size, (360.0, 420.0)));
+        }
+        if let Some(w) = &self.interview_win {
+            if !background() {
+                w.window.focus_window();
+            }
+            w.window.request_redraw();
+        }
+        if !background() {
+            macos::activate();
+        }
+    }
+
+    /// The interview window stays above the call while it runs.
+    fn sync_interview(&mut self) {
+        use winit::window::WindowLevel;
+        let on = self.st.interview.running();
+        if let Some(w) = &self.interview_win
+            && on != self.interview_above
+        {
+            self.interview_above = on;
+            w.window.set_window_level(if on { WindowLevel::AlwaysOnTop } else { WindowLevel::Normal });
+        }
+    }
+
     /// The window with this ID.
     fn win(&mut self, id: WindowId) -> Option<(Which, &mut Win)> {
-        [(Which::Main, &mut self.main), (Which::Settings, &mut self.settings_win)]
+        [(Which::Main, &mut self.main), (Which::Settings, &mut self.settings_win), (Which::Interview, &mut self.interview_win)]
             .into_iter()
             .find_map(|(which, w)| w.as_mut().filter(|w| w.window.id() == id).map(|w| (which, w)))
     }
@@ -1163,13 +1204,16 @@ impl App {
         if let Some(w) = &self.settings_win {
             w.window.set_title(t("OpenIV Settings"));
         }
+        if let Some(w) = &self.interview_win {
+            w.window.set_title(t("OpenIV Interview"));
+        }
         // The preview tries again and words its error anew.
         if self.start_failed {
             self.clear_error();
         }
         self.st.notice = None;
         self.st.refresh_devices = true;
-        for w in [&self.main, &self.settings_win].into_iter().flatten() {
+        for w in [&self.main, &self.settings_win, &self.interview_win].into_iter().flatten() {
             w.window.request_redraw();
         }
     }
@@ -1194,7 +1238,7 @@ impl App {
         let now = updater::status();
         if now != self.st.update {
             self.st.update = now;
-            for w in [&self.main, &self.settings_win].into_iter().flatten() {
+            for w in [&self.main, &self.settings_win, &self.interview_win].into_iter().flatten() {
                 w.window.request_redraw();
             }
         }
@@ -1462,6 +1506,7 @@ impl App {
         }
         self.stop_recording();
         let (preview, cam) = (self.st.preview.take(), self.st.spare_cam.take());
+        let interview = self.st.interview.take();
         self.st.preview_settings = None;
         self.closing = Some(std::thread::spawn(move || {
             objc2::rc::autoreleasepool(|_| {
@@ -1471,6 +1516,7 @@ impl App {
                 if let Some(c) = cam {
                     c.stop();
                 }
+                drop(interview);
             });
             wake();
         }));
@@ -1498,6 +1544,7 @@ impl App {
             Cmd::TogglePause => self.toggle_pause(),
             Cmd::ShowWindow => self.show_main(el),
             Cmd::ShowSettings => self.show_settings(el),
+            Cmd::ShowInterview => self.show_interview(el),
             Cmd::RevealLast => {
                 if let Some(f) = &self.st.last_file {
                     macos::reveal(f);
@@ -1540,6 +1587,9 @@ impl App {
             }
             if let Some(w) = &mut self.settings_win {
                 shot.take(gpu, w, "settings", |ui| ui::settings_window(ui, st));
+            }
+            if let Some(w) = &mut self.interview_win {
+                shot.take(gpu, w, "interview", |ui| interview::window(ui, &mut st.interview));
             }
         }
         if SIG_QUIT.swap(false, Ordering::SeqCst) {
@@ -1654,6 +1704,7 @@ impl App {
             m.update(&view);
         }
         self.sync_dock();
+        self.sync_interview();
         self.leave(el);
     }
 
@@ -1681,7 +1732,7 @@ impl App {
             }
             self.st.frames_shown += 1;
         }
-        let windows = [(Which::Main, &mut self.main), (Which::Settings, &mut self.settings_win)];
+        let windows = [(Which::Main, &mut self.main), (Which::Settings, &mut self.settings_win), (Which::Interview, &mut self.interview_win)];
         let Some((kind, win)) = windows.into_iter().find_map(|(k, w)| w.as_mut().filter(|w| w.window.id() == which).map(|w| (k, w))) else {
             return;
         };
@@ -1691,6 +1742,7 @@ impl App {
             match kind {
                 Which::Main => ui::main_window(ui, st),
                 Which::Settings => ui::settings_window(ui, st),
+                Which::Interview => interview::window(ui, &mut st.interview),
             }
         });
         // Taken here: they are this window's, even if it isn't drawn below.
@@ -1818,7 +1870,7 @@ impl ApplicationHandler for App {
         {
             w.window.request_redraw();
         }
-        if let Some(w) = &self.settings_win {
+        for w in [&self.settings_win, &self.interview_win].into_iter().flatten() {
             w.window.request_redraw();
         }
     }
@@ -1831,6 +1883,11 @@ impl ApplicationHandler for App {
                 match which {
                     Which::Main => self.hide_main(),
                     Which::Settings => self.settings_win = None,
+                    Which::Interview => {
+                        self.st.interview.closed();
+                        self.interview_win = None;
+                        self.interview_above = false;
+                    }
                 }
             }
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
@@ -1841,6 +1898,7 @@ impl ApplicationHandler for App {
                 let win = match which {
                     Which::Main => &self.main,
                     Which::Settings => &self.settings_win,
+                    Which::Interview => &self.interview_win,
                 };
                 if let (Some(g), Some(win)) = (&self.gpu, win) {
                     win.surface.configure(&g.device, &win.config);
@@ -1886,7 +1944,7 @@ impl ApplicationHandler for App {
         let mut next = now + Duration::from_millis(if live { 100 } else { 250 });
         // The occlusion event only reports changes (not a window created
         // while the screen is locked): ask AppKit each pass.
-        for (w, main) in [(self.main.as_mut(), true), (self.settings_win.as_mut(), false)] {
+        for (w, main) in [(self.main.as_mut(), true), (self.settings_win.as_mut(), false), (self.interview_win.as_mut(), false)] {
             if let Some(w) = w {
                 let o = macos::is_occluded(&w.window);
                 if o != w.occluded {
@@ -1897,7 +1955,7 @@ impl ApplicationHandler for App {
                 }
             }
         }
-        for w in [self.main.as_mut(), self.settings_win.as_mut()] {
+        for w in [self.main.as_mut(), self.settings_win.as_mut(), self.interview_win.as_mut()] {
             let Some(w) = w else { continue };
             let visible = w.window.is_visible().unwrap_or(true) && !w.occluded;
             if live && visible {
@@ -1943,6 +2001,36 @@ impl SelfTest {
                     println!("selftest: recording={} -> NSApp terminate:", app.st.recording.is_some());
                     let mtm = objc2::MainThreadMarker::new().unwrap();
                     objc2_app_kit::NSApplication::sharedApplication(mtm).terminate(None);
+                    self.step = 2;
+                }
+                _ => {}
+            }
+            return;
+        }
+        // REC_GUI_SELFTEST=interview: the window as it opens, or, with
+        // REC_INTERVIEW_FILE (sound) and REC_INTERVIEW_CARDS, an interview on
+        // that file. It never listens to the Mac.
+        if std::env::var("REC_GUI_SELFTEST").as_deref() == Ok("interview") {
+            let iv = &mut app.st.interview;
+            match self.step {
+                0 if t > 0.5 => {
+                    push(Cmd::ShowInterview);
+                    if let Some(p) = std::env::var_os("REC_INTERVIEW_CARDS") {
+                        iv.for_test(crate::interview::cards::load(std::path::Path::new(&p)).expect("cards"));
+                    }
+                    if let Some(f) = std::env::var_os("REC_INTERVIEW_FILE") {
+                        let consent = crate::interview::Consent { told: true, transcript: true, suggestions: true, cloud: false };
+                        iv.start(crate::interview::Source::File(f.clone().into()));
+                        println!("selftest: started without consent={}", iv.running());
+                        iv.consent = consent;
+                        iv.start(crate::interview::Source::File(f.into()));
+                        println!("selftest: started with consent={}", iv.running());
+                    }
+                    self.step = 1;
+                }
+                1 if app.shot.is_none() && t > 2.0 => {
+                    println!("selftest: running={}", iv.running());
+                    push(Cmd::Quit);
                     self.step = 2;
                 }
                 _ => {}

@@ -723,7 +723,7 @@ impl Drop for ScreenCapture {
     }
 }
 
-fn wait_err(f: impl FnOnce(&block2::DynBlock<dyn Fn(*mut NSError)>)) -> Result<()> {
+pub fn wait_err(f: impl FnOnce(&block2::DynBlock<dyn Fn(*mut NSError)>)) -> Result<()> {
     let (tx, rx) = mpsc::channel();
     let block = RcBlock::new(move |err: *mut NSError| {
         let r = match unsafe { err.as_ref() } {

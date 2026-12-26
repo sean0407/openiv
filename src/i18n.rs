@@ -101,6 +101,48 @@ fn fill(text: &str, args: &[&dyn Display]) -> String {
 }
 
 const ZH: &[(&str, &str)] = &[
+    // Interview window
+    ("Interview…", "面試…"),
+    ("Interview", "面試"),
+    ("OpenIV Interview", "OpenIV 面試"),
+    ("Text and your own notes during an online interview (⌘I)", "線上面試時顯示逐字稿和你自己的經歷卡 (⌘I)"),
+    ("New Interview", "新的面試"),
+    ("Clears this one's text. The next one needs its own consent.", "會清除這場的逐字稿；下一場需要重新確認同意範圍。"),
+    ("End", "結束"),
+    ("Starting…", "準備中…"),
+    ("Downloading Apple's speech model…", "正在下載 Apple 語音模型…"),
+    ("● Listening  {}", "● 聆聽中  {}"),
+    ("Stopping…", "停止中…"),
+    ("Ended", "已結束"),
+    ("Stopped by a problem", "發生問題，已停止"),
+    ("Start Listening", "開始聆聽"),
+    ("Turn on the first two to start.", "開啟前兩項才能開始。"),
+    ("Only the text: cards stay hidden without consent to suggestions.", "只顯示逐字稿：對方未同意即時建議，不會顯示經歷卡。"),
+    ("Listens to everything this Mac plays, so mute other sounds.", "會聽到這台 Mac 播放的所有聲音，請先關掉其他音訊。"),
+    ("What did they agree to this time?", "對方這次同意哪些？"),
+    ("They know I use AI", "對方知道我使用 AI"),
+    ("You told them before this interview, and they said yes.", "你在這場面試前已告知，對方也同意。"),
+    ("Turning their words into text", "把對方說的話轉成文字"),
+    ("The text stays on this Mac, and only until you close it.", "文字只留在這台 Mac，關閉後就清除。"),
+    ("Suggestions during the interview", "面試中顯示即時建議"),
+    ("Your own cards show up when they fit the question.", "問題符合時，顯示你自己的經歷卡。"),
+    ("Sending the text to a cloud AI", "把文字送到雲端 AI"),
+    ("Nothing is sent in this version. This is for later.", "這個版本不會送出任何內容，先記錄供之後使用。"),
+    ("My experience cards", "我的經歷卡"),
+    ("The card whose keywords come up shows its first three points. Use only what you really did.", "對方提到關鍵字時，會顯示那張卡的前三個重點。請只寫真實經歷。"),
+    ("The cards can't be read or saved: {}", "經歷卡無法讀取或儲存：{}"),
+    ("Remove", "移除"),
+    ("Title, such as RAG support bot", "標題，例如：RAG 客服系統"),
+    ("Keywords, separated by commas", "關鍵字，用逗號分開"),
+    ("Points, one a line", "重點，一行一個"),
+    ("Add Card", "新增經歷卡"),
+    ("What they say", "對方說的話"),
+    ("Nothing was heard.", "沒有聽到內容。"),
+    ("No sound yet. Check that the call plays on this Mac and isn't muted.", "還沒有聲音。請確認通話聲音從這台 Mac 播放，而且沒有靜音。"),
+    ("Their words appear here.", "對方說的話會出現在這裡。"),
+    ("Listening stopped: {}", "聆聽已停止：{}"),
+    ("The card that fits the question appears here.", "符合問題的經歷卡會出現在這裡。"),
+    ("Suggestions are off: they didn't agree to them.", "即時建議已關閉：對方沒有同意。"),
     // Toolbar, preview and the controls under it
     ("SAVING…", "儲存中…"),
     ("PAUSED  {}", "已暫停  {}"),
@@ -502,7 +544,7 @@ mod tests {
             "MPEG-4 (.mp4)", "HOME", "REC_DEBUG_PREVIEW", "RecMenuTarget", "4K",
         ];
         let known: std::collections::HashSet<&str> = ZH.iter().map(|(en, _)| *en).collect();
-        let missing: Vec<String> = [include_str!("app/ui.rs"), include_str!("app/menubar.rs")]
+        let missing: Vec<String> = [include_str!("app/ui.rs"), include_str!("app/menubar.rs"), include_str!("app/interview.rs")]
             .iter()
             .flat_map(|src| literals(src))
             .filter(|l| l.chars().next().is_some_and(|c| c.is_uppercase()) || l.contains(' '))
@@ -514,7 +556,7 @@ mod tests {
         // Keys given to t and tf elsewhere, also on the line after.
         let mut found = 0;
         for src in [
-            include_str!("app/mod.rs"), include_str!("app/ui.rs"), include_str!("app/updater.rs"), include_str!("disk.rs"), include_str!("record.rs"),
+            include_str!("app/mod.rs"), include_str!("app/ui.rs"), include_str!("app/interview.rs"), include_str!("app/updater.rs"), include_str!("disk.rs"), include_str!("record.rs"),
             include_str!("capture.rs"), include_str!("screen.rs"), include_str!("card.rs"), include_str!("camera.rs"),
             include_str!("writer.rs"), include_str!("uvc.rs"), include_str!("live/mod.rs"),
         ] {
@@ -547,7 +589,7 @@ mod tests {
     /// egui's own widgets don't translate: their text must come through t.
     #[test]
     fn no_text_goes_to_egui_untranslated() {
-        let ui = include_str!("app/ui.rs").split("#[cfg(test)]").next().unwrap();
+        let ui = [include_str!("app/ui.rs"), include_str!("app/interview.rs")].map(|s| s.split("#[cfg(test)]").next().unwrap()).concat();
         for call in ["ui.label(\"", ".button(\"", "Button::new(\"", "RichText::new(\"", "on_hover_text(\"", "hint_text(\""] {
             for (i, _) in ui.match_indices(call) {
                 let text = ui[i + call.len()..].split('"').next().unwrap();

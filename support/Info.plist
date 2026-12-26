@@ -32,7 +32,7 @@
 	<key>LSAppNapIsDisabled</key>
 	<true/>
 	<key>LSMinimumSystemVersion</key>
-	<string>15.0</string>
+	<string>26.0</string>
 	<key>LSUIElement</key>
 	<false/>
 	<!-- Updates (src/app/updater.rs). The private half of the key signs each one. -->

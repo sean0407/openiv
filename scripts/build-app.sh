@@ -20,7 +20,7 @@ cp support/AppIcon.icns "$NEW/Contents/Resources/AppIcon.icns"
 cp -R support/zh-Hant.lproj "$NEW/Contents/Resources/"
 cp LICENSE-MIT LICENSE-APACHE "$NEW/Contents/Resources/Licenses/"
 cp assets/fonts/OFL.txt "$NEW/Contents/Resources/Licenses/Inter-OFL.txt"
-cp "$CARGO_TARGET_DIR/release/openiv" "$NEW/Contents/MacOS/openiv"
+cp "$CARGO_TARGET_DIR/release/openiv" "$CARGO_TARGET_DIR/release/openiv-transcriber" "$NEW/Contents/MacOS/"
 sign() {
 	codesign --force ${REC_SIGN_KEYCHAIN:+--keychain "$REC_SIGN_KEYCHAIN"} --sign "${REC_SIGN_IDENTITY:--}" "$@"
 }
@@ -35,6 +35,7 @@ cp "$SPARKLE/LICENSE" "$NEW/Contents/Resources/Licenses/Sparkle.txt"
 sign "$F/Versions/B/Autoupdate"
 sign "$F/Versions/B/Updater.app"
 sign "$F"
+sign --identifier "$ID.transcriber" "$NEW/Contents/MacOS/openiv-transcriber"
 sign --identifier "$ID" "$NEW"
 codesign --verify --deep --strict "$NEW"
 # The previous build and the empty staging folder go to the Trash.
