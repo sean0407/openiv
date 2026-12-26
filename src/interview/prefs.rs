@@ -34,3 +34,14 @@ impl Prefs {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_older_versions_saved_still_counts() {
+        let p: Prefs = serde_json::from_str(r#"{"lang":"English","mic":true}"#).unwrap();
+        assert_eq!(p, Prefs { lang: Lang::English, mic: true, talk: None });
+    }
+}

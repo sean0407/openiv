@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::sync::mpsc::{Receiver, channel};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use egui::{Align, Button, Color32, CornerRadius, Label, Layout, Margin, RichText, ScrollArea, Sense, TextEdit, Ui, vec2};
 
@@ -66,6 +66,7 @@ pub struct State {
     /// What the job asks for.
     job: String,
     job_unsaved: bool,
+    page: JobPage,
     import: Option<Importing>,
     /// Back was clicked once while there were drafts.
     leaving: bool,
@@ -109,6 +110,35 @@ impl Marking {
         });
         Marking { display, reading: Some(rx), picture: None, problem: None, area: None }
     }
+}
+
+/// No more typing for this long: an address is complete.
+const TYPING: Duration = Duration::from_millis(900);
+
+/// The page behind an address in the field for this interview.
+#[derive(Default)]
+struct JobPage {
+    typed: Option<Instant>,
+    /// The address, and what comes of it.
+    reading: Option<(String, Receiver<anyhow::Result<Page>>)>,
+    problem: Option<String>,
+}
+
+/// The address in what was typed, if there is little else: a description that
+/// mentions one is complete without it.
+fn address(text: &str) -> Option<&str> {
+    let at = ["https://", "http://", "www."].iter().filter_map(|p| text.find(p)).min()?;
+    let url = &text[at..];
+    let url = &url[..url.find(|c: char| c.is_whitespace() || !c.is_ascii()).unwrap_or(url.len())];
+    let url = url.trim_end_matches(['.', ',', ';', ')', '>', '"']);
+    (url.len() > 8 && text.chars().count() - url.len() <= 80).then_some(url)
+}
+
+/// The page's text in place of its address, with what else was typed first.
+fn with_page(typed: &str, url: &str, page: &str) -> String {
+    let rest = typed.replacen(url, "", 1);
+    let all = if rest.trim().is_empty() { page.trim().to_string() } else { format!("{}\n{}", rest.trim(), page.trim()) };
+    all.chars().take(cards::JOB_ROOM).collect()
 }
 
 /// Where the text goes.
@@ -192,6 +222,7 @@ impl State {
             removing_key: false,
             job,
             job_unsaved: false,
+            page: JobPage::default(),
             import: None,
             leaving: false,
             asking: None,
@@ -280,6 +311,34 @@ impl State {
                 Ok(()) => self.job_unsaved = false,
                 Err(e) => self.problem = Some(format!("{e:#}")),
             }
+        }
+    }
+
+    fn read_job(&mut self) {
+        let Some(url) = address(&self.job).map(String::from) else { return };
+        if import::is_linkedin(&url) {
+            self.page.problem = Some("LinkedIn doesn't let apps read its pages. Copy the job's text there and paste it here.".into());
+            return;
+        }
+        let (tx, rx) = channel();
+        let at = url.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(objc2::rc::autoreleasepool(|_| import::read_url(&at)));
+            super::wake();
+        });
+        self.page.reading = Some((url, rx));
+    }
+
+    fn take_page(&mut self) {
+        let Some((url, r)) = self.page.reading.as_ref().and_then(|(u, rx)| Some((u.clone(), rx.try_recv().ok()?))) else { return };
+        self.page.reading = None;
+        // They may have changed it meanwhile.
+        if !self.job.contains(&url) {
+            return;
+        }
+        match r {
+            Ok(p) => (self.job, self.job_unsaved) = (with_page(&self.job, &url, &p.text), true),
+            Err(e) => self.page.problem = Some(e.to_string()),
         }
     }
 
@@ -869,6 +928,7 @@ fn prepare(ui: &mut Ui, st: &mut State) {
                 }
             });
         }
+        editing |= this_job(ui, st);
         heading(ui, "What did they agree to this time?");
         w::card(ui, |ui| {
             let c = &mut st.consent;
@@ -923,20 +983,6 @@ fn prepare(ui: &mut Ui, st: &mut State) {
         });
         heading(ui, "Claude");
         claude(ui, st);
-        heading(ui, "This job");
-        ui.add_enabled_ui(!st.locked, |ui| {
-            w::card(ui, |ui| {
-                ScrollArea::vertical().id_salt("job").max_height(120.0).show(ui, |ui| {
-                    let r = ui.add(TextEdit::multiline(&mut st.job).hint_text(t("Paste the job description")).char_limit(cards::JOB_ROOM).desired_rows(3).margin(vec2(8.0, 4.0)).desired_width(ui.available_width()));
-                    st.job_unsaved |= r.changed();
-                    editing |= r.has_focus();
-                });
-                w::hint(ui, "Tells Claude which of your experience matters here. It is never taken for your own.");
-                if ui.button(t("From a File or Page…")).clicked() {
-                    st.import = Some(Importing::new(Into::Job));
-                }
-            });
-        });
         practicing(ui, st);
         heading(ui, "My experience cards");
         w::hint(ui, "The card whose keywords come up shows its first three points. Use only what you really did.");
@@ -1001,6 +1047,52 @@ fn prepare(ui: &mut Ui, st: &mut State) {
             st.save();
         }
     });
+}
+
+/// What this interview is for: an address, the job's text or just its name.
+/// Returns whether it is being typed in.
+fn this_job(ui: &mut Ui, st: &mut State) -> bool {
+    heading(ui, "This interview (optional)");
+    let mut editing = false;
+    ui.add_enabled_ui(!st.locked, |ui| {
+        w::card(ui, |ui| {
+            ScrollArea::vertical().id_salt("job").max_height(120.0).show(ui, |ui| {
+                let r = ui.add(TextEdit::multiline(&mut st.job).hint_text(t("The job's address, description or just its title")).char_limit(cards::JOB_ROOM).desired_rows(3).margin(vec2(8.0, 4.0)).desired_width(ui.available_width()));
+                if r.changed() {
+                    (st.job_unsaved, st.page.problem) = (true, None);
+                    st.page.typed = Some(Instant::now());
+                }
+                editing = r.has_focus();
+            });
+            // A page is read once the typing stops.
+            if let Some(at) = st.page.typed {
+                let left = TYPING.saturating_sub(at.elapsed());
+                if left.is_zero() {
+                    st.page.typed = None;
+                    st.read_job();
+                } else {
+                    ui.ctx().request_repaint_after(left);
+                }
+            }
+            st.take_page();
+            if st.page.reading.is_some() {
+                ui.label(RichText::new(t("Reading the page. Wait for it before you start.")).size(SECONDARY + 1.0).color(theme::accent()));
+            } else if let Some(e) = &st.page.problem {
+                ui.add(Label::new(RichText::new(t(e)).size(SECONDARY + 1.0).color(ORANGE)).wrap());
+            }
+            w::hint(ui, "Claude gets it along with each question, so answers fit this job. It is never taken for your own experience.");
+            ui.horizontal(|ui| {
+                if ui.button(t("From a File…")).clicked() {
+                    st.import = Some(Importing::new(Into::Job));
+                }
+                if !st.job.is_empty() && ui.button(t("Clear")).clicked() {
+                    st.job.clear();
+                    (st.page, st.job_unsaved) = (JobPage::default(), true);
+                }
+            });
+        });
+    });
+    editing
 }
 
 /// What would make a card stronger.
@@ -1477,10 +1569,8 @@ fn running(ui: &mut Ui, st: &mut State, log: &Log) {
             ui.set_max_width(ui.available_width().min(680.0));
             ai(ui, c);
         });
-        // One from an earlier question is only in the way of the answer.
-        let old = |s: &crate::interview::Shown| c.ai == Ai::Ready && c.answer.as_ref().is_some_and(|a| (c.thinking || !a.points.is_empty()) && a.from.is_some_and(|f| s.at.as_secs_f64() <= f));
         match &log.shown {
-            Some(s) if old(s) => {}
+            Some(s) if in_the_way(c, s.at.as_secs_f64()) => {}
             Some(s) => {
                 if c.ai != Ai::Off {
                     label(ui, "My experience cards");
@@ -1493,6 +1583,12 @@ fn running(ui: &mut Ui, st: &mut State, log: &Log) {
             None => w::hint(ui, "Suggestions are off: they didn't agree to them."),
         }
     });
+}
+
+/// Whether a card that came up `at` is from before the answer that shows, or
+/// is on its way. Without one it is all there is.
+fn in_the_way(c: &Shown, at: f64) -> bool {
+    c.answer.as_ref().is_some_and(|a| (c.thinking || (c.ai == Ai::Ready && !a.points.is_empty())) && a.from.is_some_and(|f| at <= f))
 }
 
 /// The key, the model and the money.
@@ -1578,6 +1674,8 @@ fn ai(ui: &mut Ui, c: &Shown) {
         Ai::NoKey => trouble(ui, t("Claude is off: there is no API key.").into()),
         Ai::NoCards => trouble(ui, t("Claude is off: there are no cards with points.").into()),
         Ai::Limit => trouble(ui, t("The month's limit is reached, so Claude is off. Text and cards go on.").into()),
+        // It is trying again.
+        Ai::Failed(_) if c.thinking => {}
         Ai::Failed(e) => trouble(ui, tf("Claude didn't answer: {}", &[e])),
         Ai::Stopped(e) => trouble(ui, tf("Claude is off: {}", &[e])),
     }
@@ -1608,6 +1706,11 @@ fn ai(ui: &mut Ui, c: &Shown) {
         if !a.points.is_empty() {
             label(ui, "Suggested answer");
         }
+        if a.nothing || (a.points.is_empty() && a.dropped > 0 && !c.thinking) {
+            let why = if a.nothing { "Your cards have nothing on this. Say so, and how you would go about it." } else { "Left out: the points didn't match your cards." };
+            ui.add(Label::new(RichText::new(t(why)).color(p.text)).wrap());
+            ui.add_space(6.0);
+        }
         for (i, point) in a.points.iter().enumerate() {
             step(ui, i + 1, point.made, |ui| {
                 let color = if point.made { p.secondary } else { p.text };
@@ -1621,13 +1724,13 @@ fn ai(ui: &mut Ui, c: &Shown) {
                 ui.add(Label::new(job).wrap());
             });
         }
+        if a.dropped > 0 && !a.points.is_empty() && !c.thinking {
+            ui.add(small(tf("Left out: {} that didn't match your cards. The answer may have a gap.", &[&a.dropped.to_string()]), ORANGE));
+            ui.add_space(4.0);
+        }
         if !a.gap.is_empty() {
             ui.add(Label::new(RichText::new(tf("Add this yourself: {}", &[&a.gap])).size(SECONDARY + 2.0).color(ORANGE)).wrap());
             ui.add_space(4.0);
-        }
-        if a.nothing || (a.points.is_empty() && a.dropped > 0 && !c.thinking) {
-            let why = if a.nothing { "Your cards have nothing on this. Say so, and how you would go about it." } else { "Left out: the points didn't match your cards." };
-            ui.add(Label::new(RichText::new(t(why)).color(p.text)).wrap());
         }
         let from = sources(a);
         if !from.is_empty() {
@@ -1706,6 +1809,27 @@ fn card(ui: &mut Ui, c: &Card, large: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_address_is_told_from_a_description() {
+        assert_eq!(address("https://example.com/job/1"), Some("https://example.com/job/1"));
+        assert_eq!(address("AI 架構師 www.example.com/job?id=2，下週一"), Some("www.example.com/job?id=2"));
+        assert_eq!(address("AI 架構師"), None);
+        assert_eq!(address(&format!("{}https://example.com", "負責規劃 AI 平台。".repeat(12))), None, "a description");
+        assert_eq!(with_page("https://a.example/1", "https://a.example/1", " 職缺內容 "), "職缺內容");
+        assert_eq!(with_page("AI 架構師 https://a.example/1", "https://a.example/1", "職缺內容"), "AI 架構師\n職缺內容");
+    }
+
+    #[test]
+    fn a_card_from_before_makes_room_for_the_answer() {
+        let point = crate::interview::coach::Point { text: "一句".into(), source: "卡".into(), made: false, screen: false, idea: false };
+        let shown = |ai, thinking, points: usize| Shown { ai, thinking, answer: Some(Answer { from: Some(10.0), points: vec![point.clone(); points], ..Answer::default() }), ..Shown::default() };
+        assert!(in_the_way(&shown(Ai::Ready, false, 1), 5.0) && in_the_way(&shown(Ai::Failed(String::new()), true, 0), 5.0));
+        assert!(!in_the_way(&shown(Ai::Ready, false, 1), 12.0), "a newer one");
+        for c in [shown(Ai::Ready, false, 0), shown(Ai::Failed(String::new()), false, 1), shown(Ai::Limit, false, 1), Shown::default()] {
+            assert!(!in_the_way(&c, 5.0));
+        }
+    }
 
     #[test]
     fn dragging_the_divider_moves_it_and_a_double_click_puts_it_back() {

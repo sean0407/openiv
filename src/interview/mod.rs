@@ -1376,11 +1376,13 @@ mod tests {
     const ALL: Consent = Consent { told: true, transcript: true, suggestions: true, cloud: true, screen: true, keep: false };
     const ASKS: &str = r#"echo '{"type":"ready"}'; echo '{"type":"partial","text":"你怎麼處理幻覺"}'; exec sleep 30"#;
 
-    /// Answers every call with `reply`, and tells `tx` what was asked.
+    /// Answers every call with `reply`, and tells `tx` what was asked. Several
+    /// replies, with a null between them, go one by one.
     fn serve(server: std::net::TcpListener, reply: String, tx: std::sync::mpsc::Sender<String>) {
         use std::io::Read;
         std::thread::spawn(move || {
-            for s in server.incoming() {
+            for (i, s) in server.incoming().enumerate() {
+                let reply = reply.split('\0').nth(i).or(reply.split('\0').last()).unwrap();
                 let mut s = s.unwrap();
                 let (mut got, mut b) = (vec![], [0; 4096]);
                 // Up to the length that the head says.
@@ -1450,6 +1452,23 @@ mod tests {
         std::thread::sleep(Duration::from_secs(2));
         assert!(sent.try_recv().is_err(), "asked once");
         assert!(!std::fs::read_to_string(&book).unwrap().contains("sk-test"));
+    }
+
+    #[test]
+    fn more_words_dont_take_the_answer_away() {
+        let script = r#"echo '{"type":"ready"}'; echo '{"type":"final","text":"你怎麼處理幻覺？","start":0,"end":1}'; sleep 3; echo '{"type":"final","text":"我是說客服那一塊的部分","start":3,"end":4}'; exec sleep 30"#;
+        // The second one only has a sentence that isn't on the card.
+        for (second, left) in [("Q: 客服\n- [1] 準確率 99%", "幻覺"), ("Q: 客服\n- [1] 準確率 92% 的客服", "客服")] {
+            let (sent, setup) = api(200.0, format!("{}\0{}", stream("Q: 幻覺\n- [1] 準確率 92%"), stream(second)));
+            let iv = with_coach(script, ALL, setup);
+            let first = until(&iv, |s| s.cost > 0.0);
+            let s = until(&iv, |s| {
+                assert!(s.answer.as_ref().is_some_and(|a| !a.points.is_empty()), "there is always something to read: {s:?}");
+                s.cost > first.cost
+            });
+            assert_eq!(s.answer.unwrap().question, left);
+            assert_eq!(sent.try_iter().count(), 2);
+        }
     }
 
     const QUIET: &str = r#"echo '{"type":"ready"}'; exec sleep 30"#;

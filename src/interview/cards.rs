@@ -114,7 +114,7 @@ fn share(text: &str, what: &str) -> f32 {
 /// Whether someone who said `text` has made this point. Nobody says a whole
 /// sentence word for word.
 pub fn made(text: &str, point: &str) -> bool {
-    share(text, point) >= if normal(point).chars().filter(|c| *c != ' ').count() > 25 { 0.35 } else { 0.5 }
+    share(text, point) >= if point.chars().filter(|c| !c.is_ascii() && c.is_alphabetic()).count() > 25 { 0.35 } else { 0.5 }
 }
 
 /// Whether `text` is `other` heard once more.
@@ -281,6 +281,10 @@ mod tests {
         assert!(made("我們先對齊目標然後再談怎麼做", "先對齊目標，再談作法"));
         assert!(made("the error rate went from 12% down to 3%", "Error rate from 12% to 3%"));
         assert!(!made("我們有一個知識庫", "錯誤率由 12% 降到 3%"));
+        let long = "我先盤點每家門市的銷售數字，再把陳列資源集中到業績最好的重點門市";
+        assert!(made("就是先盤點門市的銷售數字嘛，然後陳列資源就集中到重點門市去", long));
+        assert!(!made("我們門市的同事都很努力，每天都要回報", long));
+        assert!(!made("I think the way to start is from the top", "I reduced the error rate from 12 percent to 3"), "only small words");
         assert!(!made("", "做") && !made("做", "做"), "too little to tell");
     }
 
