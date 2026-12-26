@@ -568,7 +568,7 @@ mod tests {
         // Names, units and what isn't shown.
         let same = [
             "OpenIV", "HEVC", "H264", "Hevc", "Prores", "H.264", "ProRes 422", "ProRes 422 (.mov)", "HEVC (H.265)", "QuickTime (.mov)",
-            "MPEG-4 (.mp4)", "HOME", "REC_DEBUG_PREVIEW", "RecMenuTarget", "4K",
+            "MPEG-4 (.mp4)", "HOME", "REC_DEBUG_PREVIEW", "RecMenuTarget", "4K", "Sonnet 5.6", "Haiku 5.5", "US$", "US${:.2}",
         ];
         let known: std::collections::HashSet<&str> = ZH.iter().map(|(en, _)| *en).collect();
         let missing: Vec<String> = [include_str!("app/ui.rs"), include_str!("app/menubar.rs"), include_str!("app/interview.rs")]
