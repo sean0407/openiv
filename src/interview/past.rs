@@ -15,7 +15,6 @@ use super::review::Review;
 const OLD_DAYS: i64 = 30;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
 pub struct Past {
     /// When it began: seconds since 1970.
     pub at: i64,
@@ -106,7 +105,11 @@ pub fn reviewed(path: &Path, r: &Review) -> Result<()> {
 }
 
 fn files(dir: &Path) -> Vec<PathBuf> {
-    let ours = |p: &PathBuf| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(".json") || n.ends_with(".json.new"));
+    // Only names from `new_path`.
+    let ours = |p: &PathBuf| {
+        let name = p.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".json").or(n.strip_suffix(".json.new")));
+        name.is_some_and(|n| n.split('-').count() == 3 && n.split('-').all(|x| !x.is_empty() && x.bytes().all(|b| b.is_ascii_digit())))
+    };
     std::fs::read_dir(dir).into_iter().flatten().flatten().map(|f| f.path()).filter(ours).collect()
 }
 
@@ -172,12 +175,12 @@ mod tests {
         reviewed(&a, &Review::default()).unwrap();
         assert!(!a.exists(), "a review doesn't bring it back");
 
-        std::fs::write(d.join("broken.json"), "{").unwrap();
-        std::fs::write(d.join("half.json.new"), "{").unwrap();
-        std::fs::write(d.join("not ours.txt"), "x").unwrap();
+        std::fs::write(d.join("1-2-3.json"), "{}").unwrap();
+        std::fs::write(d.join("1-2-4.json.new"), "{").unwrap();
+        std::fs::write(d.join("not ours.json"), "x").unwrap();
         assert_eq!((list(&d).0.len(), list(&d).1), (1, 2));
         remove_all(&d).unwrap();
-        assert_eq!(std::fs::read_dir(&d).unwrap().map(|f| f.unwrap().file_name()).collect::<Vec<_>>(), ["not ours.txt"]);
+        assert_eq!(std::fs::read_dir(&d).unwrap().map(|f| f.unwrap().file_name()).collect::<Vec<_>>(), ["not ours.json"]);
     }
 
     #[test]

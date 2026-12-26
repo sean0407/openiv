@@ -240,17 +240,21 @@ impl Changes {
 
 /// Take a picture for the coach, on a thread of its own.
 pub fn take(log: &Arc<Mutex<Log>>, way: Way, wake: Wake) {
-    {
+    let place = {
         let mut l = log.lock().unwrap();
         if !l.look.on || l.look.busy || l.phase != Phase::Listening {
             return;
         }
         (l.look.busy, l.look.empty) = (true, false);
-    }
+        l.look.turn.1
+    };
     let log = log.clone();
     std::thread::spawn(move || {
         let r = objc2::rc::autoreleasepool(|_| way.picture(false));
-        hand_in(&log, r);
+        // Not if another place was chosen meanwhile.
+        if log.lock().unwrap().look.turn.1 == place {
+            hand_in(&log, r);
+        }
         log.lock().unwrap().look.busy = false;
         wake();
     });

@@ -232,6 +232,7 @@ const ZH: &[(&str, &str)] = &[
     ("{} are more than 30 days old. Delete what you no longer need.", "有 {} 場超過 30 天，不需要的請刪除。"),
     ("Practice interview", "模擬面試"),
     ("{} (practice)", "{}（模擬）"),
+    ("The last interview is still being saved. Try again in a moment.", "上一場還在儲存，請稍後再試。"),
     ("It couldn't be deleted: {}", "無法刪除：{}"),
     ("{} can't be read. Delete All removes them too.", "有 {} 場讀不出來；按「全部刪除」會一併刪掉。"),
     ("Nothing is saved.", "沒有儲存任何面試。"),

@@ -1524,7 +1524,7 @@ impl App {
         }
         self.stop_recording();
         let (preview, cam) = (self.st.preview.take(), self.st.spare_cam.take());
-        let interview = self.st.interview.take();
+        let (interview, ending) = self.st.interview.take();
         self.st.preview_settings = None;
         self.closing = Some(std::thread::spawn(move || {
             objc2::rc::autoreleasepool(|_| {
@@ -1535,6 +1535,9 @@ impl App {
                     c.stop();
                 }
                 drop(interview);
+                for e in ending {
+                    let _ = e.join();
+                }
             });
             wake();
         }));
@@ -2031,6 +2034,9 @@ impl SelfTest {
         // that file. It never listens to the Mac.
         if std::env::var("REC_GUI_SELFTEST").as_deref() == Ok("interview") {
             let iv = &mut app.st.interview;
+            if std::env::var("REC_INTERVIEW_REVIEW").is_ok_and(|v| v == "end") {
+                iv.review_at_end();
+            }
             match self.step {
                 0 if t > 0.5 => {
                     push(Cmd::ShowInterview);
@@ -2063,7 +2069,7 @@ impl SelfTest {
                     if let Ok(n) = std::env::var("REC_INTERVIEW_PAST") {
                         iv.past_for_test(n.parse().ok());
                     }
-                    if std::env::var_os("REC_INTERVIEW_REVIEW").is_some() {
+                    if std::env::var("REC_INTERVIEW_REVIEW").is_ok_and(|v| v != "end") {
                         iv.review_for_test();
                     }
                     self.step = 1;

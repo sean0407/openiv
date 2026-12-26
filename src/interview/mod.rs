@@ -516,6 +516,17 @@ impl Interview {
         Interview::saving(transcriber(), coach::Setup::real(), agreed, source, plan, wake, past::dir())
     }
 
+    /// One whose last words come a second after it was told to stop.
+    #[cfg(test)]
+    pub fn slow_for_test(keep_in: PathBuf) -> Interview {
+        use std::os::unix::fs::PermissionsExt;
+        let helper = std::env::temp_dir().join(format!("openiv-slow-helper-{}", std::process::id()));
+        std::fs::write(&helper, "#!/bin/sh\necho '{\"type\":\"ready\"}'; cat >/dev/null; sleep 1; echo '{\"type\":\"final\",\"text\":\"最後一句\",\"start\":0,\"end\":1}'\n").unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let agreed = Consent { told: true, transcript: true, keep: true, ..Consent::default() }.agreed().unwrap();
+        Interview::saving(Ok(helper), coach::Setup::real(), agreed, Source::Silence, Plan::default(), Arc::new(|| {}), keep_in)
+    }
+
     #[cfg(test)]
     fn with(helper: Result<PathBuf>, setup: coach::Setup, agreed: Agreed, source: Source, plan: Plan, wake: Wake) -> Interview {
         Interview::saving(helper, setup, agreed, source, plan, wake, std::env::temp_dir().join("openiv-none"))
@@ -894,7 +905,8 @@ fn feed(source: Source, mic: Option<Option<String>>, ear: &mut Ear, start: &dyn 
     // About ten seconds of sound.
     let (tx, rx) = sync_channel(512);
     let ours = matches!(source, Source::System);
-    let ours_or_practice = ours || matches!(source, Source::Practice(..));
+    // The capture has the microphone in it, or is only that.
+    let mut with_mic = mic.is_some() && (ours || matches!(source, Source::Practice(..)));
     let again = tx.clone();
     let mut _system = match source {
         Source::System => match SystemSound::start(tx.clone(), mic.clone()) {
@@ -988,7 +1000,8 @@ fn feed(source: Source, mic: Option<Option<String>>, ear: &mut Ear, start: &dyn 
             }
             Ok(Sound::Stopped(why)) => bail!("{why}"),
             // Perhaps the microphone was unplugged: go on with their words.
-            Ok(Sound::Lost(why)) if ours_or_practice && own.is_some() => {
+            Ok(Sound::Lost(why)) if with_mic => {
+                with_mic = false;
                 without(own, Err(anyhow::anyhow!(why)));
                 drop(_system.take());
                 if ours {

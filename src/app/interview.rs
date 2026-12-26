@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::Duration;
 
@@ -75,6 +76,9 @@ pub struct State {
     review_saved: bool,
     /// Interviews saved on this Mac, and how many can't be read.
     past: (Vec<(std::path::PathBuf, Past)>, usize),
+    folder: std::path::PathBuf,
+    /// Ones whose window was closed, on their last words.
+    closing: Vec<JoinHandle<()>>,
     /// They are shown: all, or one.
     looking: Option<Option<usize>>,
     /// Delete was clicked once.
@@ -194,6 +198,8 @@ impl State {
             review: None,
             review_saved: false,
             past: past::list(&past::dir()),
+            folder: past::dir(),
+            closing: vec![],
             looking: None,
             deleting: false,
             past_problem: None,
@@ -209,7 +215,12 @@ impl State {
 
     /// An interview runs or its text is still there: an update must wait.
     pub fn open(&self) -> bool {
-        self.live.is_some()
+        self.live.is_some() || self.ending()
+    }
+
+    /// A closed one still writes down its last words.
+    fn ending(&self) -> bool {
+        self.closing.iter().any(|c| !c.is_finished())
     }
 
     /// Pictures of the screen may be taken now.
@@ -301,13 +312,14 @@ impl State {
         self.live = Some(Interview::start(Agreed::practice(), source, Plan { cards, job: self.job.clone(), lang: self.lang, mic }, Arc::new(super::wake)));
         if denied && let Some(l) = &self.live {
             l.log().mine.problem = Some(NO_MIC.into());
+            tcc::request_all(false, true, false, Duration::ZERO);
         }
     }
 
     /// Saved ones, for the window's self-test.
     pub fn past_for_test(&mut self, one: Option<usize>) {
         for p in past::samples() {
-            past::save(&past::new_path(&past::dir()), &p).expect("saved");
+            past::save(&past::new_path(&self.folder), &p).expect("saved");
         }
         self.refresh();
         self.looking = Some(one);
@@ -315,9 +327,20 @@ impl State {
 
     /// Delete a saved interview, or all of them.
     fn delete(&mut self, one: Option<&std::path::Path>) {
-        let r = one.map_or_else(|| past::remove_all(&past::dir()), past::remove);
+        // It would be written once more.
+        if self.ending() {
+            (self.past_problem, self.deleting) = (Some(t("The last interview is still being saved. Try again in a moment.").into()), false);
+            return;
+        }
+        let r = one.map_or_else(|| past::remove_all(&self.folder), past::remove);
         self.past_problem = r.err().map(|e| format!("{e:#}"));
-        (self.past, self.deleting) = (past::list(&past::dir()), false);
+        (self.past, self.deleting) = (past::list(&self.folder), false);
+    }
+
+    /// The review button, pressed as soon as it is over (self-test).
+    pub fn review_at_end(&mut self) {
+        let Some(lines) = self.live.as_ref().filter(|l| l.is_over() && self.review.is_none()).map(|l| l.log().lines.clone()) else { return };
+        self.review = Some(review::start(Setup::real(), &lines, self.cards.clone(), &self.job, Arc::new(super::wake)));
     }
 
     /// For the window's self-test.
@@ -332,7 +355,10 @@ impl State {
         self.save();
         if let Some(l) = self.live.take() {
             // It waits for the transcriber to end.
-            std::thread::spawn(move || drop(l));
+            self.closing.push(std::thread::spawn(move || {
+                drop(l);
+                super::wake();
+            }));
         }
         // Drafts were paid for: they are still there next time.
         self.import = self.import.take().filter(|i| i.drafts.is_some());
@@ -340,16 +366,16 @@ impl State {
     }
 
     /// The app quits: what must end first (it may take a moment).
-    pub fn take(&mut self) -> Option<Interview> {
+    pub fn take(&mut self) -> (Option<Interview>, Vec<JoinHandle<()>>) {
         self.save();
-        self.live.take()
+        (self.live.take(), std::mem::take(&mut self.closing))
     }
 
     /// The window opens, or shows the time before an interview again.
     pub fn refresh(&mut self) {
         self.book = Book::load(&Book::path()).ok();
         self.has_key = KEY.exists();
-        self.past = past::list(&past::dir());
+        self.past = past::list(&self.folder);
     }
 
     /// Change the limit or the model.
@@ -391,6 +417,10 @@ impl State {
 
 pub fn window(ui: &mut Ui, st: &mut State) {
     let p = theme::pal(ui);
+    if !st.closing.is_empty() && !st.ending() {
+        st.closing.clear();
+        st.past = past::list(&st.folder);
+    }
     let log = st.live.as_ref().map(|l| l.log().clone());
     egui::Panel::top("interview-toolbar")
         .exact_size(TOOLBAR_H)
@@ -630,6 +660,9 @@ fn saved(ui: &mut Ui, st: &mut State) {
 /// Whether the text of the interview that just ended is saved.
 fn kept(ui: &mut Ui, st: &mut State, log: &Log) {
     let mut now = None;
+    if let Some(e) = &st.past_problem {
+        ui.add(Label::new(RichText::new(tf("It couldn't be deleted: {}", &[e])).size(SECONDARY + 1.0).color(ORANGE)).wrap());
+    }
     if let Some(e) = &log.not_saved {
         ui.add(Label::new(RichText::new(tf("The text couldn't be saved: {}", &[e])).size(SECONDARY + 1.0).color(ORANGE)).wrap());
     }
@@ -650,15 +683,13 @@ fn kept(ui: &mut Ui, st: &mut State, log: &Log) {
         w::card(ui, |ui| {
             w::row(ui, "Keep this practice on this Mac", |ui| {
                 if ui.button(t("Save")).clicked() {
-                    let path = past::new_path(&past::dir());
+                    let path = past::new_path(&st.folder);
                     let at = past::now() - log.since.map_or(0, |s| s.elapsed().as_secs() as i64);
-                    now = Some(match past::save(&path, &log.past(past::title(&st.job), at)) {
-                        Ok(()) => Some(path),
-                        Err(e) => {
-                            eprintln!("rec: interview: {e:#}");
-                            None
-                        }
-                    });
+                    let r = past::save(&path, &log.past(past::title(&st.job), at));
+                    if let Some(l) = &st.live {
+                        l.log().not_saved = r.as_ref().err().map(|e| format!("{e:#}"));
+                    }
+                    now = Some(r.ok().map(|_| path));
                 }
             });
         });
@@ -672,8 +703,8 @@ fn kept(ui: &mut Ui, st: &mut State, log: &Log) {
     if !st.review_saved
         && let (Some(path), Some((r, import::State::Done(_)))) = (&log.saved, st.review.as_ref().map(Running::now))
     {
-        if let Err(e) = past::reviewed(path, &r) {
-            eprintln!("rec: interview: {e:#}");
+        if let (Err(e), Some(l)) = (past::reviewed(path, &r), &st.live) {
+            l.log().not_saved = Some(format!("{e:#}"));
         }
         st.review_saved = true;
     }
@@ -1564,7 +1595,31 @@ mod tests {
         st.start(Source::File("/none".into()));
         assert!(st.open(), "an update waits");
         st.closed();
-        assert!(!st.open() && !st.running());
+        assert!(st.live.is_none() && !st.running());
+        st.take().1.into_iter().for_each(|c| c.join().unwrap());
+        assert!(!st.open());
         assert_eq!(st.consent, Consent::default());
+    }
+
+    /// Its last words take a moment: quitting, updates and deleting wait.
+    #[test]
+    fn what_was_agreed_to_is_saved_after_the_window_closes() {
+        let dir = std::env::temp_dir().join(format!("openiv-closing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut st = State::new();
+        st.for_test(vec![]);
+        st.folder = dir.clone();
+        st.live = Some(Interview::slow_for_test(dir.clone()));
+        std::thread::sleep(Duration::from_millis(700));
+        st.closed();
+        assert!(st.open() && past::list(&dir).0.is_empty());
+        st.delete(None);
+        assert!(st.past_problem.is_some());
+        let (live, closing) = st.take();
+        assert!(live.is_none());
+        closing.into_iter().for_each(|c| c.join().unwrap());
+        assert_eq!(past::list(&dir).0[0].1.lines[0].text, "最後一句");
+        st.delete(None);
+        assert!(st.past_problem.is_none() && past::list(&dir).0.is_empty());
     }
 }
