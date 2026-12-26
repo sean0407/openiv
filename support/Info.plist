@@ -24,9 +24,9 @@
 	<string>APPL</string>
 	<!-- Both match the version in Cargo.toml. -->
 	<key>CFBundleShortVersionString</key>
-	<string>0.4.0</string>
+	<string>0.4.1</string>
 	<key>CFBundleVersion</key>
-	<string>0.4.0</string>
+	<string>0.4.1</string>
 	<key>NSHumanReadableCopyright</key>
 	<string>Based on rec-rs. Copyright © 2026 Michael Shimeles. MIT OR Apache-2.0</string>
 	<key>LSAppNapIsDisabled</key>

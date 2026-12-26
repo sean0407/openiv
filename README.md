@@ -2,6 +2,8 @@
 
 macOS 螢幕與攝影機錄影程式，介面有繁體中文與英文。
 
+**[下載 Mac 安裝檔 OpenREC.dmg](https://github.com/sean0407/openrec/releases/latest/download/OpenREC.dmg)**（Apple 晶片、macOS 15 以上）
+
 ![主視窗](docs/screenshot.png)
 
 - 錄整個螢幕、單一視窗、攝影機，或螢幕加攝影機；錄影中可以切換來源，同一支影片接續錄。
@@ -14,7 +16,7 @@ macOS 螢幕與攝影機錄影程式，介面有繁體中文與英文。
 
 需要 Apple 晶片的 Mac 與 macOS 15 以上。
 
-1. 到 [Releases](https://github.com/sean0407/openrec/releases/latest) 下載 `OpenREC-版本.zip`，解壓縮後把 OpenREC 拖進「應用程式」。
+1. 下載 [OpenREC.dmg](https://github.com/sean0407/openrec/releases/latest/download/OpenREC.dmg)，打開後把 OpenREC 拖到旁邊的「Applications」。舊版本在 [Releases](https://github.com/sean0407/openrec/releases)。
 2. 第一次打開時 macOS 會擋下，因為這個 App 還沒有經過 Apple 公證。請到「系統設定 > 隱私權與安全性」，按「強制打開」。
 3. 依提示允許螢幕錄製、麥克風與攝影機。
 
@@ -56,7 +58,7 @@ cargo test --release --locked
 1. 改 `Cargo.toml`、`Cargo.lock` 與 `support/Info.plist` 的版本號，並寫 `release-notes/版本.txt`。
 2. 推上 `main`，再推標籤，例如 `v0.4.1`。
 
-GitHub 會測試、編譯、簽章並發佈；測試沒過或版本號不符就不會發佈。
+GitHub 會測試、編譯、簽章並發佈；測試沒過或版本號不符就不會發佈。若標籤已推上、發佈卻失敗，可在 Actions 手動執行 Release 並填入該標籤。
 
 ## 來源與授權
 

@@ -1,43 +1,46 @@
 # Pushing a tag like v0.4.1 tests, builds, signs and publishes that version.
 # Installed copies find it through appcast.xml of the latest release.
+#
+# Run by hand, it publishes a tag that is there but whose release failed.
 name: Release
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: A tag without a release, such as v0.4.1
+        required: true
 permissions:
   contents: read
 concurrency:
   group: release
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
 jobs:
-  test:
-    runs-on: macos-26
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: The tag is this version, with notes, on main
-        run: |
-          version="${GITHUB_REF_NAME#v}"
-          grep -qx "version = \"$version\"" Cargo.toml
-          test -s "release-notes/$version.txt"
-          git fetch -q --depth=100 origin main
-          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || test "$GITHUB_SHA" = "$(git rev-parse origin/main)"
-      - run: rustup toolchain install 1.101.0 --profile minimal --no-self-update && rustup default 1.101.0
-      # Also checks that Info.plist has the version in Cargo.toml.
-      # The tests look into the videos they make with ffmpeg.
-      - run: brew install --quiet ffmpeg
-      - run: cargo test --release --locked
   release:
-    needs: test
     runs-on: macos-26
-    timeout-minutes: 40
+    timeout-minutes: 60
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: refs/tags/${{ inputs.tag || github.ref_name }}
+          fetch-depth: 0
           persist-credentials: false
+      - name: The tag is this version, with notes, on main
+        run: |
+          version="${TAG#v}"
+          grep -qx "version = \"$version\"" Cargo.toml
+          test -s "release-notes/$version.txt"
+          git merge-base --is-ancestor HEAD origin/main
       - run: rustup toolchain install 1.101.0 --profile minimal --no-self-update && rustup default 1.101.0
-      # Before any secret is on the machine: building runs other people's code.
+      # The tests look into the videos they make with ffmpeg. They also check
+      # that Info.plist has the version in Cargo.toml.
+      - run: brew install --quiet ffmpeg
+      - run: cargo test --release --locked
+      # Before any secret is in use: building runs other people's code.
       - run: cargo build --release --locked
       - name: Sign and pack
         env:
@@ -55,18 +58,25 @@ jobs:
           printf %s "$CERTIFICATE" | base64 -d > "$RUNNER_TEMP/c.p12"
           security import "$RUNNER_TEMP/c.p12" -k "$keychain" -P "$CERTIFICATE_PASSWORD" -T /usr/bin/codesign > /dev/null
           security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" > /dev/null
+          # codesign on macOS 26 only finds the certificate in a keychain that
+          # is in the search list, even with --keychain.
+          security list-keychains -d user -s "$keychain"
+          security find-identity "$keychain"
           umask 022
           export REC_SKIP_BUILD=1 REC_SIGN_KEYCHAIN="$keychain"
           # Copies already installed only keep their permissions with this one.
           export REC_SIGN_IDENTITY=271C9E14A2DE27B380466A26FF8D6B218CD906B2
           scripts/build-app.sh
-          printf %s "$SPARKLE_KEY" | scripts/package-release.sh "release-notes/${GITHUB_REF_NAME#v}.txt"
+          # 0.4.0 has no disk image.
+          [ ! -e scripts/make-dmg.sh ] || scripts/make-dmg.sh
+          printf %s "$SPARKLE_KEY" | scripts/package-release.sh "release-notes/${TAG#v}.txt"
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
+          shopt -s nullglob
           # A draft until every file is there: the latest release must have the feed.
-          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "OpenREC ${GITHUB_REF_NAME#v}" \
-            --notes-file "release-notes/${GITHUB_REF_NAME#v}.txt" dist/OpenREC-*.zip dist/appcast.xml
-          gh release edit "$GITHUB_REF_NAME" --draft=false --latest
+          gh release create "$TAG" --draft --verify-tag --title "OpenREC ${TAG#v}" \
+            --notes-file "release-notes/${TAG#v}.txt" dist/*.dmg dist/OpenREC-*.zip dist/appcast.xml
+          gh release edit "$TAG" --draft=false --latest
