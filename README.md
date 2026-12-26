@@ -45,7 +45,7 @@ scripts/build-app.sh
 
 成品在 `dist/OpenREC.app`。預設使用 ad-hoc 簽章，每次重新編譯後 macOS 會要求重新允許權限；用自己的簽章憑證（`REC_SIGN_IDENTITY`）就不會。
 
-測試：
+測試（需要 ffmpeg）：
 
 ```bash
 cargo test --release --locked

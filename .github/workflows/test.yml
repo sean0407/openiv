@@ -16,5 +16,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup toolchain install 1.101.0 --profile minimal --no-self-update && rustup default 1.101.0
+      # The tests look into the videos they make with ffmpeg.
+      - run: brew install --quiet ffmpeg
       - run: cargo test --release --locked
       - run: scripts/build-app.sh
