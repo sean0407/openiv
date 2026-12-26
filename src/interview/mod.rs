@@ -4,7 +4,10 @@
 //! Nothing listens until an [`Interview`] starts, and it only starts with an
 //! [`Agreed`], which only [`Consent::agreed`] makes.
 
+pub mod budget;
 pub mod cards;
+pub mod claude;
+pub mod coach;
 pub mod listen;
 
 use std::io::{BufRead, BufReader, Write};
@@ -30,8 +33,7 @@ pub struct Consent {
     pub transcript: bool,
     /// Help may show up while they talk.
     pub suggestions: bool,
-    /// The conversation may go to an AI in the cloud. Nothing is sent yet;
-    /// whatever does must ask `Agreed::cloud`.
+    /// The conversation may go to an AI in the cloud.
     pub cloud: bool,
 }
 
@@ -51,10 +53,9 @@ impl Agreed {
         self.0.suggestions
     }
 
-    // Nothing is sent yet.
-    #[cfg_attr(not(test), expect(dead_code))]
+    /// What comes back is a suggestion, so that must be agreed to as well.
     pub fn cloud(&self) -> bool {
-        self.0.cloud
+        self.0.cloud && self.0.suggestions
     }
 }
 
@@ -107,6 +108,9 @@ pub struct Log {
     pub since: Option<Instant>,
     /// Sound arrived that isn't silence.
     pub heard_sound: bool,
+    /// The last time it was as loud as talk.
+    pub loud: Option<Instant>,
+    pub coach: coach::Shown,
 }
 
 /// What the transcriber writes, a line each.
@@ -144,6 +148,11 @@ impl Log {
             "error" => self.end(Some(e.text)),
             _ => {}
         }
+    }
+
+    /// All that was said so far.
+    fn text(&self) -> String {
+        self.lines.iter().map(|l| l.text.as_str()).chain([self.partial.as_str()]).collect::<Vec<_>>().join("\n")
     }
 
     /// The card that fits stays until another one fits better.
@@ -191,18 +200,27 @@ impl Interview {
     /// Start listening; `wake` is called whenever the log changes. It returns
     /// at once: `Phase` tells how it goes.
     pub fn start(agreed: Agreed, source: Source, cards: Vec<Card>, locale: &str, wake: Wake) -> Interview {
-        Interview::with(transcriber(), agreed, source, cards, locale, wake)
+        Interview::with(transcriber(), coach::Setup::real(), agreed, source, cards, locale, wake)
     }
 
-    fn with(helper: Result<PathBuf>, agreed: Agreed, source: Source, cards: Vec<Card>, locale: &str, wake: Wake) -> Interview {
+    #[allow(clippy::too_many_arguments)]
+    fn with(helper: Result<PathBuf>, setup: coach::Setup, agreed: Agreed, source: Source, cards: Vec<Card>, locale: &str, wake: Wake) -> Interview {
         let log = Arc::new(Mutex::new(Log::default()));
         let stop = Arc::new(AtomicBool::new(false));
         let locale = locale.to_string();
+        // By itself: it may wait for the network, or for the person to let it
+        // read the key, and the interview doesn't.
+        if agreed.cloud() {
+            let (cards, log, stop, wake) = (cards.clone(), log.clone(), stop.clone(), wake.clone());
+            std::thread::spawn(move || coach::run(setup, cards, log, stop, wake));
+        }
         let cards = agreed.suggestions().then_some(cards);
         let worker = std::thread::spawn({
             let (log, stop) = (log.clone(), stop.clone());
             move || {
                 let r = objc2::rc::autoreleasepool(|_| run(&helper?, source, cards, &locale, &log, &stop, &wake));
+                // For the coach too.
+                stop.store(true, Ordering::SeqCst);
                 log.lock().unwrap().end(r.err().map(|e| format!("{e:#}")));
                 wake();
             }
@@ -378,8 +396,14 @@ fn feed(source: Source, input: &SyncSender<Vec<u8>>, log: &Mutex<Log>, stop: &Ar
         }
         match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(Sound::Samples(s)) => {
-                if s.iter().any(|v| v.abs() > 0.001) {
-                    log.lock().unwrap().heard_sound = true;
+                let peak = s.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+                if peak > 0.001 {
+                    let mut log = log.lock().unwrap();
+                    log.heard_sound = true;
+                    // Above a call's background noise.
+                    if peak > 0.01 {
+                        log.loud = Some(Instant::now());
+                    }
                 }
                 let bytes: Vec<u8> = s.iter().flat_map(|v| v.to_le_bytes()).collect();
                 match input.try_send(bytes) {
@@ -437,10 +461,11 @@ fn read_file(path: &std::path::Path) -> Result<Vec<f32>> {
 
 /// `openiv interview-check FILE`: run a file through the whole path and print
 /// what comes out, and when.
-pub fn check(file: PathBuf, cards: Vec<Card>, locale: &str) -> Result<()> {
-    let agreed = Consent { told: true, transcript: true, suggestions: true, cloud: false }.agreed().unwrap();
+pub fn check(file: PathBuf, cards: Vec<Card>, locale: &str, cloud: bool) -> Result<()> {
+    let agreed = Consent { told: true, transcript: true, suggestions: true, cloud }.agreed().unwrap();
     let iv = Interview::start(agreed, Source::File(file), cards, locale, Arc::new(|| {}));
     let mut last = None;
+    let mut coach = coach::Shown::default();
     while !iv.is_over() {
         std::thread::sleep(Duration::from_millis(10));
         let log = iv.log();
@@ -449,6 +474,12 @@ pub fn check(file: PathBuf, cards: Vec<Card>, locale: &str) -> Result<()> {
             if let Some(s) = &last {
                 println!("{:6.2} s  card: {}", s.at.as_secs_f64(), s.card.title);
             }
+        }
+        if log.coach != coach {
+            if log.coach.ai != coach.ai || log.coach.answer != coach.answer || log.coach.cost != coach.cost {
+                println!("Claude: {:?} ${:.5} {:?}", log.coach.ai, log.coach.cost, log.coach.answer);
+            }
+            coach = log.coach.clone();
         }
     }
     let log = iv.log();
@@ -477,7 +508,7 @@ mod tests {
             let a = c.agreed();
             assert_eq!(a.is_some(), on(0) && on(1), "{c:?}");
             if let Some(a) = a {
-                assert_eq!((a.suggestions(), a.cloud()), (on(2), on(3)));
+                assert_eq!((a.suggestions(), a.cloud()), (on(2), on(2) && on(3)));
             }
         }
         assert!(Consent::default().agreed().is_none(), "nothing is agreed to beforehand");
@@ -521,15 +552,19 @@ mod tests {
         assert!(log.partial.is_empty());
     }
 
-    /// Start with a shell script for a transcriber.
     fn with_script(script: &str) -> Interview {
+        with_coach(script, Consent { told: true, transcript: true, ..Default::default() }, coach::Setup::real())
+    }
+
+    /// Start with a shell script for a transcriber.
+    fn with_coach(script: &str, consent: Consent, setup: coach::Setup) -> Interview {
         use std::os::unix::fs::PermissionsExt;
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let path = std::env::temp_dir().join(format!("openiv-helper-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
         std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let agreed = Consent { told: true, transcript: true, ..Default::default() }.agreed().unwrap();
-        let iv = Interview::with(Ok(path.clone()), agreed, Source::Silence, vec![], "zh-TW", Arc::new(|| {}));
+        let agreed = consent.agreed().unwrap();
+        let iv = Interview::with(Ok(path.clone()), setup, agreed, Source::Silence, vec![card()], "zh-TW", Arc::new(|| {}));
         let t = Instant::now();
         while iv.log().since.is_none() && !iv.is_over() && t.elapsed() < Duration::from_secs(5) {
             std::thread::sleep(Duration::from_millis(5));
@@ -573,6 +608,128 @@ mod tests {
         std::thread::sleep(Duration::from_secs(1));
         iv.stop();
         assert!(matches!(ends_within(&iv, 6), Phase::Ended(_)));
+    }
+
+    const ALL: Consent = Consent { told: true, transcript: true, suggestions: true, cloud: true };
+    const ASKS: &str = r#"echo '{"type":"ready"}'; echo '{"type":"partial","text":"你怎麼處理幻覺"}'; exec sleep 30"#;
+
+    /// A stand-in for the API: gives `reply` to every call, and hands over
+    /// what it was sent. And a setup that calls it, with a book of its own.
+    fn api(limit: f64, reply: String) -> (std::sync::mpsc::Receiver<String>, coach::Setup) {
+        use std::io::Read;
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1/messages", server.local_addr().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for s in server.incoming() {
+                let mut s = s.unwrap();
+                let (mut got, mut b) = (vec![], [0; 4096]);
+                // Up to the length that the head says.
+                let sent = loop {
+                    let n = s.read(&mut b).unwrap();
+                    got.extend(&b[..n]);
+                    let t = String::from_utf8_lossy(&got).into_owned();
+                    let len = t.to_lowercase().split("content-length: ").nth(1).and_then(|l| l.split("\r\n").next()?.parse::<usize>().ok());
+                    let head = got.windows(4).position(|w| w == b"\r\n\r\n");
+                    if n == 0 || head.is_some_and(|h| got.len() >= h + 4 + len.unwrap_or(0)) {
+                        break t;
+                    }
+                };
+                let _ = tx.send(sent);
+                let _ = s.write_all(reply.as_bytes());
+            }
+        });
+        let book = std::env::temp_dir().join(format!("openiv-api-{}-{}.json", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+        budget::Book::update(&book, |b| b.limit = limit).unwrap();
+        (rx, coach::Setup { url, book, key: Box::new(|| Ok(Some("sk-test".into()))) })
+    }
+
+    fn stream(text: &str) -> String {
+        let events = [
+            serde_json::json!({"type": "message_start", "message": {"usage": {"input_tokens": 100, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 1000, "output_tokens": 1}}}),
+            serde_json::json!({"type": "ping"}),
+            serde_json::json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}}),
+            serde_json::json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 50}}),
+            serde_json::json!({"type": "message_stop"}),
+        ];
+        let body: String = events.iter().map(|e| format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap())).collect();
+        format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{body}")
+    }
+
+    fn until(iv: &Interview, what: impl Fn(&coach::Shown) -> bool) -> coach::Shown {
+        let t = Instant::now();
+        while !what(&iv.log().coach) {
+            assert!(t.elapsed() < Duration::from_secs(10), "{:?}", iv.log().coach);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        iv.log().coach.clone()
+    }
+
+    #[test]
+    fn a_question_brings_points_from_the_cards() {
+        let (sent, setup) = api(200.0, stream("Q: 處理幻覺\n- [1] 準確率 92%\n- [1] 準確率 99%"));
+        let book = setup.book.clone();
+        let iv = with_coach(ASKS, ALL, setup);
+        let s = until(&iv, |s| s.cost > 0.0);
+        let a = s.answer.unwrap();
+        assert_eq!(a.points, [coach::Point { text: "準確率 92%".into(), source: "RAG 客服系統".into() }]);
+        assert_eq!(a.dropped, 1, "99% is on no card");
+        assert!((s.cost - 0.0008).abs() < 1e-9, "{}", s.cost);
+        assert!((budget::Book::load(&book).unwrap().spent() - 0.0008).abs() < 1e-9);
+        let sent_first = sent.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(sent_first.contains("sk-test") && sent_first.contains("你怎麼處理幻覺"));
+        std::thread::sleep(Duration::from_secs(2));
+        assert!(sent.try_recv().is_err(), "asked once");
+        assert!(!std::fs::read_to_string(&book).unwrap().contains("sk-test"));
+    }
+
+    #[test]
+    fn nothing_is_sent_without_consent_or_beyond_the_limit() {
+        for (consent, limit, ai) in [
+            (Consent { cloud: false, ..ALL }, 200.0, coach::Ai::Off),
+            (Consent { suggestions: false, ..ALL }, 200.0, coach::Ai::Off),
+            (ALL, 0.0001, coach::Ai::Limit),
+        ] {
+            let (sent, setup) = api(limit, stream("NOQ"));
+            let iv = with_coach(ASKS, consent, setup);
+            std::thread::sleep(Duration::from_secs(2));
+            assert_eq!(iv.log().coach.ai, ai);
+            assert!(sent.try_recv().is_err());
+            assert_eq!(iv.log().partial, "你怎麼處理幻覺", "the text goes on");
+        }
+    }
+
+    #[test]
+    fn when_claude_fails_the_interview_goes_on() {
+        let refuse = |status: &str| format!("HTTP/1.1 {status}\r\nconnection: close\r\ncontent-length: 2\r\n\r\n{{}}");
+        // Once for a key that is wrong, twice when it may work the next time.
+        for (reply, times) in [(refuse("401 Unauthorized"), 1), (refuse("529 Overloaded"), 2), (refuse("302 Found\r\nlocation: http://127.0.0.1:1/"), 1)] {
+            let (sent, setup) = api(200.0, reply);
+            let iv = with_coach(ASKS, ALL, setup);
+            until(&iv, |s| if times == 1 { matches!(s.ai, coach::Ai::Stopped(_)) } else { matches!(s.ai, coach::Ai::Failed(_)) });
+            std::thread::sleep(Duration::from_secs(4));
+            assert_eq!(sent.try_iter().count(), times);
+            let log = iv.log();
+            assert_eq!((&log.phase, log.coach.cost, log.coach.thinking), (&Phase::Listening, 0.0, false));
+            assert!(log.shown.is_some(), "the card is there without it");
+        }
+        // Nobody answers there.
+        let (_, mut setup) = api(200.0, String::new());
+        setup.url = "http://127.0.0.1:1/".into();
+        let iv = with_coach(ASKS, ALL, setup);
+        let s = until(&iv, |s| matches!(s.ai, coach::Ai::Failed(_)));
+        assert_eq!((s.cost, iv.log().phase.clone()), (0.0, Phase::Listening));
+    }
+
+    #[test]
+    fn an_answer_cut_short_counts_in_full() {
+        let whole = stream("- [1] 準確率 92%\n");
+        let (_sent, setup) = api(200.0, whole.split("event: message_delta").next().unwrap().into());
+        let iv = with_coach(ASKS, ALL, setup);
+        let s = until(&iv, |s| s.cost > 0.0);
+        assert!((s.cost - (0.0002 + 0.0001 + 0.015)).abs() < 1e-9, "{}", s.cost);
+        assert_eq!(s.answer.unwrap().points.len(), 1, "what is whole is shown");
     }
 
     /// The real path: what this Mac plays becomes text. Speaks aloud, and

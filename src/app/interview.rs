@@ -11,7 +11,10 @@ use super::theme::{self, BODY, SECONDARY, TOOLBAR_H};
 use super::ui::toolbar;
 use super::widgets::{self as w};
 use crate::i18n::{t, tf};
+use crate::interview::budget::{Book, Model};
 use crate::interview::cards::{self, Card};
+use crate::interview::claude::KEY;
+use crate::interview::coach::{Ai, Shown};
 use crate::interview::{Consent, Interview, Log, Phase, Source};
 
 const ORANGE: Color32 = Color32::from_rgb(0xff, 0x95, 0x00);
@@ -36,6 +39,14 @@ pub struct State {
     live: Option<Interview>,
     /// The card whose Remove was clicked once.
     removing: Option<usize>,
+    /// The month's limit and costs, as read when the window last showed them
+    /// anew; None if the file is broken.
+    book: Option<Book>,
+    has_key: bool,
+    /// The key being typed in; gone once it is in the keychain.
+    key: String,
+    key_problem: Option<String>,
+    removing_key: bool,
 }
 
 impl State {
@@ -44,7 +55,20 @@ impl State {
             Ok(c) => (c, None),
             Err(e) => (vec![], Some(format!("{e:#}"))),
         };
-        State { consent: Consent::default(), cards, unsaved: false, locked: problem.is_some(), problem, live: None, removing: None }
+        State {
+            consent: Consent::default(),
+            cards,
+            unsaved: false,
+            locked: problem.is_some(),
+            problem,
+            live: None,
+            removing: None,
+            book: None,
+            has_key: false,
+            key: String::new(),
+            key_problem: None,
+            removing_key: false,
+        }
     }
 
     /// It is listening, or about to.
@@ -93,9 +117,22 @@ impl State {
         self.live.take()
     }
 
+    /// The window opens, or shows the time before an interview again.
+    pub fn refresh(&mut self) {
+        self.book = Book::load(&Book::path()).ok();
+        self.has_key = KEY.exists();
+    }
+
+    /// Change the limit or the model.
+    fn set_book(&mut self, change: impl FnOnce(&mut Book)) {
+        self.book = Book::update(&Book::path(), change).ok().map(|b| b.0);
+    }
+
     /// Ready for the next one, which needs its own consent.
     fn again(&mut self) {
         self.live = None;
+        self.key.clear();
+        self.refresh();
         self.consent = Consent::default();
     }
 
@@ -216,14 +253,20 @@ fn prepare(ui: &mut Ui, st: &mut State) {
             let c = &mut st.consent;
             for (label, tip, on) in [
                 ("They know I use AI", "You told them before this interview, and they said yes.", &mut c.told),
-                ("Turning their words into text", "The text stays on this Mac, and only until you close it.", &mut c.transcript),
+                ("Turning their words into text", "Done on this Mac. The text isn't saved, and is gone when you close it.", &mut c.transcript),
                 ("Suggestions during the interview", "Your own cards show up when they fit the question.", &mut c.suggestions),
-                ("Sending the text to a cloud AI", "Nothing is sent in this version. This is for later.", &mut c.cloud),
+                ("Sending the text to a cloud AI", "The latest words and your cards go to Claude, which picks your points. Needs suggestions too.", &mut c.cloud),
             ] {
                 w::row(ui, label, |ui| w::switch(ui, on, true)).on_hover_text(t(tip));
                 w::hint(ui, tip);
             }
         });
+        if st.consent.cloud && !st.consent.suggestions {
+            ui.add_space(6.0);
+            w::hint(ui, "Claude stays off: turn on suggestions as well.");
+        }
+        heading(ui, "Claude");
+        claude(ui, st);
         heading(ui, "My experience cards");
         w::hint(ui, "The card whose keywords come up shows its first three points. Use only what you really did.");
         ui.add_space(6.0);
@@ -311,12 +354,137 @@ fn running(ui: &mut Ui, st: &State, log: &Log) {
             ui.add(Label::new(RichText::new(tf("Listening stopped: {}", &[&t(why)])).color(ORANGE)).wrap());
         }
         ui.add_space(14.0);
+        let c = &log.coach;
+        ai(ui, c);
         match &log.shown {
-            Some(s) => card(ui, &s.card),
+            Some(s) => {
+                if c.ai != Ai::Off {
+                    label(ui, "My experience cards");
+                }
+                card(ui, &s.card);
+            }
             None if st.consent.suggestions => w::hint(ui, "The card that fits the question appears here."),
             None => w::hint(ui, "Suggestions are off: they didn't agree to them."),
         }
     });
+}
+
+/// The key, the model and the money.
+fn claude(ui: &mut Ui, st: &mut State) {
+    w::card(ui, |ui| {
+        if st.has_key {
+            w::row(ui, "API key: in the keychain", |ui| {
+                let b = ui.button(if st.removing_key { RichText::new(t("Remove?")).color(ORANGE) } else { t("Remove").into() });
+                if b.clicked() && st.removing_key {
+                    st.key_problem = KEY.remove().err().map(|e| format!("{e:#}"));
+                    (st.has_key, st.removing_key) = (KEY.exists(), false);
+                } else if b.clicked() {
+                    st.removing_key = true;
+                } else if b.clicked_elsewhere() {
+                    st.removing_key = false;
+                }
+            });
+        } else {
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let ok = !st.key.trim().is_empty();
+                    if ui.add_enabled(ok, Button::new(t("Save Key"))).clicked() {
+                        match KEY.save(st.key.trim()) {
+                            Ok(()) => {
+                                st.key.clear();
+                                (st.has_key, st.key_problem) = (true, None);
+                            }
+                            Err(e) => st.key_problem = Some(format!("{e:#}")),
+                        }
+                    }
+                    ui.add(TextEdit::singleline(&mut st.key).password(true).hint_text(t("Claude API key")).char_limit(300).margin(vec2(8.0, 4.0)).desired_width(ui.available_width()));
+                });
+            });
+            w::hint(ui, "Kept only in this Mac's keychain. Without a key, the cards work by themselves.");
+        }
+        if let Some(e) = &st.key_problem {
+            ui.add(Label::new(RichText::new(tf("The key can't be saved or removed: {}", &[e])).size(SECONDARY + 1.0).color(ORANGE)).wrap());
+        }
+        ui.add_space(4.0);
+        let Some(mut b) = st.book.clone() else {
+            ui.add(Label::new(RichText::new(t("claude.json can't be read, so Claude stays off.")).color(ORANGE)).wrap());
+            return;
+        };
+        let models = [(Model::Sonnet, "Sonnet 5.6", true, "Understands more, takes longer"), (Model::Haiku, "Haiku 5.5", true, "Faster, and a twentieth of the price")];
+        if w::segmented(ui, &mut b.model, &models) {
+            let m = b.model;
+            st.set_book(|b| b.model = m);
+        }
+        for (name, value, limit) in [("Limit a month", b.limit, true), ("Tell me from", b.warn, false)] {
+            w::row(ui, name, |ui| {
+                let mut v = value;
+                let r = ui.add(egui::DragValue::new(&mut v).prefix("US$").range(0.0..=1000.0).max_decimals(0).speed(1.0).update_while_editing(false));
+                if r.changed() {
+                    st.set_book(|b| if limit { b.limit = v } else { b.warn = v });
+                }
+            });
+        }
+        w::row(ui, "OpenIV used this month", |ui| ui.label(format!("US${:.2}", b.spent())));
+        w::hint(ui, "Only what OpenIV used. Set the limit for the whole account in Claude Console.");
+    });
+}
+
+fn label(ui: &mut Ui, text: &str) {
+    ui.label(RichText::new(t(text)).font(theme::semibold(SECONDARY)).color(theme::pal(ui).secondary));
+    ui.add_space(4.0);
+}
+
+/// Claude's points, or why there are none.
+fn ai(ui: &mut Ui, c: &Shown) {
+    let p = theme::pal(ui);
+    let trouble = |ui: &mut Ui, text: String| {
+        ui.add(Label::new(RichText::new(text).size(SECONDARY + 1.0).color(ORANGE)).wrap());
+    };
+    if c.ai == Ai::Off {
+        return;
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new(t("Claude's points")).font(theme::semibold(SECONDARY)).color(p.secondary));
+        if c.thinking {
+            ui.label(RichText::new(t("Thinking…")).size(SECONDARY).color(theme::accent()));
+        }
+        ui.label(RichText::new(tf("US${} · month US${}", &[&format!("{:.3}", c.cost), &format!("{:.2}", c.month)])).size(SECONDARY).color(if c.warn { ORANGE } else { p.secondary }));
+    });
+    ui.add_space(4.0);
+    match &c.ai {
+        Ai::Off | Ai::Ready => {}
+        Ai::NoKey => trouble(ui, t("Claude is off: there is no API key.").into()),
+        Ai::NoCards => trouble(ui, t("Claude is off: there are no cards with points.").into()),
+        Ai::Limit => trouble(ui, t("The month's limit is reached, so Claude is off. Text and cards go on.").into()),
+        Ai::Failed(e) => trouble(ui, tf("Claude didn't answer: {}", &[e])),
+        Ai::Stopped(e) => trouble(ui, tf("Claude is off: {}", &[e])),
+    }
+    if let Some(a) = &c.answer {
+        if !a.question.is_empty() {
+            ui.add(Label::new(RichText::new(&a.question).font(theme::semibold(BODY)).color(p.text)).wrap());
+            ui.add_space(4.0);
+        }
+        for point in &a.points {
+            bullet(ui, |ui| {
+                ui.add(Label::new(RichText::new(&point.text).size(17.0).color(p.text)).wrap());
+                ui.add(Label::new(RichText::new(tf("From: {}", &[&point.source])).size(SECONDARY).color(p.secondary)).truncate());
+            });
+        }
+        if a.points.is_empty() {
+            let why = if a.nothing { "Your cards have nothing on this. Say so, and how you would go about it." } else { "Left out: the points didn't match your cards." };
+            ui.add(Label::new(RichText::new(t(why)).color(p.text)).wrap());
+        }
+    }
+    ui.add_space(14.0);
+}
+
+fn bullet(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    ui.horizontal_top(|ui| {
+        let (r, _) = ui.allocate_exact_size(vec2(14.0, 24.0), Sense::hover());
+        ui.painter().rect_filled(egui::Rect::from_center_size(r.center(), vec2(6.0, 6.0)), CornerRadius::same(3), theme::accent());
+        ui.vertical(add);
+    });
+    ui.add_space(4.0);
 }
 
 /// A card to glance at while talking.
@@ -327,12 +495,9 @@ fn card(ui: &mut Ui, c: &Card) {
         ui.add_space(8.0);
     }
     for point in c.shown_points() {
-        ui.horizontal_top(|ui| {
-            let (r, _) = ui.allocate_exact_size(vec2(14.0, 24.0), Sense::hover());
-            ui.painter().rect_filled(egui::Rect::from_center_size(r.center(), vec2(6.0, 6.0)), CornerRadius::same(3), theme::accent());
+        bullet(ui, |ui| {
             ui.add(Label::new(RichText::new(point).size(17.0).color(p.text)).wrap());
         });
-        ui.add_space(4.0);
     }
 }
 
@@ -342,10 +507,11 @@ mod tests {
 
     #[test]
     fn closing_the_window_ends_it_and_forgets_the_consent() {
-        let mut st = State { consent: Consent::default(), cards: vec![], unsaved: false, problem: None, locked: true, live: None, removing: None };
+        let mut st = State::new();
+        st.for_test(vec![]);
         st.start(Source::File("/none".into()));
         assert!(st.live.is_none(), "not without consent");
-        st.consent = Consent { told: true, transcript: true, suggestions: true, cloud: true };
+        st.consent = Consent { told: true, transcript: true, suggestions: true, cloud: false };
         st.start(Source::File("/none".into()));
         assert!(st.open(), "an update waits");
         st.closed();

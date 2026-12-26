@@ -77,6 +77,9 @@ enum Cmd {
         cards: Option<PathBuf>,
         #[arg(long, default_value = "zh-TW")]
         locale: String,
+        /// Send the text to Claude too, which costs money.
+        #[arg(long)]
+        claude: bool,
     },
     /// Pause the running recording (resume with `openiv resume`).
     Pause,
@@ -714,8 +717,8 @@ fn main() {
             r
         }
         Cmd::Stop => record::stop_running(),
-        Cmd::InterviewCheck { file, cards, locale } => {
-            interview::cards::load(&cards.unwrap_or_else(interview::cards::path)).and_then(|c| interview::check(file, c, &locale))
+        Cmd::InterviewCheck { file, cards, locale, claude } => {
+            interview::cards::load(&cards.unwrap_or_else(interview::cards::path)).and_then(|c| interview::check(file, c, &locale, claude))
         }
         Cmd::Pause => record::signal_running(libc::SIGUSR1),
         Cmd::Resume => record::signal_running(libc::SIGUSR2),

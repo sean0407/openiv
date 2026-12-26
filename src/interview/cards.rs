@@ -1,8 +1,6 @@
 //! Experience cards: the person's own stories, and which one fits what is
 //! being asked. Everything happens on this Mac, at once.
 
-use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -168,16 +166,8 @@ pub fn load(path: &Path) -> Result<Vec<Card>> {
 
 /// Only this user can read the file. It is there whole or not at all.
 pub fn save(path: &Path, cards: &[Card]) -> Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let new = path.with_extension("json.new");
     let kept: Vec<&Card> = cards.iter().filter(|c| !c.is_empty()).collect();
-    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&new)?;
-    f.write_all(serde_json::to_string_pretty(&kept)?.as_bytes())?;
-    f.sync_all()?;
-    std::fs::rename(&new, path)?;
-    Ok(())
+    super::budget::write_private(path, serde_json::to_string_pretty(&kept)?.as_bytes())
 }
 
 #[cfg(test)]
