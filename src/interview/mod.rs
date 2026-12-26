@@ -194,6 +194,8 @@ pub struct Interview {
     log: Arc<Mutex<Log>>,
     stop: Arc<AtomicBool>,
     worker: Option<std::thread::JoinHandle<()>>,
+    /// Nothing waits for it, but the self-test.
+    coach: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Interview {
@@ -210,10 +212,10 @@ impl Interview {
         let locale = locale.to_string();
         // By itself: it may wait for the network, or for the person to let it
         // read the key, and the interview doesn't.
-        if agreed.cloud() {
+        let coach = agreed.cloud().then(|| {
             let (cards, log, stop, wake) = (cards.clone(), log.clone(), stop.clone(), wake.clone());
-            std::thread::spawn(move || coach::run(setup, cards, log, stop, wake));
-        }
+            std::thread::spawn(move || coach::run(setup, cards, log, stop, wake))
+        });
         let cards = agreed.suggestions().then_some(cards);
         let worker = std::thread::spawn({
             let (log, stop) = (log.clone(), stop.clone());
@@ -225,7 +227,7 @@ impl Interview {
                 wake();
             }
         });
-        Interview { log, stop, worker: Some(worker) }
+        Interview { log, stop, worker: Some(worker), coach }
     }
 
     pub fn log(&self) -> std::sync::MutexGuard<'_, Log> {
@@ -374,7 +376,9 @@ fn feed(source: Source, input: &SyncSender<Vec<u8>>, log: &Mutex<Log>, stop: &Ar
     let _system = match source {
         Source::System => Some(SystemSound::start(tx)?),
         Source::File(path) => {
-            let samples = read_file(&path)?;
+            let mut samples = read_file(&path)?;
+            // The other side listens for a while after the last question.
+            samples.extend(vec![0.0; RATE as usize * 6]);
             let stop = stop.clone();
             std::thread::spawn(move || play(samples, tx, &stop));
             None
@@ -463,7 +467,7 @@ fn read_file(path: &std::path::Path) -> Result<Vec<f32>> {
 /// what comes out, and when.
 pub fn check(file: PathBuf, cards: Vec<Card>, locale: &str, cloud: bool) -> Result<()> {
     let agreed = Consent { told: true, transcript: true, suggestions: true, cloud }.agreed().unwrap();
-    let iv = Interview::start(agreed, Source::File(file), cards, locale, Arc::new(|| {}));
+    let mut iv = Interview::start(agreed, Source::File(file), cards, locale, Arc::new(|| {}));
     let mut last = None;
     let mut coach = coach::Shown::default();
     while !iv.is_over() {
@@ -482,7 +486,14 @@ pub fn check(file: PathBuf, cards: Vec<Card>, locale: &str, cloud: bool) -> Resu
             coach = log.coach.clone();
         }
     }
+    // The cost of a call that was cut short.
+    if let Some(c) = iv.coach.take() {
+        let _ = c.join();
+    }
     let log = iv.log();
+    if cloud {
+        println!("Claude: {:?} ${:.5}, ${:.2} this month", log.coach.ai, log.coach.cost, log.coach.month);
+    }
     for l in &log.lines {
         println!("{:6.2} s  {}", l.start, l.text);
     }
@@ -682,6 +693,17 @@ mod tests {
         std::thread::sleep(Duration::from_secs(2));
         assert!(sent.try_recv().is_err(), "asked once");
         assert!(!std::fs::read_to_string(&book).unwrap().contains("sk-test"));
+    }
+
+    /// They ask, and go on about the company.
+    #[test]
+    fn talk_after_a_question_isnt_asked_about_over_and_over() {
+        let (sent, setup) = api(200.0, stream("NOQ"));
+        let script = r#"echo '{"type":"ready"}'; t=你怎麼處理幻覺; for i in 1 2 3 4 5 6; do echo "{\"type\":\"partial\",\"text\":\"$t\"}"; t="$t我們公司做電商"; sleep 1.4; done; exec sleep 30"#;
+        let iv = with_coach(script, ALL, setup);
+        std::thread::sleep(Duration::from_secs(10));
+        assert_eq!(sent.try_iter().count(), 3);
+        drop(iv);
     }
 
     #[test]

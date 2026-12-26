@@ -144,6 +144,7 @@ const ZH: &[(&str, &str)] = &[
     ("Only what OpenIV used. Set the limit for the whole account in Claude Console.", "只計算 OpenIV 的用量；整個帳號的上限請在 Claude Console 設定。"),
     ("Claude's points", "Claude 重點"),
     ("Thinking…", "思考中…"),
+    ("This month's costs have reached the amount you set to be told.", "本月費用已達你設定的提醒金額。"),
     ("US${} · month US${}", "本場 US${} · 本月 US${}"),
     ("Claude is off: there is no API key.", "Claude 未啟用：沒有 API 金鑰。"),
     ("Claude is off: there are no cards with points.", "Claude 未啟用：沒有填寫重點的經歷卡。"),

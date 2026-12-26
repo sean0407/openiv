@@ -450,6 +450,9 @@ fn ai(ui: &mut Ui, c: &Shown) {
         }
         ui.label(RichText::new(tf("US${} · month US${}", &[&format!("{:.3}", c.cost), &format!("{:.2}", c.month)])).size(SECONDARY).color(if c.warn { ORANGE } else { p.secondary }));
     });
+    if c.warn && c.ai != Ai::Limit {
+        trouble(ui, t("This month's costs have reached the amount you set to be told.").into());
+    }
     ui.add_space(4.0);
     match &c.ai {
         Ai::Off | Ai::Ready => {}

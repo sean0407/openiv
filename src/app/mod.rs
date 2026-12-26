@@ -2022,7 +2022,7 @@ impl SelfTest {
                         iv.for_test(crate::interview::cards::load(std::path::Path::new(&p)).expect("cards"));
                     }
                     if let Some(f) = std::env::var_os("REC_INTERVIEW_FILE") {
-                        let consent = crate::interview::Consent { told: true, transcript: true, suggestions: true, cloud: std::env::var_os("REC_CLAUDE_URL").is_some() };
+                        let consent = crate::interview::Consent { told: true, transcript: true, suggestions: true, cloud: crate::interview::coach::stand_in().is_some() };
                         iv.start(crate::interview::Source::File(f.clone().into()));
                         println!("selftest: started without consent={}", iv.running());
                         iv.consent = consent;

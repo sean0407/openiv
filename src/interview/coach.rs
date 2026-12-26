@@ -73,12 +73,27 @@ pub struct Setup {
     pub key: Box<dyn FnOnce() -> Result<Option<String>> + Send>,
 }
 
+/// REC_CLAUDE_URL: a stand-in on this Mac for self-tests. It never gets the
+/// real key, and anything else there is a mistake, not a reason to call Claude.
+pub fn stand_in() -> Option<Result<String>> {
+    let url = std::env::var("REC_CLAUDE_URL").ok()?;
+    Some(local(url))
+}
+
+fn local(url: String) -> Result<String> {
+    anyhow::ensure!(url.starts_with("http://127.0.0.1:"), "REC_CLAUDE_URL must begin with http://127.0.0.1:");
+    Ok(url)
+}
+
 impl Setup {
     pub fn real() -> Setup {
-        // REC_CLAUDE_URL: a stand-in on this Mac (self-tests). It never gets
-        // the real key.
-        if let Some(url) = std::env::var("REC_CLAUDE_URL").ok().filter(|u| u.starts_with("http://127.0.0.1:")) {
-            return Setup { url, book: Book::path(), key: Box::new(|| Ok(Some("test".into()))) };
+        if let Some(url) = stand_in() {
+            // Its costs aren't real: not in the person's own book.
+            let book = if std::env::var_os("REC_SETTINGS").is_some() { Book::path() } else { std::env::temp_dir().join("openiv-claude-test.json") };
+            return match url {
+                Ok(url) => Setup { url, book, key: Box::new(|| Ok(Some("test".into()))) },
+                Err(e) => Setup { url: String::new(), book, key: Box::new(|| Err(e)) },
+            };
         }
         Setup { url: "https://api.anthropic.com/v1/messages".into(), book: Book::path(), key: Box::new(|| KEY.read()) }
     }
@@ -97,6 +112,8 @@ const PAUSE: Duration = Duration::from_millis(1200);
 const PAUSE_ASKED: Duration = Duration::from_millis(400);
 /// More words this soon after a question belong to it.
 const SAME: Duration = Duration::from_secs(8);
+/// And only so often: they may go on talking about something else.
+const FOLLOW_UPS: usize = 2;
 /// Letters of the conversation that go along.
 const RECENT: usize = 1500;
 
@@ -157,10 +174,10 @@ fn asks(text: &str) -> bool {
     let t = text.to_lowercase();
     let zh = [
         "？", "?", "嗎", "呢", "怎麼", "怎樣", "如何", "為什麼", "為何", "什麼", "哪", "誰", "多少", "幾", "是否", "有沒有", "能不能", "可不可以", "會不會", "是不是", "談談", "聊聊", "說說", "講講", "談一談", "介紹", "說明",
-        "分享", "舉例", "舉個", "描述", "想了解", "想知道", "請你", "請您", "麻煩你",
+        "分享", "舉例", "舉個", "描述", "想了解", "想知道", "說一下", "講一下", "聊一下", "談一下", "請說", "請講", "舉一", "請你", "請您", "麻煩你",
     ];
     let en = [
-        "what", "how", "why", "when", "where", "which", "who", "tell me", "tell us", "describe", "explain", "walk me", "walk us", "can you", "could you", "would you", "do you", "did you", "have you", "are you", "give me", "share",
+        "what", "how", "why", "when", "where", "which", "who", "tell me", "tell us", "describe", "explain", "walk me", "walk us", "can you", "could you", "would you", "do you", "did you", "have you", "are you", "give me", "share", "talk about", "is there", "were you", "any experience",
     ];
     let words = format!(" {} ", t.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" "));
     zh.iter().any(|q| t.contains(q)) || en.iter().any(|q| words.contains(&format!(" {q} ")))
@@ -183,32 +200,116 @@ fn after(s: &str, n: usize) -> &str {
     ""
 }
 
-/// Numbers with what they count: ("12", '%'), ("3", '萬').
-fn numbers(s: &str) -> Vec<(String, Option<char>)> {
-    const UNITS: &str = "%萬億千百倍成年月週天人次篇題元個秒分小";
-    let s: String = s.chars().map(|c| if ('\u{ff01}'..='\u{ff5e}').contains(&c) { char::from_u32(c as u32 - 0xfee0).unwrap_or(c) } else { c }).collect();
-    let c: Vec<char> = s.chars().collect();
-    let hanzi = |c: char| "一二兩三四五六七八九十百千半".contains(c);
-    let mut out = vec![];
-    let mut i = 0;
-    while i < c.len() {
-        let start = i;
-        if c[i].is_ascii_digit() {
-            while i < c.len() && (c[i].is_ascii_digit() || (matches!(c[i], '.' | ',') && c.get(i + 1).is_some_and(|d| d.is_ascii_digit()))) {
-                i += 1;
-            }
-        } else if hanzi(c[i]) {
-            while i < c.len() && hanzi(c[i]) {
-                i += 1;
-            }
-        } else {
-            i += 1;
-            continue;
+/// What a number counts.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Unit {
+    /// "%", "萬", "年": it makes the number another one.
+    Measure(char),
+    /// "位", "篇".
+    Counter(char),
+    /// A noun, or nothing.
+    Plain,
+}
+
+impl Unit {
+    /// `s` is what follows the number, without spaces.
+    fn of(s: &str) -> Unit {
+        let s = s.strip_prefix('個').filter(|r| r.starts_with('月')).unwrap_or(s);
+        let Some(c) = s.chars().next() else { return Unit::Plain };
+        if c.is_ascii_alphabetic() {
+            let word: String = s.chars().take_while(|c| c.is_ascii_alphabetic()).collect();
+            return match word.as_str() {
+                "percent" => Unit::Measure('%'),
+                "year" | "years" => Unit::Measure('年'),
+                "month" | "months" => Unit::Measure('月'),
+                "week" | "weeks" => Unit::Measure('週'),
+                "day" | "days" => Unit::Measure('天'),
+                "hour" | "hours" => Unit::Measure('小'),
+                "minute" | "minutes" => Unit::Measure('分'),
+                "second" | "seconds" => Unit::Measure('秒'),
+                "x" | "times" | "fold" => Unit::Measure('倍'),
+                "k" | "thousand" => Unit::Measure('千'),
+                "m" | "million" => Unit::Measure('M'),
+                "b" | "billion" => Unit::Measure('B'),
+                _ => Unit::Plain,
+            };
         }
-        let unit = c[i..].iter().find(|c| **c != ' ').copied().filter(|u| UNITS.contains(*u));
-        // "一起", "千萬不要": only words, unless something is counted.
-        if c[start].is_ascii_digit() || unit.is_some() {
-            out.push((c[start..i].iter().filter(|c| **c != ',').collect(), unit));
+        match c {
+            '周' => Unit::Measure('週'),
+            '日' => Unit::Measure('天'),
+            '％' => Unit::Measure('%'),
+            c if "%萬億千百倍成年月週天小分秒元".contains(c) => Unit::Measure(c),
+            '位' | '名' => Unit::Counter('人'),
+            c if "人次篇題個家套項間台臺款場組支條筆種層區季歲期輪版件份張部座門頁行隊".contains(c) => Unit::Counter(c),
+            _ => Unit::Plain,
+        }
+    }
+
+    fn fits(self, card: Unit) -> bool {
+        self == card || matches!((self, card), (Unit::Plain, Unit::Counter(_)) | (Unit::Counter(_), Unit::Plain))
+    }
+}
+
+/// "十二" is 12; longer ones stay as they are written.
+fn hanzi_number(s: &str) -> String {
+    let digit = |c: char| "一二三四五六七八九".chars().position(|d| d == c).map(|p| p as u32 + 1).or((c == '兩').then_some(2));
+    let c: Vec<char> = s.chars().collect();
+    let n = match c[..] {
+        ['十'] => Some(10),
+        [a] => digit(a),
+        ['十', b] => digit(b).map(|b| 10 + b),
+        [a, '十'] => digit(a).map(|a| a * 10),
+        [a, '十', b] => digit(a).zip(digit(b)).map(|(a, b)| a * 10 + b),
+        _ => None,
+    };
+    n.map_or_else(|| s.into(), |n| n.to_string())
+}
+
+/// The numbers in `s`, with what they count. "一" is mostly just "a".
+fn numbers(s: &str) -> Vec<(String, Unit)> {
+    const WORDS: [&str; 11] = ["two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve"];
+    let s: String = s.to_lowercase().chars().map(|c| if ('\u{ff01}'..='\u{ff5e}').contains(&c) { char::from_u32(c as u32 - 0xfee0).unwrap_or(c) } else { c }).collect();
+    let hanzi = |c: char| "一二兩三四五六七八九十百千".contains(c);
+    let mut out = vec![];
+    let mut rest = s.as_str();
+    while let Some(c) = rest.chars().next() {
+        let run = |f: &dyn Fn(char) -> bool| rest.find(|c| !f(c)).unwrap_or(rest.len());
+        let n = if c.is_ascii_digit() {
+            let n = run(&|c| c.is_ascii_digit() || c == '.' || c == ',');
+            rest[..n].trim_end_matches(['.', ',']).len()
+        } else if hanzi(c) {
+            run(&hanzi)
+        } else if c.is_ascii_alphabetic() {
+            run(&|c| c.is_ascii_alphabetic())
+        } else {
+            rest = &rest[c.len_utf8()..];
+            continue;
+        };
+        let (word, after) = rest.split_at(n);
+        rest = after;
+        let unit = Unit::of(after.trim_start());
+        if c.is_ascii_digit() {
+            out.push((word.replace(',', ""), unit));
+        } else if hanzi(c) {
+            // "一起", "千萬不要", "十分重要" count nothing.
+            let counts = match word {
+                "一" => matches!(unit, Unit::Measure(u) if u != '天' && u != '分'),
+                "十" if unit == Unit::Measure('分') => false,
+                "千" | "百" => false,
+                _ => unit != Unit::Plain || word.chars().count() > 1,
+            };
+            if counts {
+                out.push((hanzi_number(word), unit));
+            }
+        } else if let Some(i) = WORDS.iter().position(|w| *w == word) {
+            out.push(((i + 2).to_string(), unit));
+        } else {
+            match word {
+                "twice" | "double" | "doubled" => out.push(("2".into(), Unit::Measure('倍'))),
+                "triple" | "tripled" => out.push(("3".into(), Unit::Measure('倍'))),
+                "twenty" | "thirty" | "forty" | "fifty" | "sixty" | "seventy" | "eighty" | "ninety" | "hundred" | "hundreds" | "thousands" | "millions" | "dozen" | "dozens" => out.push((word.into(), unit)),
+                _ => {}
+            }
         }
     }
     out
@@ -217,7 +318,7 @@ fn numbers(s: &str) -> Vec<(String, Option<char>)> {
 /// Every number in `point` is on the card, counting the same thing.
 fn holds(point: &str, card: &Card) -> bool {
     let known = numbers(&format!("{}\n{}\n{}", card.title, card.keywords, card.points));
-    numbers(point).iter().all(|(n, unit)| known.iter().any(|(k, u)| k == n && (unit.is_none() || unit == u)))
+    numbers(point).iter().all(|(n, unit)| known.iter().any(|(k, u)| k == n && unit.fits(*u)))
 }
 
 /// At most 25 Chinese characters or 15 English words, or as much of both.
@@ -438,7 +539,7 @@ fn follow(setup: Setup, cards: Vec<Card>, log: &Arc<Mutex<Log>>, stop: &AtomicBo
     let mut coach = Coach { client: Client::new(&setup.url, key.trim().into())?, book: setup.book, cards, log: log.clone(), wake: wake.clone(), now: None };
     let (mut last, mut changed) = (String::new(), Instant::now());
     // Letters that were asked about, and when.
-    let (mut asked, mut asked_at) = (0, None::<Instant>);
+    let (mut asked, mut asked_at, mut follow_ups) = (0, None::<Instant>, 0);
     let mut wait_until = Instant::now();
     // Before the last question, to ask it once more if that failed.
     let (mut before, mut again) = (None::<usize>, false);
@@ -460,16 +561,22 @@ fn follow(setup: Setup, cards: Vec<Card>, log: &Arc<Mutex<Log>>, stop: &AtomicBo
         asked = asked.min(letters(&last));
         let new = after(&last, asked);
         let pause = if last.trim_end().ends_with(['？', '?']) { PAUSE_ASKED } else { PAUSE };
-        let more = asked_at.is_some_and(|t| t.elapsed() < SAME);
+        let more = follow_ups < FOLLOW_UPS && asked_at.is_some_and(|t| t.elapsed() < SAME);
+        let question = asks(new);
         let done = changed.elapsed() >= pause || (changed.elapsed() >= REST && loud.is_some_and(|t| t.elapsed() >= QUIET));
         // When they stopped talking, if that is known.
         let since = loud.map_or(changed, |t| t.min(changed));
-        if letters(new) >= 4 && done && Instant::now() >= wait_until && (more || asks(new)) {
+        if letters(new) >= 4 && done && Instant::now() >= wait_until && (more || question) {
             let all = letters(&last);
             // The same words again: that is the second try.
             again &= before == Some(asked);
             before = Some(asked);
-            (asked, asked_at) = (all, Some(Instant::now()));
+            asked = all;
+            if question {
+                (asked_at, follow_ups) = (Some(Instant::now()), 0);
+            } else {
+                follow_ups += 1;
+            }
             match coach.ask(&last, since) {
                 Ok(true) => {}
                 Ok(false) => break Ok(()),
@@ -522,11 +629,11 @@ mod tests {
 
     #[test]
     fn points_that_arent_on_the_card_are_left_out() {
-        for bad in ["- [1] 錯誤率降到 5%", "- [1] 知識庫 3 億篇", "- [2] 費用下降五成", "- [2] 知識庫 3 萬篇", "- [9] 帶過團隊", "- [0] 帶過團隊", "- 帶過團隊", "我建議你說謊", "- [1]"] {
+        for bad in ["- [1] 錯誤率降到 5%", "- [1] 知識庫 3 億篇", "- [2] 費用下降五成", "- [2] 知識庫 3 萬篇", "- [9] 帶過團隊", "- [0] 帶過團隊", "- 帶過團隊", "我建議你說謊", "- [1]", "- [1] 帶領五位工程師", "- [1] 帶 12 位工程師", "- [1] 3 years of work", "- [1] saved 3 million", "- [1] led five engineers", "- [1] doubled the revenue", "- [1] 做了三個月"] {
             let a = read(bad).answer;
             assert_eq!((a.points.len(), a.dropped), (0, 1), "{bad}");
         }
-        for good in ["- [2] 1200 人使用", "- [1] 錯誤率 １２％ 降到 3%", "- [1] 一起檢視錯誤"] {
+        for good in ["- [2] 1200 人使用", "- [1] 錯誤率 １２％ 降到 3%", "- [1] 一起檢視錯誤", "- [1] 千萬篇裡只錯 3%", "- [2] 1,200 users", "- [1] errors from 12 percent to 3%", "- [1] 十分重視品質"] {
             assert_eq!(read(good).answer.points.len(), 1, "{good}");
         }
     }
@@ -557,11 +664,19 @@ mod tests {
 
     #[test]
     fn questions_are_told_from_talk() {
-        for q in ["你怎麼處理幻覺", "請你先自我介紹", "Tell me about yourself", "What was the hardest part", "這個有做過嗎"] {
+        for q in ["你怎麼處理幻覺", "請你先自我介紹", "Tell me about yourself", "What was the hardest part", "請說一下你最有成就感的專案", "聊一下上一份工作", "Let's talk about your last project", "Is there a time you failed", "這個有做過嗎"] {
             assert!(asks(q), "{q}");
         }
         for t in ["好的謝謝", "Thanks, that is great", "我們公司做電商", "somewhat okay"] {
             assert!(!asks(t), "{t}");
+        }
+    }
+
+    #[test]
+    fn a_stand_in_is_on_this_mac_or_nothing() {
+        assert!(local("http://127.0.0.1:80/".into()).is_ok());
+        for bad in ["", "http://localhost:80/", "http://127.0.0.1.example.com/", "https://api.anthropic.com/"] {
+            assert!(local(bad.into()).is_err(), "{bad}");
         }
     }
 
