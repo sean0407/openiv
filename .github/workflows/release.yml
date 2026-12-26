@@ -39,7 +39,8 @@ jobs:
       # The tests look into the videos they make with ffmpeg. They also check
       # that Info.plist has the version in Cargo.toml.
       - run: brew install --quiet ffmpeg
-      - run: cargo test --release --locked
+      # One at a time: they encode video in real time, on few cores.
+      - run: cargo test --release --locked -- --test-threads=1
       # Before any secret is in use: building runs other people's code.
       - run: cargo build --release --locked
       - name: Sign and pack

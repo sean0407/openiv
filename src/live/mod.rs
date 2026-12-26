@@ -602,7 +602,14 @@ mod tests {
             let pb: objc2_core_foundation::CFRetained<CVPixelBuffer> =
                 unsafe { objc2_core_foundation::CFRetained::from_raw(std::ptr::NonNull::new(buf).unwrap()) };
             live.video(&pb, t0 - 1.0, fps as u32);
-            std::thread::sleep(std::time::Duration::from_millis(400));
+            for _ in 0..1000 {
+                // The next frame puts it to use.
+                if live.main.encode.made.lock().unwrap().is_some() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            live.settle();
         }
         for i in 0..n {
             let t = t0 + i as f64 / fps as f64;
