@@ -78,6 +78,6 @@ jobs:
         run: |
           shopt -s nullglob
           # A draft until every file is there: the latest release must have the feed.
-          gh release create "$TAG" --draft --verify-tag --title "OpenREC ${TAG#v}" \
-            --notes-file "release-notes/${TAG#v}.txt" dist/*.dmg dist/OpenREC-*.zip dist/appcast.xml
+          gh release create "$TAG" --draft --verify-tag --title "OpenIV ${TAG#v}" \
+            --notes-file "release-notes/${TAG#v}.txt" dist/*.dmg dist/OpenIV-*.zip dist/appcast.xml
           gh release edit "$TAG" --draft=false --latest

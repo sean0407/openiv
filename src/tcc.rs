@@ -25,7 +25,7 @@ pub fn disclaim_and_reexec() {
     if std::env::var_os(DISCLAIM_ENV).is_some() || std::env::var_os("REC_NO_DISCLAIM").is_some() {
         return;
     }
-    // Already responsible for ourselves (launched via `open "OpenREC.app"`, Login
+    // Already responsible for ourselves (launched via `open "OpenIV.app"`, Login
     // Items, Finder): nothing to do, and LaunchServices expects this process
     // to be the app. Checking the actual responsible pid (not ppid == 1)
     // keeps backgrounded/orphaned CLI launches correct.
@@ -210,7 +210,7 @@ fn request_screen() {
 }
 
 /// The bundle ID of the .app this binary is in. Run through a symlink such as
-/// `dist/openrec`, `NSBundle::mainBundle` finds no bundle and reads the
+/// `dist/openiv`, `NSBundle::mainBundle` finds no bundle and reads the
 /// Info.plist embedded in the binary, which names the release.
 fn app_bundle_id() -> Option<String> {
     bundle_id_of(&std::env::current_exe().ok()?)
@@ -226,7 +226,7 @@ fn bundle_id_of(exe: &Path) -> Option<String> {
     Some(id.to_string())
 }
 
-/// The `request-screen` command. It adds OpenREC to the Screen & System Audio
+/// The `request-screen` command. It adds OpenIV to the Screen & System Audio
 /// Recording list in System Settings and shows the system's prompt.
 pub fn request_screen_here() {
     let ok = CGRequestScreenCaptureAccess();
@@ -265,22 +265,22 @@ mod tests {
     #[test]
     fn bundle_id_comes_from_the_app_behind_a_symlink() {
         let dir = std::env::temp_dir().join(format!("rec-tcc-test-{}", std::process::id()));
-        let macos = dir.join("OpenREC.app/Contents/MacOS");
+        let macos = dir.join("OpenIV.app/Contents/MacOS");
         std::fs::create_dir_all(&macos).unwrap();
         std::fs::write(
-            dir.join("OpenREC.app/Contents/Info.plist"),
+            dir.join("OpenIV.app/Contents/Info.plist"),
             r#"<plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.example.rec.test</string></dict></plist>"#,
         )
         .unwrap();
-        std::fs::write(macos.join("openrec"), "").unwrap();
+        std::fs::write(macos.join("openiv"), "").unwrap();
         std::fs::write(dir.join("loose"), "").unwrap();
-        std::os::unix::fs::symlink("OpenREC.app/Contents/MacOS/openrec", dir.join("openrec")).unwrap();
+        std::os::unix::fs::symlink("OpenIV.app/Contents/MacOS/openiv", dir.join("openiv")).unwrap();
         assert_eq!(
-            bundle_id_of(&dir.join("openrec")).as_deref(),
+            bundle_id_of(&dir.join("openiv")).as_deref(),
             Some("com.example.rec.test")
         );
         assert_eq!(
-            bundle_id_of(&macos.join("openrec")).as_deref(),
+            bundle_id_of(&macos.join("openiv")).as_deref(),
             Some("com.example.rec.test")
         );
         assert_eq!(bundle_id_of(&dir.join("loose")), None);

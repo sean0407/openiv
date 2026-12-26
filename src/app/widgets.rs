@@ -115,7 +115,7 @@ pub fn slot(ui: &mut Ui, width: f32, align: Align, text: egui::RichText) {
 }
 
 /// A small rounded label after a heading: who applies a group of
-/// settings ("OpenREC" or "Camera"). Hover for `tip`.
+/// settings ("OpenIV" or "Camera"). Hover for `tip`.
 pub fn tag(ui: &mut Ui, text: &str, accent: bool, tip: &str) -> Response {
     let p = theme::pal(ui);
     let (fg, fill) = if accent { (theme::accent(), theme::accent().gamma_multiply(0.16)) } else { (p.secondary, p.control) };

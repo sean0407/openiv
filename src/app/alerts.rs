@@ -37,7 +37,7 @@ define_class!(
     unsafe impl NSObjectProtocol for Clicks {}
 
     unsafe impl UNUserNotificationCenterDelegate for Clicks {
-        /// Shown even while OpenREC is in front, where it was just opened.
+        /// Shown even while OpenIV is in front, where it was just opened.
         #[unsafe(method(userNotificationCenter:willPresentNotification:withCompletionHandler:))]
         fn will_present(&self, _c: &UNUserNotificationCenter, n: &UNNotification, done: &Block<dyn Fn(UNNotificationPresentationOptions)>) {
             let ours = [UPDATE, NOTE].contains(&n.request().identifier().to_string().as_str());
@@ -85,7 +85,7 @@ pub fn update(title: &str, body: &str, opens: bool) {
     c.addNotificationRequest_withCompletionHandler(&UNNotificationRequest::requestWithIdentifier_content_trigger(&ns(id), &content, None), None);
 }
 
-/// Ask once whether OpenREC may show notifications; macOS remembers.
+/// Ask once whether OpenIV may show notifications; macOS remembers.
 pub fn authorize() {
     if let Some(c) = center() {
         let done = block2::RcBlock::new(|_ok: Bool, _e: *mut NSError| {});

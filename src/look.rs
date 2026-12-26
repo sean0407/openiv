@@ -23,7 +23,7 @@ use objc2_core_image::{CIImage, CIVector};
 use crate::util::*;
 
 /// The white balance that leaves the camera's color as it is, in kelvin.
-/// The camera has balanced its picture already, so OpenREC treats it as shot
+/// The camera has balanced its picture already, so OpenIV treats it as shot
 /// for daylight, the usual studio light. Lower values correct for warmer
 /// light and make the picture cooler (bluer), higher ones warmer, as on a
 /// camera.
@@ -37,7 +37,7 @@ pub const EXPOSURE: RangeInclusive<f64> = -2.0..=2.0;
 pub const PERCENT: RangeInclusive<f64> = -100.0..=100.0;
 /// Camera style: negative softens, positive sharpens.
 pub const SHARPNESS: RangeInclusive<f64> = -2.0..=2.0;
-/// 0 is off; OpenREC can only add noise reduction on top of the camera's own.
+/// 0 is off; OpenIV can only add noise reduction on top of the camera's own.
 pub const NOISE: RangeInclusive<f64> = 0.0..=2.0;
 
 /// Software adjustments to the camera picture. Every field at its default

@@ -1,5 +1,5 @@
 //! Room on the disk for a recording. A full disk would break the file being
-//! written, so OpenREC knows how long it can record and stops in time to save it.
+//! written, so OpenIV knows how long it can record and stops in time to save it.
 
 use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
@@ -17,7 +17,7 @@ const RESERVE_SECS: f64 = 15.0;
 /// A recording needs room for at least this long to start.
 const START_SECS: f64 = 60.0;
 
-/// Times left at which OpenREC warns, in seconds.
+/// Times left at which OpenIV warns, in seconds.
 const WARN_SECS: [f64; 2] = [30.0 * 60.0, 10.0 * 60.0];
 
 /// Free bytes on the disk that holds `path` (the folder may not exist yet).
@@ -155,7 +155,7 @@ mod tests {
     fn free_space_of_a_folder_that_is_not_there_yet() {
         let dir = std::env::temp_dir();
         assert!(free(&dir).unwrap() > 0);
-        assert!(free(&dir.join("openrec-not-yet/deeper")).unwrap() > 0);
+        assert!(free(&dir.join("openiv-not-yet/deeper")).unwrap() > 0);
         assert!(too_full(&dir, 1e15).unwrap().contains("not enough disk space"));
         assert_eq!(too_full(&dir, 1.0), None);
     }

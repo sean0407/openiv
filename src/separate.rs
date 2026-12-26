@@ -126,7 +126,7 @@ pub fn recording_files(path: &Path) -> Vec<PathBuf> {
 
 /// Size of the camera's file: the picture without its black bars, in even
 /// pixels, for the newest camera frame (`width`, `height`, bars). Without
-/// one yet, 1280x720, the size OpenREC picks for cameras that have it.
+/// one yet, 1280x720, the size OpenIV picks for cameras that have it.
 pub fn camera_size(frame: Option<(usize, usize, Bars)>) -> (usize, usize) {
     let Some((w, h, bars)) = frame else { return (1280, 720) };
     let (_, _, pw, ph) = bars.picture(w as f64, h as f64);

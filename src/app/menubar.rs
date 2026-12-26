@@ -120,7 +120,7 @@ impl MenuBar {
         menu.addItem(&replay);
         fixed.push((replay.clone(), "Save Replay"));
         menu.addItem(&NSMenuItem::separatorItem(mtm));
-        fixed.push((item("Show OpenREC Window", Some(sel!(showWindow:)), ""), "Show OpenREC Window"));
+        fixed.push((item("Show OpenIV Window", Some(sel!(showWindow:)), ""), "Show OpenIV Window"));
         menu.addItem(&fixed[fixed.len() - 1].0);
         fixed.push((item("Settings…", Some(sel!(showSettings:)), ","), "Settings…"));
         menu.addItem(&fixed[fixed.len() - 1].0);
@@ -134,7 +134,7 @@ impl MenuBar {
         let hotkey = item("Global hotkey: ⇧⌘R", None, "");
         hotkey.setEnabled(false);
         menu.addItem(&hotkey);
-        fixed.push((item("Quit OpenREC", Some(sel!(quit:)), "q"), "Quit OpenREC"));
+        fixed.push((item("Quit OpenIV", Some(sel!(quit:)), "q"), "Quit OpenIV"));
         menu.addItem(&fixed[fixed.len() - 1].0);
         status.setMenu(Some(&menu));
         let mut mb = MenuBar { status, record, pause, reveal, replay, hotkey, fixed, hotkey_ok: true, _target: target, last: None };
@@ -205,7 +205,7 @@ impl MenuBar {
         } else {
             ("record.circle", String::new(), false)
         };
-        if let Some(img) = NSImage::imageWithSystemSymbolName_accessibilityDescription(&ns(symbol), Some(&ns("OpenREC"))) {
+        if let Some(img) = NSImage::imageWithSystemSymbolName_accessibilityDescription(&ns(symbol), Some(&ns("OpenIV"))) {
             img.setTemplate(!red);
             button.setImage(Some(&img));
         }
@@ -223,7 +223,7 @@ pub fn main_titles() -> Vec<String> {
 }
 
 /// The app's main menu (it has a Dock icon, so it needs a menu bar):
-/// OpenREC (About, Check for Updates…, Settings…, Hide, Quit) and Window
+/// OpenIV (About, Check for Updates…, Settings…, Hide, Quit) and Window
 /// (Minimize, Close, Show). Settings, Show and Quit go
 /// through `Cmd`s; the rest are standard first-responder actions.
 pub fn install_main_menu(mtm: MainThreadMarker) -> Retained<Target> {
@@ -249,18 +249,18 @@ pub fn install_main_menu(mtm: MainThreadMarker) -> Retained<Target> {
     let hide_others = item("Hide Others", Some(sel!(hideOtherApplications:)), "h", false);
     hide_others.setKeyEquivalentModifierMask(NSEventModifierFlags::Command | NSEventModifierFlags::Option);
     let (app_item, _) = submenu(
-        "OpenREC",
+        "OpenIV",
         vec![
-            item("About OpenREC", Some(sel!(orderFrontStandardAboutPanel:)), "", false),
+            item("About OpenIV", Some(sel!(orderFrontStandardAboutPanel:)), "", false),
             item("Check for Updates…", Some(sel!(checkUpdates:)), "", true),
             NSMenuItem::separatorItem(mtm),
             item("Settings…", Some(sel!(showSettings:)), ",", true),
             NSMenuItem::separatorItem(mtm),
-            item("Hide OpenREC", Some(sel!(hide:)), "h", false),
+            item("Hide OpenIV", Some(sel!(hide:)), "h", false),
             hide_others,
             item("Show All", Some(sel!(unhideAllApplications:)), "", false),
             NSMenuItem::separatorItem(mtm),
-            item("Quit OpenREC", Some(sel!(quit:)), "q", true),
+            item("Quit OpenIV", Some(sel!(quit:)), "q", true),
         ],
     );
     let (win_item, win_menu) = submenu(
@@ -269,7 +269,7 @@ pub fn install_main_menu(mtm: MainThreadMarker) -> Retained<Target> {
             item("Minimize", Some(sel!(performMiniaturize:)), "m", false),
             item("Close", Some(sel!(performClose:)), "w", false),
             NSMenuItem::separatorItem(mtm),
-            item("Show OpenREC Window", Some(sel!(showWindow:)), "0", true),
+            item("Show OpenIV Window", Some(sel!(showWindow:)), "0", true),
         ],
     );
     let main = NSMenu::new(mtm);

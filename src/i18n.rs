@@ -181,7 +181,7 @@ const ZH: &[(&str, &str)] = &[
     ("Camera Adjustments", "攝影機調整"),
     ("No camera connected.", "沒有連接攝影機。"),
     ("Picture", "畫面"),
-    ("Adjusted by OpenREC: in the preview and the recording", "由 OpenREC 調整，預覽和錄影都會套用"),
+    ("Adjusted by OpenIV: in the preview and the recording", "由 OpenIV 調整，預覽和錄影都會套用"),
     ("White bal.", "白平衡"),
     (
         "White balance in kelvin. 5600 K keeps the camera's color; lower is cooler, higher is warmer, as on a camera.",
@@ -190,7 +190,7 @@ const ZH: &[(&str, &str)] = &[
     ("Tint", "色調"),
     ("Green (left) to magenta (right)", "往左偏綠，往右偏洋紅"),
     ("Exposure", "曝光"),
-    ("In stops, applied by OpenREC", "單位為 EV (曝光級數)，由 OpenREC 套用"),
+    ("In stops, applied by OpenIV", "單位為 EV (曝光級數)，由 OpenIV 套用"),
     ("Brightness", "亮度"),
     ("Contrast", "對比"),
     ("Saturation", "飽和度"),
@@ -199,8 +199,8 @@ const ZH: &[(&str, &str)] = &[
     ("Denoise", "降噪"),
     ("Noise reduction on top of the camera's own", "在攝影機本身的降噪之外再加強"),
     (
-        "OpenREC can't set shutter speed or ISO over USB. Use Exposure instead.",
-        "OpenREC 無法透過 USB 設定快門或 ISO，請改用「曝光」。",
+        "OpenIV can't set shutter speed or ISO over USB. Use Exposure instead.",
+        "OpenIV 無法透過 USB 設定快門或 ISO，請改用「曝光」。",
     ),
     ("Lens", "鏡頭"),
     ("Set on the camera itself over USB", "透過 USB 直接設定攝影機"),
@@ -219,13 +219,13 @@ const ZH: &[(&str, &str)] = &[
     ("Thirds grid", "三分格線"),
     ("Osmo studio (5600K)", "Osmo 棚拍 (5600K)"),
     (
-        "White balance {} K, sharpness -1, autofocus, zebras and grid on; noise reduction off (OpenREC can't lower the camera's own). Zoom and roll stay.",
+        "White balance {} K, sharpness -1, autofocus, zebras and grid on; noise reduction off (OpenIV can't lower the camera's own). Zoom and roll stay.",
         "白平衡 {} K、銳利度 -1，開啟自動對焦、斑馬紋與格線；關閉降噪 (無法降低攝影機本身的降噪)。變焦與旋轉不變。",
     ),
     ("Defaults", "預設值"),
     (
-        "Back to the camera's own picture: OpenREC's adjustments off, the camera's controls to their defaults, guides off",
-        "恢復攝影機原本的畫面：關閉 OpenREC 的調整與輔助線，攝影機控制項回到預設值",
+        "Back to the camera's own picture: OpenIV's adjustments off, the camera's controls to their defaults, guides off",
+        "恢復攝影機原本的畫面：關閉 OpenIV 的調整與輔助線，攝影機控制項回到預設值",
     ),
     ("Reset", "重設"),
     // Camera overlay
@@ -263,8 +263,8 @@ const ZH: &[(&str, &str)] = &[
     ("Disk full", "磁碟已滿"),
     ("{} of recording", "可錄 {}"),
     (
-        "At least this long at these settings. A quiet screen takes less room. OpenREC saves the file and stops before the disk is full.",
-        "以目前設定至少可錄這麼久；畫面變化少時更省空間。磁碟快滿時，OpenREC 會先存檔再停止。",
+        "At least this long at these settings. A quiet screen takes less room. OpenIV saves the file and stops before the disk is full.",
+        "以目前設定至少可錄這麼久；畫面變化少時更省空間。磁碟快滿時，OpenIV 會先存檔再停止。",
     ),
     ("{} h", "{} 小時"),
     ("{} h 30 min", "{} 小時 30 分鐘"),
@@ -284,7 +284,7 @@ const ZH: &[(&str, &str)] = &[
     ("Save Replay", "儲存重播"),
     ("{} s · {} in memory", "{} 秒 · 記憶體 {}"),
     // Settings window
-    ("OpenREC Settings", "OpenREC 設定"),
+    ("OpenIV Settings", "OpenIV 設定"),
     ("Settings", "設定"),
     ("Settings are locked while recording.", "錄影時無法變更設定。"),
     ("GENERAL", "一般"),
@@ -338,22 +338,22 @@ const ZH: &[(&str, &str)] = &[
     // Menus
     ("Start Recording", "開始錄影"),
     ("Stop Recording", "停止錄影"),
-    ("Show OpenREC Window", "顯示 OpenREC 視窗"),
+    ("Show OpenIV Window", "顯示 OpenIV 視窗"),
     ("Reveal Last Recording", "在 Finder 顯示上次錄影"),
     ("Open Recordings Folder", "打開錄影資料夾"),
     ("Global hotkey: ⇧⌘R", "全域快速鍵：⇧⌘R"),
     ("Global hotkey ⇧⌘R unavailable", "全域快速鍵 ⇧⌘R 無法使用"),
-    ("Quit OpenREC", "結束 OpenREC"),
+    ("Quit OpenIV", "結束 OpenIV"),
     ("Hide Others", "隱藏其他"),
-    ("About OpenREC", "關於 OpenREC"),
-    ("Hide OpenREC", "隱藏 OpenREC"),
+    ("About OpenIV", "關於 OpenIV"),
+    ("Hide OpenIV", "隱藏 OpenIV"),
     ("Show All", "顯示全部"),
     ("Minimize", "縮到最小"),
     ("Close", "關閉"),
     // Banners, notices and notifications
     (
-        "{}: OpenREC needs permission for {}. Click Request Permissions, then allow OpenREC when macOS asks or in System Settings > Privacy & Security.",
-        "{}：OpenREC 需要「{}」權限。請按「要求權限」，然後在 macOS 詢問時允許，或到「系統設定 > 隱私權與安全性」開啟。",
+        "{}: OpenIV needs permission for {}. Click Request Permissions, then allow OpenIV when macOS asks or in System Settings > Privacy & Security.",
+        "{}：OpenIV 需要「{}」權限。請按「要求權限」，然後在 macOS 詢問時允許，或到「系統設定 > 隱私權與安全性」開啟。",
     ),
     (", ", "、"),
     ("Screen & System Audio Recording", "螢幕與系統錄音"),
@@ -364,7 +364,7 @@ const ZH: &[(&str, &str)] = &[
     ("another microphone", "另一個麥克風"),
     ("Using {} now", "現在使用 {}"),
     ("Your microphone was disconnected", "麥克風已中斷連接"),
-    ("OpenREC is using {} instead.", "OpenREC 改用 {}。"),
+    ("OpenIV is using {} instead.", "OpenIV 改用 {}。"),
     ("There is no other one, so the mic is silent until you connect it.", "沒有其他麥克風，重新連接前不會錄到麥克風聲音。"),
     ("{} was disconnected", "{} 已中斷連接"),
     ("The camera picture is frozen until you connect it again.", "重新連接前，攝影機畫面會停在最後一格。"),
@@ -373,15 +373,15 @@ const ZH: &[(&str, &str)] = &[
     ("There is room for about {} more of recording.", "大約還能再錄 {}。"),
     ("macOS stopped the screen capture", "macOS 停止了螢幕擷取"),
     (
-        "OpenREC keeps trying to start it again. The recording shows the last picture until then.",
-        "OpenREC 會持續嘗試重新啟動，在那之前錄影會停在最後的畫面。",
+        "OpenIV keeps trying to start it again. The recording shows the last picture until then.",
+        "OpenIV 會持續嘗試重新啟動，在那之前錄影會停在最後的畫面。",
     ),
     ("The screen capture is back", "螢幕擷取已恢復"),
     ("The recording carried on.", "錄影沒有中斷。"),
     ("Starting the camera…", "正在啟動攝影機…"),
     ("Could not start the camera: {}", "無法啟動攝影機：{}"),
     ("You're muted", "麥克風已靜音"),
-    ("OpenREC hears you talking, but your mic is muted in the recording.", "偵測到你在說話，但錄影中的麥克風是靜音。"),
+    ("OpenIV hears you talking, but your mic is muted in the recording.", "偵測到你在說話，但錄影中的麥克風是靜音。"),
     ("Replay: {}", "即時重播：{}"),
     ("Replay saved: {}", "已儲存重播：{}"),
     ("Replay: the writer crashed", "即時重播：寫入程式異常結束"),
@@ -391,7 +391,7 @@ const ZH: &[(&str, &str)] = &[
     ("{}.", "{}。"),
     ("Preview stopped: {}", "預覽已停止：{}"),
     // Errors that say why
-    ("the disk is almost full ({} free), so OpenREC saved the file", "磁碟快滿了 (剩 {})，OpenREC 已先存檔"),
+    ("the disk is almost full ({} free), so OpenIV saved the file", "磁碟快滿了 (剩 {})，OpenIV 已先存檔"),
     ("UPDATES", "更新"),
     ("Automatic updates", "自動更新"),
     ("Install new versions in the background", "在背景安裝新版"),
@@ -400,27 +400,27 @@ const ZH: &[(&str, &str)] = &[
     ("en_US", "zh_TW"),
     ("Update Now", "立即更新"),
     ("Check Now", "立即檢查"),
-    ("Move OpenREC to the Applications folder to get updates.", "請把 OpenREC 移到「應用程式」資料夾，才能更新。"),
-    ("The update installs once the replay buffer is off or OpenREC quits.", "關閉即時重播或結束 OpenREC 後就會安裝更新。"),
-    ("Installing an update; OpenREC reopens in a moment.", "正在安裝更新，OpenREC 稍後會重新打開。"),
+    ("Move OpenIV to the Applications folder to get updates.", "請把 OpenIV 移到「應用程式」資料夾，才能更新。"),
+    ("The update installs once the replay buffer is off or OpenIV quits.", "關閉即時重播或結束 OpenIV 後就會安裝更新。"),
+    ("Installing an update; OpenIV reopens in a moment.", "正在安裝更新，OpenIV 稍後會重新打開。"),
     ("Check for Updates…", "檢查更新…"),
     ("Not checked yet", "尚未檢查"),
     ("Last checked: {}", "上次檢查：{}"),
     ("{} is available", "有新版 {}"),
-    ("{} is downloaded and installs when the Mac is idle or OpenREC quits.", "{} 已下載，會在 Mac 閒置或結束 OpenREC 時安裝。"),
+    ("{} is downloaded and installs when the Mac is idle or OpenIV quits.", "{} 已下載，會在 Mac 閒置或結束 OpenIV 時安裝。"),
     ("This build can't update itself. Get new versions from GitHub.", "這個版本無法自動更新，請到 GitHub 下載新版。"),
     ("Checked at launch and once a day, only by reading the list of versions on GitHub. Updates never interrupt a recording.",
         "開啟時和每天檢查一次，只會向 GitHub 讀取版本清單。更新不會中斷錄影。"),
-    ("OpenREC {} is available", "OpenREC {} 可以更新了"),
+    ("OpenIV {} is available", "OpenIV {} 可以更新了"),
     ("Click to see what's new and update.", "按一下查看更新內容並安裝。"),
-    ("OpenREC was updated to {}", "OpenREC 已更新到 {}"),
+    ("OpenIV was updated to {}", "OpenIV 已更新到 {}"),
     ("Your settings are as they were.", "你的設定都保留著。"),
-    ("OpenREC will update later", "OpenREC 稍後更新"),
+    ("OpenIV will update later", "OpenIV 稍後更新"),
     ("The update installs once the recording is saved.", "錄影存檔後就會安裝更新。"),
     ("the recorded window was closed", "錄製中的視窗已關閉"),
     ("the display is not connected or not awake", "螢幕沒有連接或已進入睡眠"),
     ("screen sharing was stopped from the menu bar", "已從選單列停止螢幕分享"),
-    ("no camera found (see `openrec devices`)", "找不到攝影機"),
+    ("no camera found (see `openiv devices`)", "找不到攝影機"),
     ("no screen frames were captured, nothing written", "沒有擷取到螢幕畫面，因此沒有存檔"),
     ("not enough disk space: {} free leaves less than a minute of recording at these settings", "磁碟空間不足：剩下 {}，以目前設定錄不到一分鐘"),
     ("the replay buffer is off", "即時重播沒有開啟"),
@@ -498,7 +498,7 @@ mod tests {
     fn everything_in_the_windows_and_menus_is_translated() {
         // Names, units and what isn't shown.
         let same = [
-            "OpenREC", "HEVC", "H264", "Hevc", "Prores", "H.264", "ProRes 422", "ProRes 422 (.mov)", "HEVC (H.265)", "QuickTime (.mov)",
+            "OpenIV", "HEVC", "H264", "Hevc", "Prores", "H.264", "ProRes 422", "ProRes 422 (.mov)", "HEVC (H.265)", "QuickTime (.mov)",
             "MPEG-4 (.mp4)", "HOME", "REC_DEBUG_PREVIEW", "RecMenuTarget", "4K",
         ];
         let known: std::collections::HashSet<&str> = ZH.iter().map(|(en, _)| *en).collect();
@@ -525,7 +525,7 @@ mod tests {
                     let Some(rest) = src[i + call.len()..].trim_start().strip_prefix('"') else { continue };
                     if own_name {
                         let key = rest.split('"').next().unwrap();
-                        assert!(known.contains(key) || key == "OpenREC", "no Chinese for {key:?}");
+                        assert!(known.contains(key) || key == "OpenIV", "no Chinese for {key:?}");
                         found += 1;
                     }
                 }
@@ -552,7 +552,7 @@ mod tests {
             for (i, _) in ui.match_indices(call) {
                 let text = ui[i + call.len()..].split('"').next().unwrap();
                 let words = text.chars().filter(|c| c.is_alphabetic()).count() > 1;
-                assert!(!words || ["OpenREC", "5000K"].contains(&text), "{call}{text}: not through t");
+                assert!(!words || ["OpenIV", "5000K"].contains(&text), "{call}{text}: not through t");
             }
         }
     }

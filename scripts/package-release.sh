@@ -1,5 +1,5 @@
 #!/bin/sh
-# Pack dist/OpenREC.app for a GitHub release: the zip people download and
+# Pack dist/OpenIV.app for a GitHub release: the zip people download and
 # installed copies update from, and appcast.xml, the list they read. The zip
 # is signed with the Sparkle key read from standard input.
 #
@@ -8,17 +8,17 @@ set -eu
 cd "$(dirname "$0")/.."
 NOTES="${1:?usage: package-release.sh NOTES.txt < key}"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
-URL="${REC_DOWNLOAD_URL:-https://github.com/sean0407/openrec/releases/download}"
-APP=dist/OpenREC.app
+URL="${REC_DOWNLOAD_URL:-https://github.com/sean0407/openiv/releases/download}"
+APP=dist/OpenIV.app
 VERSION="$(plutil -extract CFBundleShortVersionString raw "$APP/Contents/Info.plist")"
 MIN="$(plutil -extract LSMinimumSystemVersion raw "$APP/Contents/Info.plist")"
-ZIP="OpenREC-$VERSION.zip"
+ZIP="OpenIV-$VERSION.zip"
 SPARKLE="$(scripts/sparkle.sh "$CARGO_TARGET_DIR")"
 codesign --verify --deep --strict "$APP"
 # With any other certificate, or none, installed copies would lose their
-# permissions. OPENREC's own; see release.yml.
+# permissions. OPENIV's own; see release.yml.
 CERT="${REC_CERTIFICATE:-271c9e14a2de27b380466a26ff8d6b218cd906b2}"
-codesign --verify -R="identifier \"io.github.sean0407.openrec\" and certificate leaf = H\"$CERT\"" "$APP"
+codesign --verify -R="identifier \"io.github.sean0407.openiv\" and certificate leaf = H\"$CERT\"" "$APP"
 ditto -c -k --sequesterRsrc --keepParent "$APP" "dist/$ZIP"
 # sparkle:edSignature="…" length="…"
 SIGNATURE="$("$SPARKLE/bin/sign_update" --ed-key-file - "dist/$ZIP")"
@@ -32,7 +32,7 @@ notes = "<ul>" + "".join(f"<li>{html.escape(l.lstrip('- '))}</li>" for l in line
 print(f"""<?xml version="1.0" encoding="utf-8"?>
 <rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
 <channel>
-<title>OpenREC</title>
+<title>OpenIV</title>
 <item>
 <title>{e['VERSION']}</title>
 <pubDate>{formatdate()}</pubDate>

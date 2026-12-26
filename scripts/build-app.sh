@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build "OpenREC" and assemble dist/OpenREC.app.
+# Build "OpenIV" and assemble dist/OpenIV.app.
 #
 # The app is signed ad hoc by default: macOS then sees every rebuild as a new
 # app, and asks for the screen, microphone and camera permissions again. Set
@@ -9,8 +9,8 @@ set -eu
 cd "$(dirname "$0")/.."
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
 [ -n "${REC_SKIP_BUILD:-}" ] || cargo build --release --locked
-NAME="OpenREC"
-ID=io.github.sean0407.openrec
+NAME="OpenIV"
+ID=io.github.sean0407.openiv
 mkdir -p dist
 STAGE="$(mktemp -d "$PWD/dist/.stage.XXXXXX")"
 NEW="$STAGE/$NAME.app"
@@ -20,7 +20,7 @@ cp support/AppIcon.icns "$NEW/Contents/Resources/AppIcon.icns"
 cp -R support/zh-Hant.lproj "$NEW/Contents/Resources/"
 cp LICENSE-MIT LICENSE-APACHE "$NEW/Contents/Resources/Licenses/"
 cp assets/fonts/OFL.txt "$NEW/Contents/Resources/Licenses/Inter-OFL.txt"
-cp "$CARGO_TARGET_DIR/release/openrec" "$NEW/Contents/MacOS/openrec"
+cp "$CARGO_TARGET_DIR/release/openiv" "$NEW/Contents/MacOS/openiv"
 sign() {
 	codesign --force ${REC_SIGN_KEYCHAIN:+--keychain "$REC_SIGN_KEYCHAIN"} --sign "${REC_SIGN_IDENTITY:--}" "$@"
 }

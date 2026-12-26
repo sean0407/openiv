@@ -11,15 +11,15 @@
 		<string>zh-Hant</string>
 	</array>
 	<key>CFBundleDisplayName</key>
-	<string>OpenREC</string>
+	<string>OpenIV</string>
 	<key>CFBundleExecutable</key>
-	<string>openrec</string>
+	<string>openiv</string>
 	<key>CFBundleIconFile</key>
 	<string>AppIcon</string>
 	<key>CFBundleIdentifier</key>
-	<string>io.github.sean0407.openrec</string>
+	<string>io.github.sean0407.openiv</string>
 	<key>CFBundleName</key>
-	<string>OpenREC</string>
+	<string>OpenIV</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<!-- Both match the version in Cargo.toml. -->
@@ -37,13 +37,13 @@
 	<false/>
 	<!-- Updates (src/app/updater.rs). The private half of the key signs each one. -->
 	<key>SUFeedURL</key>
-	<string>https://github.com/sean0407/openrec/releases/latest/download/appcast.xml</string>
+	<string>https://github.com/sean0407/openiv/releases/latest/download/appcast.xml</string>
 	<key>SUPublicEDKey</key>
 	<string>4ZKeeztq+s8era/vVLh5DXgOe60W+0/+VBDtOop6xZE=</string>
 	<key>SUVerifyUpdateBeforeExtraction</key>
 	<true/>
 	<key>SUEnableAutomaticChecks</key>
-	<true/>
+	<false/>
 	<key>SUScheduledCheckInterval</key>
 	<integer>86400</integer>
 	<key>SUAutomaticallyUpdate</key>
@@ -53,10 +53,10 @@
 	<key>NSCameraReactionEffectGesturesEnabledDefault</key>
 	<false/>
 	<key>NSCameraUsageDescription</key>
-	<string>OpenREC records your webcam into screen recordings.</string>
+	<string>OpenIV records your webcam into screen recordings.</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>OpenREC records your microphone into screen recordings.</string>
+	<string>OpenIV records your microphone into screen recordings.</string>
 	<key>NSScreenCaptureUsageDescription</key>
-	<string>OpenREC records your screen and system audio.</string>
+	<string>OpenIV records your screen and system audio.</string>
 </dict>
 </plist>

@@ -70,10 +70,10 @@ impl Shared {
 
 /// Set by SIGINT/SIGTERM/SIGHUP in CLI mode.
 static STOP: AtomicBool = AtomicBool::new(false);
-/// Pause/resume requests (SIGUSR1/SIGUSR2 from `openrec pause`/`resume`).
+/// Pause/resume requests (SIGUSR1/SIGUSR2 from `openiv pause`/`resume`).
 pub static PAUSE_REQ: AtomicBool = AtomicBool::new(false);
 pub static RESUME_REQ: AtomicBool = AtomicBool::new(false);
-/// Save-replay request (SIGINFO from `openrec save-replay`).
+/// Save-replay request (SIGINFO from `openiv save-replay`).
 pub static REPLAY_REQ: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn on_info_signal(_: libc::c_int) {
@@ -181,7 +181,7 @@ impl std::fmt::Display for MissingPermissions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "missing permission(s): {}\n  run `openrec permissions --request`, then enable OpenREC in System Settings > Privacy & Security",
+            "missing permission(s): {}\n  run `openiv permissions --request`, then enable OpenIV in System Settings > Privacy & Security",
             self.0.join(", ")
         )
     }
@@ -419,7 +419,7 @@ impl Session {
                                 eprintln!("rec: warning: the disk has room for about {} more", crate::disk::duration(left));
                                 r.low = Some(left);
                             }
-                            crate::disk::Room::Full => shared.fail(crate::i18n::tf("the disk is almost full ({} free), so OpenREC saved the file", &[&crate::disk::size(free)])),
+                            crate::disk::Room::Full => shared.fail(crate::i18n::tf("the disk is almost full ({} free), so OpenIV saved the file", &[&crate::disk::size(free)])),
                         }
                     }
                     crate::util::sleep_unless_stopped(&stop, DISK_EVERY);
@@ -829,7 +829,7 @@ pub fn run(o: Options, target: Option<screen::Target>) -> Result<Stats> {
         std::thread::sleep(Duration::from_millis(20));
         // Requests wait for the first frame (the timeline starts there).
         if sess.has_frames() && PAUSE_REQ.swap(false, Ordering::SeqCst) && sess.pause() && !o.quiet {
-            eprint!("\r\x1b[2Krec: paused (`openrec resume` to continue)\n");
+            eprint!("\r\x1b[2Krec: paused (`openiv resume` to continue)\n");
         }
         if sess.has_frames() && RESUME_REQ.swap(false, Ordering::SeqCst) && sess.resume() && !o.quiet {
             eprint!("\r\x1b[2Krec: resumed\n");
@@ -868,7 +868,7 @@ pub fn run(o: Options, target: Option<screen::Target>) -> Result<Stats> {
             eprintln!("rec: warning: no screen frames after 3s (is Screen Recording permission granted?)");
         }
         if o.split.is_some() && last_status.elapsed() >= Duration::from_secs(1) {
-            // `openrec stop` prints the files it finds here.
+            // `openiv stop` prints the files it finds here.
             let now = sess.files();
             if now != files {
                 files = now;
@@ -924,7 +924,7 @@ pub fn db(p: f32) -> String {
 }
 
 pub fn pidfile_path() -> PathBuf {
-    std::env::temp_dir().join("openrec.pid")
+    std::env::temp_dir().join("openiv.pid")
 }
 
 /// The pidfile: this process, then every file being written.
@@ -936,7 +936,7 @@ pub fn pidfile_text(files: &[PathBuf]) -> String {
     t
 }
 
-/// Another process (`openrec record`) is recording.
+/// Another process (`openiv record`) is recording.
 pub fn running_elsewhere() -> bool {
     let pid = std::fs::read_to_string(pidfile_path()).ok().and_then(|t| t.lines().next()?.trim().parse::<i32>().ok());
     pid.is_some_and(|p| p > 0 && p as u32 != std::process::id() && unsafe { libc::kill(p, 0) } == 0)
@@ -953,7 +953,7 @@ pub fn signal_running(sig: libc::c_int) -> Result<()> {
     Ok(())
 }
 
-/// Ask a running `openrec record` to stop (like Ctrl-C) and wait for it to finish.
+/// Ask a running `openiv record` to stop (like Ctrl-C) and wait for it to finish.
 pub fn stop_running() -> Result<()> {
     let path = pidfile_path();
     let text = std::fs::read_to_string(&path).map_err(|_| anyhow::anyhow!("no recording in progress"))?;

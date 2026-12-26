@@ -22,7 +22,7 @@ use crate::writer::AudioKind;
 
 pub struct DisplayInfo {
     pub id: u32,
-    /// Its place in macOS's own list, from 1. OpenREC numbered displays by that
+    /// Its place in macOS's own list, from 1. OpenIV numbered displays by that
     /// up to 0.1.3.
     pub listed: usize,
     pub points: (i64, i64),
@@ -47,7 +47,7 @@ fn shareable_content() -> Result<Retained<SCShareableContent>> {
     match rx.recv_timeout(Duration::from_secs(15)) {
         Ok(Ok(c)) => Ok(c.0),
         Ok(Err(e)) => bail!(
-            "ScreenCaptureKit refused: {e}\n  -> grant Screen & System Audio Recording to OpenREC (see `openrec permissions`)"
+            "ScreenCaptureKit refused: {e}\n  -> grant Screen & System Audio Recording to OpenIV (see `openiv permissions`)"
         ),
         Err(_) => bail!("timed out waiting for ScreenCaptureKit shareable content"),
     }
@@ -119,14 +119,14 @@ pub fn find_window(sel: &str) -> Result<WindowInfo> {
         if let Some(w) = ws.into_iter().find(|w| w.id == id) {
             return Ok(w);
         }
-        eprintln!("rec: no on-screen window with id {id} (see `openrec devices`)");
+        eprintln!("rec: no on-screen window with id {id} (see `openiv devices`)");
         bail!("{}", crate::i18n::t("the window is closed or not on screen"));
     }
     let lower = sel.to_lowercase();
     ws.into_iter()
         .filter(|w| format!("{} {}", w.app, w.title).to_lowercase().contains(&lower))
         .max_by(|a, b| (a.size.0 * a.size.1).total_cmp(&(b.size.0 * b.size.1)))
-        .ok_or_else(|| anyhow!("no on-screen window matches {sel:?} (see `openrec devices`)"))
+        .ok_or_else(|| anyhow!("no on-screen window matches {sel:?} (see `openiv devices`)"))
 }
 
 /// A display or a window to move the capture to, by ID.
@@ -225,7 +225,7 @@ impl Target {
         Ok(pixels(&self.filter(hide)?.0))
     }
 
-    /// Its filter, and a display's with the plan it follows. OpenREC's
+    /// Its filter, and a display's with the plan it follows. OpenIV's
     /// own windows and hidden ones must never show, so there is no capture
     /// of a display without that.
     #[allow(clippy::type_complexity)]
@@ -259,7 +259,7 @@ impl Target {
 pub struct Hide {
     /// Bundle IDs or app names (either matches, ignoring case).
     pub apps: Vec<String>,
-    /// Window IDs (`openrec devices`).
+    /// Window IDs (`openiv devices`).
     pub windows: Vec<u32>,
 }
 
@@ -293,7 +293,7 @@ struct Plan {
     absent: bool,
 }
 
-/// OpenREC's own windows (`me`; the preview would be recorded as a hall of
+/// OpenIV's own windows (`me`; the preview would be recorded as a hall of
 /// mirrors) and the hidden apps are left out whole. ScreenCaptureKit can't
 /// leave out a window of an app that is otherwise captured, so a hidden
 /// window's app is left out and its other windows are kept. A window that
@@ -320,7 +320,7 @@ fn plan(apps: &[AppRef], windows: &[WinRef], me: i32, hide: &Hide) -> Plan {
     Plan { exclude, keep, absent }
 }
 
-/// A filter for `display` that leaves out OpenREC's own windows and `hide`,
+/// A filter for `display` that leaves out OpenIV's own windows and `hide`,
 /// and the plan it follows (to tell whether a later one differs).
 fn display_filter(display: &SCDisplay, hide: &Hide) -> Result<(Retained<SCContentFilter>, Plan)> {
     let content = shareable_content()?;
@@ -749,11 +749,11 @@ mod tests {
     }
 
     fn apps() -> Vec<AppRef> {
-        vec![app(1, "io.github.sean0407.openrec", "OpenREC"), app(2, "com.apple.Notes", "Notes"), app(3, "com.google.Chrome", "Google Chrome")]
+        vec![app(1, "io.github.sean0407.openiv", "OpenIV"), app(2, "com.apple.Notes", "Notes"), app(3, "com.google.Chrome", "Google Chrome")]
     }
 
     fn windows() -> Vec<WinRef> {
-        // OpenREC 10; Notes 20, 21; Chrome 30, 31, 32.
+        // OpenIV 10; Notes 20, 21; Chrome 30, 31, 32.
         [(10, 1), (20, 2), (21, 2), (30, 3), (31, 3), (32, 3)].into_iter().map(|(id, pid)| WinRef { id, pid }).collect()
     }
 

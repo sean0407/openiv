@@ -25,7 +25,7 @@ use super::{Cmd, alerts, push};
 use crate::i18n::{t, tf};
 use crate::util::ns;
 
-const RELEASES: &str = "https://github.com/sean0407/openrec/releases/latest";
+const RELEASES: &str = "https://github.com/sean0407/openiv/releases/latest";
 
 /// This version, as macOS and Sparkle see it.
 pub fn version() -> &'static str {
@@ -157,7 +157,7 @@ define_class!(
             }
             tell_once(&version);
             if !error.is_null() {
-                let e = NSError::new(1, &ns("io.github.sean0407.openrec.update"));
+                let e = NSError::new(1, &ns("io.github.sean0407.openiv.update"));
                 // SAFETY: an autoreleased error is what the caller expects.
                 unsafe { *error = Retained::autorelease_ptr(e) };
             }
@@ -228,9 +228,9 @@ fn tell_later(busy: Busy) {
     let why = match busy {
         Busy::No => return,
         Busy::Recording => t("The update installs once the recording is saved."),
-        Busy::Replay => t("The update installs once the replay buffer is off or OpenREC quits."),
+        Busy::Replay => t("The update installs once the replay buffer is off or OpenIV quits."),
     };
-    alerts::update(t("OpenREC will update later"), why, false);
+    alerts::update(t("OpenIV will update later"), why, false);
 }
 
 /// One notification for each version.
@@ -239,7 +239,7 @@ fn tell_once(version: &str) {
         return;
     }
     set_default(NOTIFIED, Some(version));
-    alerts::update(&tf("OpenREC {} is available", &[&version]), t("Click to see what's new and update."), true);
+    alerts::update(&tf("OpenIV {} is available", &[&version]), t("Click to see what's new and update."), true);
 }
 
 /// How the app was showing when it closed for an update.
@@ -291,7 +291,7 @@ pub fn start() {
     // Not on the first run, nor on the same version.
     if defaults_text(LAST_RUN).as_deref() != Some(version()) {
         if defaults_text(LAST_RUN).is_some() {
-            alerts::update(&tf("OpenREC was updated to {}", &[&version()]), t("Your settings are as they were."), false);
+            alerts::update(&tf("OpenIV was updated to {}", &[&version()]), t("Your settings are as they were."), false);
         }
         set_default(LAST_RUN, Some(version()));
     }
@@ -488,7 +488,7 @@ mod tests {
             assert!(plist.contains(&format!("<key>{key}</key><string>{version}</string>")), "{key} isn't {version}");
         }
         assert!(plist.contains("<key>SUScheduledCheckInterval</key><integer>86400</integer>"));
-        assert!(plist.contains("<key>SUEnableAutomaticChecks</key><true/>"));
+        assert!(plist.contains("<key>SUEnableAutomaticChecks</key><false/>"));
         assert!(plist.contains("<key>SUAutomaticallyUpdate</key><false/>"), "off until the person turns it on");
         assert!(!plist.contains("RECUpdateIdleSeconds"), "for tests only");
     }

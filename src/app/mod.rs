@@ -98,8 +98,8 @@ pub fn push(c: Cmd) {
     wake();
 }
 
-/// SIGINT (`openrec stop`) stops the recording; SIGTERM/SIGHUP quit after
-/// saving it. SIGUSR1/2 (`openrec pause`/`resume`) use record's flags.
+/// SIGINT (`openiv stop`) stops the recording; SIGTERM/SIGHUP quit after
+/// saving it. SIGUSR1/2 (`openiv pause`/`resume`) use record's flags.
 static SIG_STOP: AtomicBool = AtomicBool::new(false);
 static SIG_QUIT: AtomicBool = AtomicBool::new(false);
 extern "C" fn on_sigint(_: libc::c_int) {
@@ -173,7 +173,7 @@ pub struct State {
     pub displays: Vec<String>,
     pub windows: Vec<(u32, String)>,
     /// Other apps' titled windows and the apps with windows on screen, to
-    /// pick from for "Hide from recording" (OpenREC's own are never recorded).
+    /// pick from for "Hide from recording" (OpenIV's own are never recorded).
     pub hideable_windows: Vec<(u32, String)>,
     pub hideable_apps: Vec<crate::settings::HiddenApp>,
     pub cameras: Vec<Device>,
@@ -442,7 +442,7 @@ fn new_number(ids: &[u32], old: usize, picked: Option<(usize, u32)>) -> Option<u
     Some(ids.iter().position(|d| *d == id).map_or(0, |i| i + 1))
 }
 
-/// The number of the display that OpenREC up to 0.1.3 called `old`, its place in
+/// The number of the display that OpenIV up to 0.1.3 called `old`, its place in
 /// macOS's list. An update must not switch anyone to another screen. `listed`
 /// has those places in today's order. The number stays if it isn't connected.
 fn number_from_listed(listed: &[usize], old: usize) -> usize {
@@ -481,7 +481,7 @@ fn capitalized(text: &str) -> String {
 /// A finalized recording: (file, outcome).
 type Finished = (PathBuf, Result<Stats, String>);
 
-/// OpenREC's windows.
+/// OpenIV's windows.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Which {
     Main,
@@ -548,7 +548,7 @@ struct App {
 /// Longest wait between attempts to start a capture that failed.
 const RETRY_MAX: Duration = Duration::from_secs(15);
 
-/// The screen capture may be down this long before OpenREC says so.
+/// The screen capture may be down this long before OpenIV says so.
 const OUTAGE_GRACE: Duration = Duration::from_secs(5);
 
 /// Fill the display picker, and keep the setting on the display it was on.
@@ -599,7 +599,7 @@ fn start_error(what: &str, e: &anyhow::Error) -> (String, bool) {
     match e.downcast_ref::<record::MissingPermissions>() {
         Some(m) => (
             tf(
-                "{}: OpenREC needs permission for {}. Click Request Permissions, then allow OpenREC when macOS asks or in System Settings > Privacy & Security.",
+                "{}: OpenIV needs permission for {}. Click Request Permissions, then allow OpenIV when macOS asks or in System Settings > Privacy & Security.",
                 &[&t(what), &m.0.iter().map(|p| t(p)).collect::<Vec<_>>().join(t(", "))],
             ),
             true,
@@ -723,7 +723,7 @@ impl App {
             }))
             .expect("no compatible GPU adapter");
             let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-                label: Some("openrec"),
+                label: Some("openiv"),
                 required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
                 ..Default::default()
             }))
@@ -757,7 +757,7 @@ impl App {
                 }))
                 .expect("no compatible GPU adapter");
                 let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-                    label: Some("openrec"),
+                    label: Some("openiv"),
                     required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
                     ..Default::default()
                 }))
@@ -809,7 +809,7 @@ impl App {
                 .ok()
                 .and_then(|v| v.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?))))
                 .unwrap_or((1040.0, 660.0));
-            let w = self.open_window(el, "OpenREC", size, (860.0, 560.0));
+            let w = self.open_window(el, "OpenIV", size, (860.0, 560.0));
             if std::env::var("REC_MAIN_SIZE").as_deref() == Ok("full") {
                 w.window.set_fullscreen(Some(winit::window::Fullscreen::Borderless(None)));
             }
@@ -841,7 +841,7 @@ impl App {
 
     fn show_settings(&mut self, el: &ActiveEventLoop) {
         if self.settings_win.is_none() {
-            let w = self.open_window(el, t("OpenREC Settings"), (520.0, 820.0), (460.0, 480.0));
+            let w = self.open_window(el, t("OpenIV Settings"), (520.0, 820.0), (460.0, 480.0));
             self.settings_win = Some(w);
         }
         if let Some(w) = &self.settings_win {
@@ -960,7 +960,7 @@ impl App {
                         self.st.mic_device = want;
                         self.st.notice = Some((tf("Using {} now", &[&name]), Instant::now()));
                         if lost {
-                            tell(t("Your microphone was disconnected"), &tf("OpenREC is using {} instead.", &[&name]));
+                            tell(t("Your microphone was disconnected"), &tf("OpenIV is using {} instead.", &[&name]));
                         }
                     }
                     Err(e) => eprintln!("rec: {e:#}"),
@@ -1011,7 +1011,7 @@ impl App {
             let what = "screen";
             match self.outages.update(what, self.st.interrupted.is_none(), OUTAGE_GRACE, now) {
                 Some(alerts::News::Down) => {
-                    alerts::send(t("macOS stopped the screen capture"), t("OpenREC keeps trying to start it again. The recording shows the last picture until then."));
+                    alerts::send(t("macOS stopped the screen capture"), t("OpenIV keeps trying to start it again. The recording shows the last picture until then."));
                 }
                 Some(alerts::News::Back) => alerts::send(t("The screen capture is back"), t("The recording carried on.")),
                 None => {}
@@ -1161,7 +1161,7 @@ impl App {
             self._main_menu = Some(menubar::install_main_menu(mtm));
         }
         if let Some(w) = &self.settings_win {
-            w.window.set_title(t("OpenREC Settings"));
+            w.window.set_title(t("OpenIV Settings"));
         }
         // The preview tries again and words its error anew.
         if self.start_failed {
@@ -1210,7 +1210,7 @@ impl App {
         let (talk, tell) = muted_talk(self.st.muted_talk, self.st.meters[1].db, dt);
         self.st.muted_talk = talk;
         if tell {
-            alerts::send(t("You're muted"), t("OpenREC hears you talking, but your mic is muted in the recording."));
+            alerts::send(t("You're muted"), t("OpenIV hears you talking, but your mic is muted in the recording."));
         }
     }
 
@@ -1433,7 +1433,7 @@ impl App {
         });
     }
 
-    /// `openrec stop` prints the files it finds in the pidfile: keep it up to
+    /// `openiv stop` prints the files it finds in the pidfile: keep it up to
     /// date when the recording starts another part.
     fn sync_pidfile(&mut self) {
         let Some(s) = self.st.recording.as_mut().filter(|_| self.st.settings.split_minutes > 0) else { return };
@@ -1492,7 +1492,7 @@ impl App {
             Cmd::ToggleRecording | Cmd::SaveReplay | Cmd::Source(_) if self.leaving => {}
             // It would be cut off in a moment.
             Cmd::ToggleRecording if self.st.recording.is_none() && updater::installing() => {
-                self.st.notice = Some((t("Installing an update; OpenREC reopens in a moment.").into(), Instant::now()));
+                self.st.notice = Some((t("Installing an update; OpenIV reopens in a moment.").into(), Instant::now()));
             }
             Cmd::ToggleRecording => self.toggle_recording(),
             Cmd::TogglePause => self.toggle_pause(),
@@ -1556,7 +1556,7 @@ impl App {
                 self.st.recording.as_ref().unwrap().resume();
             }
         }
-        // `openrec save-replay` (SIGINFO).
+        // `openiv save-replay` (SIGINFO).
         if record::REPLAY_REQ.swap(false, Ordering::SeqCst) {
             push(Cmd::SaveReplay);
         }
@@ -2427,13 +2427,13 @@ mod tests {
     #[test]
     fn missing_permissions_banner_points_at_its_button() {
         let e = anyhow::Error::from(record::MissingPermissions(vec!["Screen & System Audio Recording", "Microphone"]));
-        // The CLI keeps telling people to run `openrec permissions --request`.
-        assert!(format!("{e:#}").contains("run `openrec permissions --request`"));
+        // The CLI keeps telling people to run `openiv permissions --request`.
+        assert!(format!("{e:#}").contains("run `openiv permissions --request`"));
         let (msg, missing) = start_error("Preview unavailable", &e);
         assert!(missing);
         assert_eq!(
             msg,
-            "Preview unavailable: OpenREC needs permission for Screen & System Audio Recording, Microphone. Click Request Permissions, then allow OpenREC when macOS asks or in System Settings > Privacy & Security."
+            "Preview unavailable: OpenIV needs permission for Screen & System Audio Recording, Microphone. Click Request Permissions, then allow OpenIV when macOS asks or in System Settings > Privacy & Security."
         );
         let (msg, missing) = start_error("Preview unavailable", &anyhow::anyhow!("no displays"));
         assert!(!missing);
