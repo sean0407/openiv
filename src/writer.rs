@@ -2323,8 +2323,19 @@ mod tests {
     /// Frames of a half-done move never show.
     #[test]
     fn a_recording_moves_to_another_source() {
+        moves(0.0);
+    }
+
+    /// The same on a slow Mac: until the move is done, the old source shows.
+    #[test]
+    fn a_slow_move_shows_the_old_source_meanwhile() {
+        moves(0.15);
+    }
+
+    /// Each move takes `slow` seconds.
+    fn moves(slow: f64) {
         use super::*;
-        let dir = std::env::temp_dir().join(format!("rec-move-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("rec-move-{slow}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("t.mov");
         let v = VideoSpec { width: 640, height: 360, fps: 30, codec: Codec::H264, bitrate: 4_000_000, pixel_format: PIX_420V };
@@ -2346,6 +2357,9 @@ mod tests {
         let window = painted(200, 400, |x, _| if x < 100 { [170, 170, 170, 255] } else { [230, 230, 230, 255] });
         let late = gray(200, 400, 20);
         let t0 = secs(host_now());
+        // The frames during which each move was done, by the clock.
+        let slot = || ((secs(host_now()) - t0) * 30.0) as usize;
+        let mut done = Vec::new();
         for i in 0..90i64 {
             let pts = unsafe { CMTime::with_seconds(t0 + i as f64 / 30.0, 1_000_000_000) };
             if i == 30 || i == 60 {
@@ -2360,8 +2374,10 @@ mod tests {
                 s.push_screen(pts, if i == 30 { window.clone() } else { last.clone() });
                 // It comes at the time of the move, which is now.
                 let wait = t0 + i as f64 / 30.0 - secs(host_now());
-                std::thread::sleep(std::time::Duration::from_secs_f64(wait.max(0.0)));
+                std::thread::sleep(std::time::Duration::from_secs_f64(wait.max(0.0) + slow));
+                let from = slot();
                 s.release_screen(Some(i == 30));
+                done.push(from..=slot() + 1);
             } else if i < 30 {
                 s.push_screen(pts, first.clone());
             } else if i == 75 {
@@ -2385,8 +2401,10 @@ mod tests {
         assert_eq!(out.stdout.len(), 90 * 640 * 360, "one size throughout");
         let px = |i: usize, x: usize, y: usize| out.stdout[i * 640 * 360 + y * 640 + x];
         let near = |a: u8, b: u8| a.abs_diff(b) <= 8;
-        for i in (0..90).filter(|i| ![30, 31, 60, 61].contains(i)) {
-            let (side, left, right) = if (30..60).contains(&i) { (0, 170, 230) } else { (120, 120, 120) };
+        let (there, back) = (&done[0], &done[1]);
+        assert!(*there.start() >= 30 && *there.end() < 58 && *back.start() >= 60 && *back.end() < 88, "too slow to tell: {done:?}");
+        for i in (0..90).filter(|i| !there.contains(i) && !back.contains(i)) {
+            let (side, left, right) = if i > *there.end() && i < *back.start() { (0, 170, 230) } else { (120, 120, 120) };
             // The window is 180 wide here: from 230 to 410.
             assert!(near(px(i, 215, 180), side) && near(px(i, 425, 180), side), "frame {i}: {} {}", px(i, 215, 180), px(i, 425, 180));
             for (x, y, want) in [(245, 5, left), (310, 355, left), (330, 5, right), (395, 355, right)] {
