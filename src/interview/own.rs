@@ -14,10 +14,15 @@ use std::sync::Mutex;
 /// 20 ms, which is judged as a whole.
 const FRAME: usize = (RATE / 50.0) as usize;
 
+/// 300 ms: Bluetooth loudspeakers.
+const LATE: usize = 15;
+
 /// Lets the person's voice through, and silence instead of the loudspeakers.
 pub struct Gate {
-    /// How loud the Mac plays, fading like a room's echo does.
+    /// How loud the Mac plays, fading like a room's echo does; and lately, as
+    /// loudspeakers may be late.
     played: f32,
+    late: VecDeque<f32>,
     /// The microphone's loudness by what is played, lately.
     ratios: VecDeque<f32>,
     /// How loud what is played gets to the microphone, for 1.
@@ -34,14 +39,19 @@ fn rms(s: &[f32]) -> f32 {
 impl Gate {
     pub fn new() -> Gate {
         // Until it is known, only a voice louder than the call counts.
-        Gate { played: 0.0, ratios: VecDeque::new(), echo: 1.0, open: 0, rest: vec![] }
+        Gate { played: 0.0, late: VecDeque::new(), ratios: VecDeque::new(), echo: 1.0, open: 0, rest: vec![] }
     }
 
     /// What the Mac plays.
     pub fn plays(&mut self, s: &[f32]) {
         for f in s.chunks(FRAME) {
             // An echo is gone after about half a second.
-            self.played = rms(f).max(self.played * 0.85f32.powf(f.len() as f32 / FRAME as f32));
+            self.late.push_back(rms(f));
+            if self.late.len() > LATE {
+                self.late.pop_front();
+            }
+            let loudest = self.late.iter().fold(0.0f32, |m, v| m.max(*v));
+            self.played = loudest.max(self.played * 0.85f32.powf(f.len() as f32 / FRAME as f32));
         }
     }
 
@@ -85,19 +95,24 @@ pub struct Own {
     pub gate: Gate,
     /// Samples so far.
     total: usize,
+    /// Couldn't be started for this one: not again.
+    failed: Option<Lang>,
 }
 
 type Start<'a> = &'a dyn Fn(&Path, usize, Lang) -> Result<Ear>;
 
 impl Own {
     pub fn new() -> Own {
-        Own { ear: None, next: None, ids: 0, gate: Gate::new(), total: 0 }
+        Own { ear: None, next: None, ids: 0, gate: Gate::new(), total: 0, failed: None }
     }
 
     /// Start, or change to `lang`; returns why it can't go on.
     pub fn step(&mut self, program: &Path, lang: Lang, start: Start, log: &Mutex<Log>) -> Result<()> {
-        if self.next.is_none() && self.ear.as_ref().is_none_or(|e| e.lang != lang) {
-            self.next = Some(start(program, self.ids, lang)?);
+        if self.next.is_none() && self.failed != Some(lang) && self.ear.as_ref().is_none_or(|e| e.lang != lang) {
+            match start(program, self.ids, lang) {
+                Ok(e) => (self.next, self.failed) = (Some(e), None),
+                r => self.without_next(lang, r.map(|_| ()), log)?,
+            }
             self.ids += 1;
         }
         if let Some(n) = &mut self.next {
@@ -108,13 +123,25 @@ impl Own {
                     std::thread::spawn(move || drop((old.finish(), old)));
                 }
             } else {
-                n.check()?;
+                let (lang, r) = (n.lang, n.check());
+                self.without_next(lang, r, log)?;
             }
         }
         match &mut self.ear {
             Some(e) => e.check(),
             None => Ok(()),
         }
+    }
+
+    /// The one that runs goes on, in its language.
+    fn without_next(&mut self, lang: Lang, r: Result<()>, log: &Mutex<Log>) -> Result<()> {
+        let Err(e) = r else { return Ok(()) };
+        if self.ear.is_none() {
+            return Err(e);
+        }
+        (self.next, self.failed) = (None, Some(lang));
+        log.lock().unwrap().mine.problem = Some(format!("{e:#}"));
+        Ok(())
     }
 
     pub fn hear(&mut self, s: &[f32]) -> Result<()> {
@@ -150,10 +177,10 @@ mod tests {
     }
 
     /// Loudspeakers in a room: later, quieter, and with reflections.
-    fn room(s: &[f32], gain: f32) -> Vec<f32> {
+    fn room(s: &[f32], gain: f32, late: usize) -> Vec<f32> {
         let mut out = vec![0.0; s.len()];
         for (ms, g) in [(35, 1.0), (52, 0.5), (90, 0.35), (160, 0.15)] {
-            let d = (RATE as usize / 1000) * ms;
+            let d = (RATE as usize / 1000) * (ms + late);
             for i in d..s.len() {
                 out[i] += s[i - d] * g * gain;
             }
@@ -178,8 +205,8 @@ mod tests {
         let quiet = |secs: f32| vec![0.0; (secs * RATE as f32) as usize];
         // They talk for 6 s, then the person, then both.
         let system = [talk(6.0, 0.2, 1), quiet(4.0), talk(4.0, 0.2, 2)].concat();
-        for gain in [0.02, 0.15, 0.6] {
-            let mut mic = room(&system, gain);
+        for (gain, late) in [(0.02, 0), (0.15, 0), (0.6, 0), (0.15, 230), (0.6, 230)] {
+            let mut mic = room(&system, gain, late);
             for (i, v) in talk(4.0, 0.15, 3).into_iter().enumerate() {
                 mic[(6.0 * RATE) as usize + i] += v;
             }

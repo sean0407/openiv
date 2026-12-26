@@ -36,6 +36,8 @@ fn real(word: &str) -> bool {
         || word.strip_suffix("ies").is_some_and(|w| has(&format!("{w}y")))
 }
 
+const SMALL: [&str; 24] = ["a", "an", "the", "of", "to", "in", "on", "at", "for", "and", "or", "is", "are", "my", "our", "your", "we", "i", "it", "with", "by", "as", "do", "no"];
+
 const MIXED_UP: [(&str, &str); 5] = [("沖突", "衝突"), ("迴答", "回答"), ("係統", "系統"), ("平臺", "平台"), ("瞭解", "了解")];
 
 fn letters(s: &str) -> String {
@@ -90,6 +92,8 @@ impl Terms {
     pub fn fix(&self, text: &str) -> String {
         // Characters the model for Taiwan mixes up.
         let text = MIXED_UP.iter().fold(text.to_string(), |t, (a, b)| if t.contains(a) { t.replace(a, b) } else { t });
+        // "關係統計" isn't one of them.
+        let text = text.replace("關系統", "關係統");
         self.terms(&text)
     }
 
@@ -110,8 +114,13 @@ impl Terms {
                 let heard: Vec<String> = run.iter().map(|r| text[r.0..r.1].to_lowercase()).collect();
                 let joined = heard.concat();
                 let known = heard.iter().all(|h| real(h));
+                // "a platform" isn't "AI platform".
+                let small = n > 1 && [&heard[0], &heard[n - 1]].iter().any(|h| SMALL.contains(&h.as_str()));
                 for t in &self.0 {
                     let len = t.letters.len();
+                    if small && joined != t.letters {
+                        continue;
+                    }
                     if n > t.words + 3 || joined.len().abs_diff(len) > len / 3 {
                         continue;
                     }
@@ -119,6 +128,8 @@ impl Terms {
                         // A real word is what was said.
                         (true, 1) => 0,
                         (true, _) => len / 5,
+                        // "GitLab" isn't "GitHub".
+                        (false, 1) if len < 8 => len / 6,
                         (false, _) => len / 3,
                     };
                     let d = distance(&joined, &t.letters);
@@ -148,7 +159,7 @@ mod tests {
 
     fn terms() -> Terms {
         let c = Card { title: "內部 AI 平台".into(), keywords: "RAG, hallucination, evaluation pipeline, AI platform, cost control, stakeholder, conflict, 幻覺, regulation".into(), points: "用 Kubernetes 部署".into(), ..Card::default() };
-        Terms::new(&[c], "熟悉 LangChain and other frameworks")
+        Terms::new(&[c], "熟悉 LangChain and other frameworks, GitHub")
     }
 
     /// What Apple's model really made of these.
@@ -169,7 +180,7 @@ mod tests {
     #[test]
     fn other_words_stay() {
         let t = terms();
-        for s in ["What is your reputation?", "Tell me about the evolution of the platform.", "你好，沒有英文", "", "other frameworks", "How do you control the costs?", "a contact person", "RAG、hallucination"] {
+        for s in ["What is your reputation?", "Tell me about the evolution of the platform.", "你好，沒有英文", "", "other frameworks", "How do you control the costs?", "a contact person", "RAG、hallucination", "we built a platform", "It is a regulation", "關係統計", "GitLab"] {
             assert_eq!(t.fix(s), s);
         }
         assert_eq!(Terms::default().fix("Holusonation 的迴答"), "Holusonation 的回答");

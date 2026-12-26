@@ -385,6 +385,15 @@ fn private(line: &[char], next: &mut Next) -> Vec<(usize, usize)> {
         if (shape.starts_with("999-999-9999") || shape.starts_with("999.999.9999")) && !shape.ends_with("99999") {
             out.push((i, i + 12));
         }
+        // 09-2019 or 09 2019, up to another date or the end.
+        let from = |j: usize| c[j..].iter().find(|c| !c.is_whitespace());
+        if shape.starts_with("99") && shape.chars().nth(2).is_some_and(|x| " -./".contains(x)) && shape[3..].starts_with("9999") && c[i..i + 2].iter().collect::<String>().parse::<u8>().is_ok_and(|m| (1..=12).contains(&m)) && (c[i + 3..].starts_with(&['1', '9']) || c[i + 3..].starts_with(&['2', '0'])) && match c.get(i + 7) {
+            None => true,
+            Some(x) if x.is_whitespace() => from(i + 7).is_none_or(|x| !x.is_ascii_digit()),
+            Some(x) => !x.is_ascii_digit() && *x != '-',
+        } {
+            continue;
+        }
         let begins = c[i] == '+' || c[i] == '0' || (c[i] == '(' && c.get(i + 1).is_some_and(|c| *c == '0' || *c == '+'));
         if begins {
             let mobile = c[i] == '+' || c[i..].starts_with(&['0', '9']);
@@ -687,6 +696,8 @@ mod tests {
             ("手機：０９１２３４５６７８", "３４５"),
             ("0912–345–678", "345"),
             ("415-555-2671", "555"),
+            ("02-2019-1234", "1234"),
+            ("02 2019 1234", "1234"),
             ("身分證 a123456789", "3456"),
             ("0912345678@gmail.com", "gmail"),
             ("www.linkedin.com/in/ming-example-\nabc123 (LinkedIn)", "abc123"),
@@ -696,7 +707,7 @@ mod tests {
             assert_eq!(mask(&out), (out.clone(), 0), "once is enough: {text}");
         }
         assert!(mask("地址\n台北市\n經歷").0.ends_with("經歷"));
-        for kept in ["地址管理系統", "address space layout", "01.2019 - 03.2023", "01.02.2019 - 03.04.2020", "01-2019 - 03-2023", "2019-03-01 2020-04-05", "version 1.2.3", "2015 出生率分析", "Adobe Photoshop", "10.120.300.4000"] {
+        for kept in ["地址管理系統", "address space layout", "01.2019 - 03.2023", "01.02.2019 - 03.04.2020", "01-2019 - 03-2023", "2019-03-01 2020-04-05", "version 1.2.3", "2015 出生率分析", "Adobe Photoshop", "10.120.300.4000", "09-2019 - 12-2021", "09 2019 - 2023", "05/2018 – 09/2019"] {
             assert_eq!(mask(kept), (kept.into(), 0));
         }
     }

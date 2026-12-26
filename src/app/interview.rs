@@ -18,6 +18,7 @@ use crate::interview::cards::{self, Card};
 use crate::interview::claude::KEY;
 use crate::interview::coach::{Ai, Shown};
 use crate::interview::import::{self, Organizer, Page};
+use crate::interview::look::{self, Way};
 use crate::interview::prefs::Prefs;
 use crate::interview::{Consent, Interview, Lang, Log, Phase, Plan, Source, Who};
 use crate::settings::Settings;
@@ -26,6 +27,7 @@ use crate::tcc::{self, Status};
 const ORANGE: Color32 = Color32::from_rgb(0xff, 0x95, 0x00);
 const GREEN: Color32 = Color32::from_rgb(0x28, 0xa7, 0x45);
 const LANGS: [(Lang, &str, bool, &str); 2] = [(Lang::Chinese, "Chinese", true, ""), (Lang::English, "English", true, "")];
+const NO_MIC: &str = "OpenIV may not use the microphone. Allow it in System Settings > Privacy & Security > Microphone.";
 /// Quiet for this long after the start: something may be set up wrong.
 const QUIET: Duration = Duration::from_secs(12);
 
@@ -60,6 +62,31 @@ pub struct State {
     import: Option<Importing>,
     /// Back was clicked once while there were drafts.
     leaving: bool,
+    /// What Claude reads on the screen.
+    way: Option<Way>,
+    /// An area is being marked.
+    marking: Option<Marking>,
+}
+
+/// A display's picture, to mark an area on.
+struct Marking {
+    display: u32,
+    reading: Option<Receiver<anyhow::Result<look::Still>>>,
+    picture: Option<egui::TextureHandle>,
+    problem: Option<String>,
+    /// Corners, as fractions of the picture.
+    area: Option<[egui::Pos2; 2]>,
+}
+
+impl Marking {
+    fn new(display: u32) -> Marking {
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(objc2::rc::autoreleasepool(|_| Way::Display(display).still(2000)));
+            super::wake();
+        });
+        Marking { display, reading: Some(rx), picture: None, problem: None, area: None }
+    }
 }
 
 /// Where the text goes.
@@ -145,6 +172,8 @@ impl State {
             job_unsaved: false,
             import: None,
             leaving: false,
+            way: None,
+            marking: None,
         }
     }
 
@@ -156,6 +185,39 @@ impl State {
     /// An interview runs or its text is still there: an update must wait.
     pub fn open(&self) -> bool {
         self.live.is_some()
+    }
+
+    /// Pictures of the screen may be taken now.
+    pub fn may_look(&self) -> bool {
+        self.live.as_ref().is_some_and(|l| {
+            let log = l.log();
+            log.look.on && log.phase == Phase::Listening && matches!(log.coach.ai, Ai::Ready | Ai::Failed(_))
+        })
+    }
+
+    /// Have Claude read the screen: the button and the hotkey.
+    pub fn look(&mut self) {
+        if !self.may_look() {
+            return;
+        }
+        self.guess();
+        if let (Some(l), Some(way)) = (&self.live, &self.way) {
+            l.look(way.clone(), Arc::new(super::wake));
+        }
+    }
+
+    fn guess(&mut self) {
+        if self.way.is_none() {
+            self.way = look::guess(&crate::screen::list_windows());
+        }
+    }
+
+    /// For the window's self-test: what to read instead of the screen.
+    pub fn way_for_test(&mut self, file: std::path::PathBuf, watch: bool) {
+        self.way = Some(Way::File(file));
+        if let Some(l) = &self.live {
+            l.watch(self.way.clone().filter(|_| watch));
+        }
     }
 
     /// The microphone to listen to, if it is wanted: the one for recordings.
@@ -192,7 +254,12 @@ impl State {
         }
         if let Some(agreed) = self.consent.agreed() {
             let mic = self.mic(&source);
+            let denied = self.prefs.mic && mic.is_none() && matches!(source, Source::System);
             self.live = Some(Interview::start(agreed, source, Plan { cards: self.cards.clone(), job: self.job.clone(), lang: self.lang, mic }, Arc::new(super::wake)));
+            if denied && let Some(l) = &self.live {
+                l.log().mine.problem = Some(NO_MIC.into());
+                tcc::request_all(false, true, false, Duration::ZERO);
+            }
         }
     }
 
@@ -229,6 +296,7 @@ impl State {
     /// Ready for the next one, which needs its own consent.
     fn again(&mut self) {
         self.live = None;
+        self.marking = None;
         self.key.clear();
         self.refresh();
         self.consent = Consent::default();
@@ -303,6 +371,7 @@ pub fn window(ui: &mut Ui, st: &mut State) {
             });
         });
     match &log {
+        _ if st.marking.is_some() => marking(ui, st),
         Some(log) => running(ui, st, log),
         None if st.import.is_some() => importing(ui, st),
         None => prepare(ui, st),
@@ -384,6 +453,7 @@ fn prepare(ui: &mut Ui, st: &mut State) {
                 ("Turning their words into text", "Done on this Mac. The text isn't saved, and is gone when you close it.", &mut c.transcript),
                 ("Suggestions during the interview", "Your own cards show up when they fit the question.", &mut c.suggestions),
                 ("Sending the text to a cloud AI", "The latest words and your cards go to Claude, which picks your points. Needs suggestions too.", &mut c.cloud),
+                ("Reading what they show on the screen", "Pictures of a window or area you choose go to Claude when you press the button. They aren't saved. Needs the cloud AI too.", &mut c.screen),
             ] {
                 w::row(ui, label, |ui| w::switch(ui, on, true)).on_hover_text(t(tip));
                 w::hint(ui, tip);
@@ -392,6 +462,14 @@ fn prepare(ui: &mut Ui, st: &mut State) {
         if st.consent.cloud && !st.consent.suggestions {
             ui.add_space(6.0);
             w::hint(ui, "Claude stays off: turn on suggestions as well.");
+        }
+        if st.consent.agreed().is_some_and(|a| a.screen()) {
+            st.guess();
+            heading(ui, "What should Claude read on the screen?");
+            w::card(ui, |ui| {
+                ways(ui, st, ui.available_width());
+                w::hint(ui, "During the interview press Read Screen or ⌃⌥S. You can change this then, too.");
+            });
         }
         heading(ui, "What do they speak?");
         w::card(ui, |ui| {
@@ -415,7 +493,7 @@ fn prepare(ui: &mut Ui, st: &mut State) {
             }
             w::hint(ui, "Ticks off the points you've made. Works without headphones: what your loudspeakers play is left out.");
             if st.prefs.mic && matches!(tcc::mic_status(), Status::Denied | Status::Restricted) {
-                ui.add(Label::new(RichText::new(t("OpenIV may not use the microphone. Allow it in System Settings > Privacy & Security > Microphone.")).size(SECONDARY + 1.0).color(ORANGE)).wrap());
+                ui.add(Label::new(RichText::new(t(NO_MIC)).size(SECONDARY + 1.0).color(ORANGE)).wrap());
             }
         });
         heading(ui, "Claude");
@@ -692,10 +770,162 @@ fn drafts(ui: &mut Ui, st: &mut State, i: &mut Importing, over: &mut bool) {
     }
 }
 
+/// Choose what Claude reads.
+fn ways(ui: &mut Ui, st: &mut State, width: f32) {
+    let displays = look::displays();
+    let name = |id: u32| displays.iter().position(|d| d.0 == id).map_or(t("a screen that is gone").to_string(), |i| tf("Screen {}", &[&(i + 1).to_string()]));
+    let current = match &st.way {
+        None => t("Choose what to read…").to_string(),
+        Some(Way::Window(_, label)) => label.clone(),
+        Some(Way::Area(id, _)) => tf("Part of {}", &[&name(*id)]),
+        Some(Way::Display(id)) => tf("All of {}", &[&name(*id)]),
+        Some(Way::File(f)) => f.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+    };
+    let was = st.way.clone();
+    ui.allocate_ui_with_layout(vec2(width, 24.0), Layout::top_down(Align::Min), |ui| {
+        egui::ComboBox::from_id_salt("ways").width(width).truncate().icon(w::popup_chevrons).selected_text(&current).show_ui(ui, |ui| {
+            ui.set_max_width(320.0);
+            let item = |ui: &mut Ui, on: bool, text: String| ui.add(Button::selectable(on, text).truncate()).clicked();
+            for (id, _) in &displays {
+                if item(ui, st.way == Some(Way::Display(*id)), tf("All of {}", &[&name(*id)])) {
+                    st.way = Some(Way::Display(*id));
+                }
+                if item(ui, false, tf("Mark a part of {}…", &[&name(*id)])) {
+                    st.marking = Some(Marking::new(*id));
+                }
+            }
+            for l in crate::screen::list_windows() {
+                let way = Way::Window(l.id, l.label());
+                if item(ui, st.way.as_ref() == Some(&way), l.label()) {
+                    st.way = Some(way);
+                }
+            }
+        }).response.on_hover_text(&current);
+    });
+    if st.way != was {
+        changed(st);
+    }
+}
+
+/// What is watched is another thing now.
+fn changed(st: &State) {
+    if let Some(l) = &st.live {
+        let on = l.log().look.auto.is_some();
+        l.watch(st.way.clone().filter(|_| on));
+    }
+}
+
+/// Reading the screen, during an interview.
+fn reader(ui: &mut Ui, st: &mut State, log: &Log) {
+    let p = theme::pal(ui);
+    egui::Panel::top("interview-screen").frame(egui::Frame::NONE.fill(p.window).inner_margin(Margin::symmetric(16, 8))).show(ui, |ui| {
+        let ready = st.may_look();
+        ui.horizontal(|ui| {
+            let b = Button::new(t(if log.look.busy { "Reading…" } else { "Read Screen" }));
+            if ui.add_enabled(ready && !log.look.busy, b).on_hover_text("⌃⌥S").clicked() {
+                st.look();
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let mut on = log.look.auto.is_some();
+                let may = ready || on;
+                if w::switch(ui, &mut on, may).changed() {
+                    st.guess();
+                    if let Some(l) = &st.live {
+                        l.watch(st.way.clone().filter(|_| on));
+                    }
+                }
+                let auto = RichText::new(t("Auto")).size(SECONDARY + 1.0).color(if on { ORANGE } else { p.text });
+                ui.label(auto).on_hover_text(t("Reads it by itself when it changes, at most every 10 seconds. Off again after each interview."));
+                ways(ui, st, ui.available_width());
+            });
+        });
+        let say = |ui: &mut Ui, text: String, color: Color32| {
+            ui.add_space(2.0);
+            ui.add(Label::new(RichText::new(text).size(SECONDARY).color(color)).wrap());
+        };
+        if log.look.auto.is_some() {
+            say(ui, t("● Watching: a picture goes to Claude whenever it changes.").into(), ORANGE);
+        }
+        if let Some(e) = &log.look.problem {
+            say(ui, tf("The screen isn't read: {}", &[&t(e)]), ORANGE);
+        } else if st.way.is_none() {
+            say(ui, t("Choose the call's window first.").into(), p.secondary);
+        } else if log.look.empty {
+            say(ui, t("Claude found no question there.").into(), p.secondary);
+        }
+    });
+}
+
+/// Mark an area on a picture of the display.
+fn marking(ui: &mut Ui, st: &mut State) {
+    let Some(mut m) = st.marking.take() else { return };
+    if let Some(r) = m.reading.as_ref().and_then(|r| r.try_recv().ok()) {
+        m.reading = None;
+        match r {
+            Ok(s) => {
+                let image = egui::ColorImage::from_rgba_unmultiplied([s.size.0, s.size.1], &s.rgba);
+                m.picture = Some(ui.ctx().load_texture("marking", image, egui::TextureOptions::LINEAR));
+            }
+            Err(e) => m.problem = Some(e.to_string()),
+        }
+    }
+    let big = m.area.filter(|[a, b]| (a.x - b.x).abs() > 0.02 && (a.y - b.y).abs() > 0.02);
+    let (mut over, p) = (false, theme::pal(ui));
+    egui::Panel::bottom("interview-mark").exact_size(56.0).frame(egui::Frame::NONE.fill(p.window).inner_margin(Margin::symmetric(16, 10))).show(ui, |ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui.add_enabled(big.is_some(), Button::new(t("Use This Area"))).clicked()
+                && let Some([a, b]) = big
+            {
+                let r = egui::Rect::from_two_pos(a, b);
+                st.way = Some(Way::Area(m.display, [r.min.x, r.min.y, r.width(), r.height()].map(f64::from)));
+                changed(st);
+                over = true;
+            }
+            over |= ui.button(t("Cancel")).clicked();
+        });
+    });
+    egui::CentralPanel::default().frame(egui::Frame::NONE.fill(p.sidebar).inner_margin(Margin::same(16))).show(ui, |ui| {
+        w::hint(ui, "Drag over the part to read. A larger window makes it easier.");
+        ui.add_space(8.0);
+        if let Some(e) = &m.problem {
+            ui.add(Label::new(RichText::new(tf("The screen isn't read: {}", &[&t(e)])).color(ORANGE)).wrap());
+        } else if let Some(tex) = &m.picture {
+            let (room, size) = (ui.available_size(), tex.size_vec2());
+            let by = (room.x / size.x).min(room.y / size.y);
+            let (rect, r) = ui.allocate_exact_size(size * by, Sense::drag());
+            ui.painter().image(tex.id(), rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+            let part = |at: egui::Pos2| ((at - rect.min) / rect.size()).clamp(vec2(0.0, 0.0), vec2(1.0, 1.0)).to_pos2();
+            if r.drag_started()
+                && let Some(at) = ui.input(|i| i.pointer.press_origin())
+            {
+                m.area = Some([part(at); 2]);
+            }
+            if r.dragged()
+                && let (Some(at), Some(a)) = (r.interact_pointer_pos(), &mut m.area)
+            {
+                a[1] = part(at);
+            }
+            if let Some([a, b]) = m.area {
+                let on = |p: egui::Pos2| rect.min + p.to_vec2() * rect.size();
+                let r = egui::Rect::from_two_pos(on(a), on(b));
+                ui.painter().rect(r, CornerRadius::ZERO, theme::accent().gamma_multiply(0.2), egui::Stroke::new(2.0, theme::accent()), egui::StrokeKind::Inside);
+            }
+        } else {
+            w::hint(ui, "Reading…");
+        }
+    });
+    if !over {
+        st.marking = Some(m);
+    }
+}
+
 fn running(ui: &mut Ui, st: &mut State, log: &Log) {
     // The next interview starts in the one that works.
     st.lang = log.lang;
     let p = theme::pal(ui);
+    if log.look.on && log.phase == Phase::Listening {
+        reader(ui, st, log);
+    }
     let tall = ui.available_height();
     egui::Panel::bottom("interview-text")
         .exact_size((tall * 0.34).max(110.0))
@@ -881,7 +1111,8 @@ fn ai(ui: &mut Ui, c: &Shown) {
         for point in &a.points {
             tick(ui, point.made, |ui| {
                 ui.add(Label::new(RichText::new(&point.text).size(17.0).color(if point.made { p.secondary } else { p.text })).wrap());
-                ui.add(Label::new(RichText::new(tf("From: {}", &[&point.source])).size(SECONDARY).color(p.secondary)).truncate());
+                let from = |s: &str| if point.screen { t("On their screen: check it there").to_string() } else { tf("From: {}", &[&s]) };
+                ui.add(Label::new(RichText::new(from(&point.source)).size(SECONDARY).color(p.secondary)).truncate());
             });
         }
         if a.points.is_empty() {
@@ -935,7 +1166,7 @@ mod tests {
         st.for_test(vec![]);
         st.start(Source::File("/none".into()));
         assert!(st.live.is_none(), "not without consent");
-        st.consent = Consent { told: true, transcript: true, suggestions: true, cloud: false };
+        st.consent = Consent { told: true, transcript: true, suggestions: true, cloud: false, screen: false };
         st.start(Source::File("/none".into()));
         assert!(st.open(), "an update waits");
         st.closed();

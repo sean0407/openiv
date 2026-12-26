@@ -46,6 +46,7 @@ pub enum Cmd {
     ShowWindow,
     ShowSettings,
     ShowInterview,
+    ReadScreen,
     RevealLast,
     OpenFolder,
     SaveReplay,
@@ -62,6 +63,7 @@ pub enum Cmd {
 /// Hotkey registration IDs.
 const HOTKEY_RECORD: u32 = 1;
 const HOTKEY_REPLAY: u32 = 2;
+const HOTKEY_SCREEN: u32 = 3;
 
 /// The cards that can cover the picture (see `card`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -500,6 +502,8 @@ struct App {
     settings_win: Option<Win>,
     interview_win: Option<Win>,
     interview_above: bool,
+    /// ⌃⌥S is OpenIV's: only while the screen may be read.
+    interview_key: bool,
     main_visible: bool,
     /// Everything is saved and closed: nothing may start again while macOS
     /// gets around to ending the event loop.
@@ -690,6 +694,7 @@ impl App {
             settings_win: None,
             interview_win: None,
             interview_above: false,
+            interview_key: false,
             main_visible: true,
             quitting: false,
             leaving: false,
@@ -890,6 +895,16 @@ impl App {
     /// The interview window stays above the call while it runs.
     fn sync_interview(&mut self) {
         use winit::window::WindowLevel;
+        let key = self.st.interview.may_look();
+        if key != self.interview_key {
+            use crate::hotkey::{CONTROL, KEY_S, OPTION};
+            self.interview_key = key;
+            if !key {
+                crate::hotkey::unregister(HOTKEY_SCREEN);
+            } else if let Err(code) = crate::hotkey::register(HOTKEY_SCREEN, KEY_S, CONTROL | OPTION, || push(Cmd::ReadScreen)) {
+                eprintln!("rec: could not register ⌃⌥S (error {code}); use the Read Screen button");
+            }
+        }
         let on = self.st.interview.running();
         if let Some(w) = &self.interview_win
             && on != self.interview_above
@@ -1548,6 +1563,7 @@ impl App {
             Cmd::ShowWindow => self.show_main(el),
             Cmd::ShowSettings => self.show_settings(el),
             Cmd::ShowInterview => self.show_interview(el),
+            Cmd::ReadScreen => self.st.interview.look(),
             Cmd::RevealLast => {
                 if let Some(f) = &self.st.last_file {
                     macos::reveal(f);
@@ -2028,7 +2044,7 @@ impl SelfTest {
                         iv.import_for_test(f.into());
                     }
                     if let Some(f) = std::env::var_os("REC_INTERVIEW_FILE") {
-                        let consent = crate::interview::Consent { told: true, transcript: true, suggestions: true, cloud: crate::interview::coach::stand_in().is_some() };
+                        let consent = crate::interview::Consent { told: true, transcript: true, suggestions: true, cloud: crate::interview::coach::stand_in().is_some(), screen: std::env::var_os("REC_INTERVIEW_LOOK").is_some() };
                         iv.start(crate::interview::Source::File(f.clone().into()));
                         println!("selftest: started without consent={}", iv.running());
                         iv.consent = consent;
@@ -2036,6 +2052,9 @@ impl SelfTest {
                             Some(m) => crate::interview::Source::Both(f.into(), m.into()),
                             None => crate::interview::Source::File(f.into()),
                         });
+                        if let Some(f) = std::env::var_os("REC_INTERVIEW_LOOK") {
+                            iv.way_for_test(f.into(), std::env::var_os("REC_INTERVIEW_WATCH").is_some());
+                        }
                         println!("selftest: started with consent={}", iv.running());
                     }
                     self.step = 1;

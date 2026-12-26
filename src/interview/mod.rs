@@ -10,6 +10,7 @@ pub mod claude;
 pub mod coach;
 pub mod import;
 pub mod listen;
+pub mod look;
 pub mod once;
 pub mod own;
 pub mod prefs;
@@ -42,6 +43,8 @@ pub struct Consent {
     pub suggestions: bool,
     /// The conversation may go to an AI in the cloud.
     pub cloud: bool,
+    /// So may pictures of what they show.
+    pub screen: bool,
 }
 
 /// A consent that is enough to listen.
@@ -63,6 +66,10 @@ impl Agreed {
     /// What comes back is a suggestion, so that must be agreed to as well.
     pub fn cloud(&self) -> bool {
         self.0.cloud && self.0.suggestions
+    }
+
+    pub fn screen(&self) -> bool {
+        self.cloud() && self.0.screen
     }
 }
 
@@ -189,6 +196,7 @@ pub struct Log {
     base: f64,
     said: Option<(f64, f64)>,
     pub coach: coach::Shown,
+    pub look: look::Shown,
     pub mine: Mine,
     terms: Arc<Terms>,
 }
@@ -315,6 +323,8 @@ impl Log {
         m.ear = id;
         m.bases.resize(id + 1, now);
         m.bases[id] = now;
+        // The other one still sends these, as a line.
+        m.partial.clear();
         true
     }
 
@@ -410,9 +420,18 @@ impl Log {
 }
 
 /// Whether the microphone's `line` is what the loudspeakers said just then.
+/// Saying the same before or after them doesn't count.
 fn echo(theirs: &[Line], line: &Line) -> bool {
-    let near: Vec<&str> = theirs.iter().filter(|t| t.start < line.end + 1.5 && t.end > line.start - 2.5).map(|t| t.text.as_str()).collect();
-    !near.is_empty() && cards::same(&line.text, &near.join("\n"))
+    let shared = |t: &Line| (t.end.min(line.end) - t.start.max(line.start)).max(0.0);
+    let near: Vec<&Line> = theirs.iter().filter(|t| shared(t) > 0.0).collect();
+    if near.iter().map(|t| shared(t)).sum::<f64>() < 0.5 * (line.end - line.start) {
+        return false;
+    }
+    let text = near.iter().map(|t| t.text.as_str()).collect::<Vec<_>>().join("\n");
+    let plain = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
+    let word = plain(&line.text);
+    // A word or two that slipped through.
+    cards::same(&line.text, &text) || (word.chars().count() <= 6 && plain(&text).contains(&word))
 }
 
 /// After a change of language, words said up to this many seconds ago are
@@ -472,7 +491,8 @@ impl Interview {
         let Plan { cards, job, lang, mic } = plan;
         let terms = Arc::new(Terms::new(&cards, &job));
         let mine = Mine { on: mic.is_some(), ..Mine::default() };
-        let log = Arc::new(Mutex::new(Log { lang, want: lang, terms, mine, ..Log::default() }));
+        let look = look::Shown { on: agreed.screen(), ..look::Shown::default() };
+        let log = Arc::new(Mutex::new(Log { lang, want: lang, terms, mine, look, ..Log::default() }));
         let stop = Arc::new(AtomicBool::new(false));
         // By itself: it may wait for the network, or for the person to let it
         // read the key, and the interview doesn't.
@@ -480,6 +500,10 @@ impl Interview {
             let (cards, log, stop, wake) = (cards.clone(), log.clone(), stop.clone(), wake.clone());
             std::thread::spawn(move || coach::run(setup, cards, job, log, stop, wake))
         });
+        if agreed.screen() {
+            let (log, stop, wake) = (log.clone(), stop.clone(), wake.clone());
+            std::thread::spawn(move || look::watch(log, stop, wake));
+        }
         let cards = agreed.suggestions().then_some(cards);
         let worker = std::thread::spawn({
             let (log, stop) = (log.clone(), stop.clone());
@@ -501,6 +525,17 @@ impl Interview {
     /// They speak `lang` now. Until that is ready it goes on as it is.
     pub fn speak(&self, lang: Lang) {
         self.log().want = lang;
+    }
+
+    /// Have Claude read what is on the screen there.
+    pub fn look(&self, way: look::Way, wake: Wake) {
+        look::take(&self.log, way, wake);
+    }
+
+    /// Read it whenever it changes, or no longer.
+    pub fn watch(&self, way: Option<look::Way>) {
+        let mut l = self.log();
+        l.look.auto = way.filter(|_| l.look.on);
     }
 
     /// Stop listening. The last words still come in for a moment.
@@ -753,7 +788,9 @@ fn feed(source: Source, mic: Option<Option<String>>, ear: &mut Ear, start: &dyn 
     }
     // About ten seconds of sound.
     let (tx, rx) = sync_channel(512);
-    let _system = match source {
+    let ours = matches!(source, Source::System);
+    let again = tx.clone();
+    let mut _system = match source {
         Source::System => match SystemSound::start(tx.clone(), mic.clone()) {
             // Better their words alone than nothing.
             Err(e) if mic.is_some() => {
@@ -828,10 +865,17 @@ fn feed(source: Source, mic: Option<Option<String>>, ear: &mut Ear, start: &dyn 
                     without(own, r);
                 }
             }
+            // Perhaps the microphone was unplugged: go on with their words.
+            Ok(Sound::Lost(why)) if ours && own.is_some() => {
+                without(own, Err(anyhow::anyhow!(why)));
+                drop(_system.take());
+                _system = Some(SystemSound::start(again.clone(), None)?);
+            }
             Ok(Sound::Lost(why)) => bail!("{why}"),
             Ok(Sound::End) => break,
             Err(RecvTimeoutError::Timeout) => {}
             // Told to stop, the source may be the first to go.
+            // (Only if nothing can be started again.)
             Err(RecvTimeoutError::Disconnected) if stop.load(Ordering::SeqCst) => break,
             Err(RecvTimeoutError::Disconnected) => bail!("the sound ended"),
         }
@@ -885,7 +929,7 @@ fn read_file(path: &std::path::Path) -> Result<Vec<f32>> {
 /// `openiv interview-check FILE`: run a file through the whole path and print
 /// what comes out, and when.
 pub fn check(file: PathBuf, mic: Option<PathBuf>, cards: Vec<Card>, lang: Lang, switch: Option<f64>, cloud: bool) -> Result<()> {
-    let agreed = Consent { told: true, transcript: true, suggestions: true, cloud }.agreed().unwrap();
+    let agreed = Consent { told: true, transcript: true, suggestions: true, cloud, screen: false }.agreed().unwrap();
     let plan = Plan { cards, job: cards::load_job(&cards::job_path()).unwrap_or_default(), lang, mic: mic.is_some().then_some(None) };
     let source = if let Some(m) = mic { Source::Both(file, m) } else { Source::File(file) };
     let mut iv = Interview::start(agreed, source, plan, Arc::new(|| {}));
@@ -953,7 +997,7 @@ mod tests {
     fn it_only_starts_when_they_know_and_agreed_to_the_transcript() {
         for bits in 0..16u8 {
             let on = |b: u8| bits & (1 << b) != 0;
-            let c = Consent { told: on(0), transcript: on(1), suggestions: on(2), cloud: on(3) };
+            let c = Consent { told: on(0), transcript: on(1), suggestions: on(2), cloud: on(3), screen: on(4) };
             let a = c.agreed();
             assert_eq!(a.is_some(), on(0) && on(1), "{c:?}");
             if let Some(a) = a {
@@ -996,7 +1040,7 @@ mod tests {
         log.own(0, r#"{"type":"final","text":"談談你怎麼處理模型的換覺","start":0.2,"end":3.2}"#);
         assert_eq!(log.lines.len(), 1);
         log.coach.answer = Some(coach::Answer {
-            points: ["錯誤率由 12% 降到 3%", "離線評估集 500 題"].map(|t| coach::Point { text: t.into(), source: String::new(), made: false }).into(),
+            points: ["錯誤率由 12% 降到 3%", "離線評估集 500 題"].map(|t| coach::Point { text: t.into(), source: String::new(), made: false, screen: false }).into(),
             from: Some(5.0),
             ..coach::Answer::default()
         });
@@ -1011,7 +1055,21 @@ mod tests {
         assert_eq!(who, [(Who::Them, "請談談你怎麼處理模型的幻覺"), (Who::Them, "好的"), (Who::Me, "我們的錯誤率從 12% 降到了 3%"), (Who::Them, "那下一題請介紹成本優化")]);
         assert_eq!(log.text().lines().count(), 3, "Claude is asked about their words only");
         assert!(log.talk().contains("求職者：我們的錯誤率"));
-        log.own(0, r#"{"type":"error","text":"gone"}"#);
+        // Saying their words back is an answer, before or after.
+        them(&mut log, "Have you used Kubernetes before", 20.0, 22.0);
+        log.own(0, r#"{"type":"final","text":"Yes I have used Kubernetes before","start":22.4,"end":25}"#);
+        them(&mut log, "So you have used Kubernetes before", 26.0, 28.0);
+        assert!(log.lines.iter().any(|l| l.text.starts_with("Yes")));
+        let n = log.lines.len();
+        log.own(0, r#"{"type":"final","text":"so you","start":26.2,"end":26.6}"#);
+        assert_eq!(log.lines.len(), n, "a word that slipped through");
+        // The next transcriber takes over in the middle of a sentence.
+        log.own(0, r#"{"type":"partial","text":"I ran it for","start":30,"end":31}"#);
+        log.own(1, r#"{"type":"ready"}"#);
+        assert!(log.own_ready(1, 31.0) && log.mine.partial.is_empty());
+        log.own(0, r#"{"type":"final","text":"I ran it for two years","start":30,"end":32}"#);
+        assert_eq!(log.lines.iter().filter(|l| l.text.starts_with("I ran")).count(), 1);
+        log.own(1, r#"{"type":"error","text":"gone"}"#);
         assert!(log.mine.problem.is_some() && log.phase == Phase::Starting, "the interview goes on");
     }
 
@@ -1177,7 +1235,7 @@ mod tests {
         assert!(matches!(ends_within(&iv, 6), Phase::Ended(_)));
     }
 
-    const ALL: Consent = Consent { told: true, transcript: true, suggestions: true, cloud: true };
+    const ALL: Consent = Consent { told: true, transcript: true, suggestions: true, cloud: true, screen: true };
     const ASKS: &str = r#"echo '{"type":"ready"}'; echo '{"type":"partial","text":"你怎麼處理幻覺"}'; exec sleep 30"#;
 
     /// A stand-in for the API: gives `reply` to every call, and hands over
@@ -1240,7 +1298,7 @@ mod tests {
         let iv = with_coach(ASKS, ALL, setup);
         let s = until(&iv, |s| s.cost > 0.0);
         let a = s.answer.unwrap();
-        assert_eq!(a.points, [coach::Point { text: "準確率 92%".into(), source: "RAG 客服系統".into(), made: false }]);
+        assert_eq!(a.points, [coach::Point { text: "準確率 92%".into(), source: "RAG 客服系統".into(), made: false, screen: false }]);
         assert_eq!(a.dropped, 1, "99% is on no card");
         assert!((s.cost - 0.0008).abs() < 1e-9, "{}", s.cost);
         assert!((budget::Book::load(&book).unwrap().spent() - 0.0008).abs() < 1e-9);
@@ -1249,6 +1307,86 @@ mod tests {
         std::thread::sleep(Duration::from_secs(2));
         assert!(sent.try_recv().is_err(), "asked once");
         assert!(!std::fs::read_to_string(&book).unwrap().contains("sk-test"));
+    }
+
+    const QUIET: &str = r#"echo '{"type":"ready"}'; exec sleep 30"#;
+
+    fn question() -> look::Way {
+        look::Way::File(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/screen/question.png"))
+    }
+
+    #[test]
+    fn a_picture_of_the_screen_is_asked_about() {
+        let (sent, setup) = api(200.0, stream("Q: 知識庫\n- [畫面] 3 秒內回答\n- [1] 準確率 92%\n- [1] 準確率 95%"));
+        let iv = with_coach(QUIET, ALL, setup);
+        until(&iv, |s| s.ai == coach::Ai::Ready);
+        iv.look(question(), Arc::new(|| {}));
+        let a = until(&iv, |s| s.cost > 0.0).answer.unwrap();
+        assert_eq!(a.points.iter().map(|p| (p.text.as_str(), p.screen)).collect::<Vec<_>>(), [("3 秒內回答", true), ("準確率 92%", false)]);
+        let body = sent.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(body.contains("image/jpeg") && body.contains("/9j/"));
+        assert!(!iv.log().look.busy && iv.log().look.problem.is_none() && !iv.log().look.empty);
+        iv.look(look::Way::File("/nowhere.png".into()), Arc::new(|| {}));
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(iv.log().look.problem.is_some() && sent.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_picture_without_a_question_says_so() {
+        let (_sent, setup) = api(200.0, stream("NOQ"));
+        let iv = with_coach(QUIET, ALL, setup);
+        until(&iv, |s| s.ai == coach::Ai::Ready);
+        iv.look(question(), Arc::new(|| {}));
+        until(&iv, |s| s.cost > 0.0);
+        assert!(iv.log().look.empty);
+    }
+
+    #[test]
+    fn a_picture_is_tried_once_more() {
+        let (sent, setup) = api(200.0, "HTTP/1.1 529 Overloaded\r\nconnection: close\r\ncontent-length: 2\r\n\r\n{}".into());
+        let iv = with_coach(QUIET, ALL, setup);
+        until(&iv, |s| s.ai == coach::Ai::Ready);
+        iv.look(question(), Arc::new(|| {}));
+        std::thread::sleep(Duration::from_secs(6));
+        assert_eq!(sent.try_iter().count(), 2);
+    }
+
+    /// Off by default; a picture that stays the same goes once.
+    #[test]
+    fn the_screen_is_only_watched_when_told() {
+        let (sent, setup) = api(200.0, stream("NOQ"));
+        let iv = with_coach(QUIET, ALL, setup);
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(iv.log().look.auto.is_none() && sent.try_recv().is_err());
+        iv.watch(Some(question()));
+        std::thread::sleep(Duration::from_secs(7));
+        assert_eq!(sent.try_iter().count(), 1);
+        assert!(!iv.log().look.empty, "nobody asked for it");
+    }
+
+    /// The question mark comes once the words are settled.
+    #[test]
+    fn a_watched_picture_comes_after_the_question_before_it() {
+        let (sent, setup) = api(200.0, stream("Q: 幻覺\n- [1] 準確率 92%"));
+        let script = r#"echo '{"type":"ready"}'; echo '{"type":"partial","text":"你怎麼處理幻覺"}'; sleep 2; echo '{"type":"final","text":"你怎麼處理幻覺？","start":0,"end":2}'; exec sleep 30"#;
+        let iv = with_coach(script, ALL, setup);
+        iv.watch(Some(question()));
+        std::thread::sleep(Duration::from_secs(6));
+        let pictures: Vec<bool> = sent.try_iter().map(|b| b.contains("image/jpeg")).collect();
+        assert_eq!(pictures.iter().filter(|p| **p).count(), 1, "{pictures:?}");
+    }
+
+    #[test]
+    fn no_picture_without_consent_to_it() {
+        for consent in [Consent { screen: false, ..ALL }, Consent { cloud: false, ..ALL }, Consent { suggestions: false, ..ALL }] {
+            let (sent, setup) = api(200.0, stream("NOQ"));
+            let iv = with_coach(QUIET, consent, setup);
+            iv.look(question(), Arc::new(|| {}));
+            iv.watch(Some(question()));
+            std::thread::sleep(Duration::from_millis(1500));
+            assert!(iv.log().look.auto.is_none() && iv.log().look.waiting.is_none() && !iv.log().look.busy);
+            assert!(sent.try_recv().is_err());
+        }
     }
 
     /// They ask, and go on about the company.
@@ -1315,7 +1453,7 @@ mod tests {
     #[test]
     #[ignore = "speaks aloud; needs the screen recording permission"]
     fn it_hears_what_the_mac_plays() {
-        let agreed = Consent { told: true, transcript: true, suggestions: true, cloud: false }.agreed().unwrap();
+        let agreed = Consent { told: true, transcript: true, suggestions: true, cloud: false, screen: false }.agreed().unwrap();
         let iv = Interview::start(agreed, Source::System, Plan { cards: vec![card()], ..Plan::default() }, Arc::new(|| {}));
         let until = |what: &dyn Fn(&Log) -> bool, secs| {
             let t = Instant::now();
@@ -1342,7 +1480,7 @@ mod tests {
     #[test]
     #[ignore = "needs Apple's speech model for Taiwan Mandarin"]
     fn it_ends_by_itself_and_when_told() {
-        let agreed = Consent { told: true, transcript: true, suggestions: true, cloud: false }.agreed().unwrap();
+        let agreed = Consent { told: true, transcript: true, suggestions: true, cloud: false, screen: false }.agreed().unwrap();
         let wait = |iv: &Interview| {
             let t = Instant::now();
             while !iv.is_over() && t.elapsed() < Duration::from_secs(20) {

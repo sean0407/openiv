@@ -56,6 +56,8 @@ const TYPE_EVENT_HOT_KEY_ID: u32 = u32::from_be_bytes(*b"hkid");
 const SIGNATURE: u32 = u32::from_be_bytes(*b"REC1");
 pub const KEY_R: u32 = 15; // kVK_ANSI_R
 pub const KEY_S: u32 = 1; // kVK_ANSI_S
+pub const OPTION: u32 = 1 << 11; // optionKey
+pub const CONTROL: u32 = 1 << 12; // controlKey
 pub const CMD: u32 = 1 << 8; // cmdKey
 pub const SHIFT: u32 = 1 << 9; // shiftKey
 

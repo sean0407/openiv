@@ -225,6 +225,11 @@ impl Target {
         Ok(pixels(&self.filter(hide)?.0))
     }
 
+    /// What a picture of it shows, without OpenIV's own windows and `hide`.
+    pub fn content(&self, hide: &Hide) -> Result<Retained<SCContentFilter>> {
+        Ok(self.filter(hide)?.0)
+    }
+
     /// Its filter, and a display's with the plan it follows. OpenIV's
     /// own windows and hidden ones must never show, so there is no capture
     /// of a display without that.
