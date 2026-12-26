@@ -75,8 +75,11 @@ enum Cmd {
         /// Cards to pick from (default: the app's).
         #[arg(long)]
         cards: Option<PathBuf>,
-        #[arg(long, default_value = "zh-TW")]
-        locale: String,
+        #[arg(long, value_enum, default_value = "zh-TW")]
+        locale: interview::Lang,
+        /// Change to the other language after this many seconds.
+        #[arg(long)]
+        switch: Option<f64>,
         /// Send the text to Claude too, which costs money.
         #[arg(long)]
         claude: bool,
@@ -717,8 +720,8 @@ fn main() {
             r
         }
         Cmd::Stop => record::stop_running(),
-        Cmd::InterviewCheck { file, cards, locale, claude } => {
-            interview::cards::load(&cards.unwrap_or_else(interview::cards::path)).and_then(|c| interview::check(file, c, &locale, claude))
+        Cmd::InterviewCheck { file, cards, locale, switch, claude } => {
+            interview::cards::load(&cards.unwrap_or_else(interview::cards::path)).and_then(|c| interview::check(file, c, locale, switch, claude))
         }
         Cmd::Pause => record::signal_running(libc::SIGUSR1),
         Cmd::Resume => record::signal_running(libc::SIGUSR2),

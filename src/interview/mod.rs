@@ -59,6 +59,26 @@ impl Agreed {
     }
 }
 
+/// The language they speak. Apple's model for Chinese also hears English words
+/// in between, but not whole English sentences.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum Lang {
+    #[default]
+    #[value(name = "zh-TW")]
+    Chinese,
+    #[value(name = "en-US")]
+    English,
+}
+
+impl Lang {
+    fn locale(self) -> &'static str {
+        match self {
+            Lang::Chinese => "zh-TW",
+            Lang::English => "en-US",
+        }
+    }
+}
+
 /// Where the sound comes from.
 pub enum Source {
     /// What the Mac plays.
@@ -110,7 +130,30 @@ pub struct Log {
     pub heard_sound: bool,
     /// The last time it was as loud as talk.
     pub loud: Option<Instant>,
+    /// The language it listens in, and the one it should.
+    pub lang: Lang,
+    pub want: Lang,
+    /// Why the last change of language didn't work.
+    pub lang_problem: Option<String>,
+    /// Apple's model for the wanted language is on its way.
+    pub fetching: bool,
+    /// The transcriber whose words count, and the next one's state.
+    ear: usize,
+    next: Next,
+    /// When this transcriber's sound began, and from when to when the last
+    /// words were said, in seconds since the listening began.
+    base: f64,
+    said: Option<(f64, f64)>,
     pub coach: coach::Shown,
+}
+
+/// A transcriber for another language, until it takes over.
+#[derive(Clone, Debug, Default, PartialEq)]
+enum Next {
+    #[default]
+    Waiting,
+    Ready,
+    Failed(String),
 }
 
 /// What the transcriber writes, a line each.
@@ -121,9 +164,49 @@ struct Event {
     text: String,
     #[serde(default)]
     start: f64,
+    #[serde(default)]
+    end: f64,
 }
 
 impl Log {
+    /// A line of transcriber number `ear`.
+    fn hear(&mut self, ear: usize, line: &str, cards: Option<&[Card]>) {
+        if ear == self.ear {
+            self.take(line, cards);
+        } else if ear > self.ear
+            && self.next == Next::Waiting
+            && let Ok(e) = serde_json::from_str::<Event>(line)
+        {
+            match e.r#type.as_str() {
+                "downloading" => self.fetching = true,
+                "ready" => self.next = Next::Ready,
+                "error" => self.next = Next::Failed(e.text),
+                _ => {}
+            }
+        }
+    }
+
+    /// Transcriber `ear` takes over, `now` seconds in. Returns from when on it
+    /// should hear the sound: the last words once more, if they are recent.
+    /// What the other one made of them stays.
+    fn hand_over(&mut self, ear: usize, now: f64) -> f64 {
+        self.settle(now);
+        let from = self.said.filter(|s| now - s.1 < AGAIN).map_or(now, |s| (s.0 - 0.3).max(now - KEPT).max(0.0));
+        if from < now {
+            // Give it a moment to write down the words before they count as
+            // a whole question.
+            self.loud = Some(Instant::now());
+        }
+        (self.ear, self.lang, self.base, self.said) = (ear, self.want, from, None);
+        (self.next, self.fetching, self.lang_problem) = (Next::Waiting, false, None);
+        from
+    }
+
+    /// The other language isn't to be had: go on in this one.
+    fn stay(&mut self, why: Option<String>) {
+        (self.want, self.next, self.fetching, self.lang_problem) = (self.lang, Next::Waiting, false, why);
+    }
+
     /// Take in a line of the transcriber's. `cards` is None without consent to
     /// suggestions.
     fn take(&mut self, line: &str, cards: Option<&[Card]>) {
@@ -136,17 +219,31 @@ impl Log {
             }
             "partial" => {
                 self.partial = e.text;
+                self.heard(e.start, e.end);
                 self.suggest(cards);
             }
             "final" => {
                 self.partial.clear();
                 if !e.text.trim().is_empty() {
-                    self.lines.push(Line { text: e.text.trim().into(), start: e.start });
+                    self.lines.push(Line { text: e.text.trim().into(), start: self.base + e.start });
+                    self.heard(e.start, e.end);
                 }
                 self.suggest(cards);
             }
             "error" => self.end(Some(e.text)),
             _ => {}
+        }
+    }
+
+    fn heard(&mut self, start: f64, end: f64) {
+        self.said = Some((self.base + start, self.base + end));
+    }
+
+    /// Words that were never settled are kept as they are.
+    fn settle(&mut self, now: f64) {
+        let rest = std::mem::take(&mut self.partial);
+        if !rest.trim().is_empty() {
+            self.lines.push(Line { text: rest.trim().into(), start: self.said.map_or(now, |s| s.0) });
         }
     }
 
@@ -177,13 +274,42 @@ impl Log {
     /// The first reason counts.
     fn end(&mut self, why: Option<String>) {
         if !matches!(self.phase, Phase::Ended(_)) {
-            // Words that were never settled are kept as they are.
-            let rest = std::mem::take(&mut self.partial);
-            if !rest.trim().is_empty() {
-                self.lines.push(Line { text: rest.trim().into(), start: self.since.map_or(0.0, |s| s.elapsed().as_secs_f64()) });
-            }
+            self.settle(self.since.map_or(0.0, |s| s.elapsed().as_secs_f64()));
             self.phase = Phase::Ended(why);
         }
+    }
+}
+
+/// After a change of language, words said up to this many seconds ago are
+/// heard once more: they are why it was changed.
+const AGAIN: f64 = 10.0;
+/// Seconds of sound that are kept for that, in memory only.
+const KEPT: f64 = 30.0;
+
+/// The last seconds of sound.
+#[derive(Default)]
+struct Recent {
+    samples: std::collections::VecDeque<f32>,
+    /// All that ever came.
+    total: usize,
+}
+
+impl Recent {
+    fn add(&mut self, s: &[f32]) {
+        self.samples.extend(s);
+        self.total += s.len();
+        let over = self.samples.len().saturating_sub((KEPT * RATE) as usize);
+        self.samples.drain(..over);
+    }
+
+    fn secs(&self) -> f64 {
+        self.total as f64 / RATE
+    }
+
+    /// The sound since `from`, as far as it is kept.
+    fn since(&self, from: f64) -> Vec<u8> {
+        let count = self.total.saturating_sub((from * RATE).round() as usize).min(self.samples.len());
+        self.samples.range(self.samples.len() - count..).flat_map(|v| v.to_le_bytes()).collect()
     }
 }
 
@@ -201,15 +327,14 @@ pub struct Interview {
 impl Interview {
     /// Start listening; `wake` is called whenever the log changes. It returns
     /// at once: `Phase` tells how it goes.
-    pub fn start(agreed: Agreed, source: Source, cards: Vec<Card>, locale: &str, wake: Wake) -> Interview {
-        Interview::with(transcriber(), coach::Setup::real(), agreed, source, cards, locale, wake)
+    pub fn start(agreed: Agreed, source: Source, cards: Vec<Card>, lang: Lang, wake: Wake) -> Interview {
+        Interview::with(transcriber(), coach::Setup::real(), agreed, source, cards, lang, wake)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn with(helper: Result<PathBuf>, setup: coach::Setup, agreed: Agreed, source: Source, cards: Vec<Card>, locale: &str, wake: Wake) -> Interview {
-        let log = Arc::new(Mutex::new(Log::default()));
+    fn with(helper: Result<PathBuf>, setup: coach::Setup, agreed: Agreed, source: Source, cards: Vec<Card>, lang: Lang, wake: Wake) -> Interview {
+        let log = Arc::new(Mutex::new(Log { lang, want: lang, ..Log::default() }));
         let stop = Arc::new(AtomicBool::new(false));
-        let locale = locale.to_string();
         // By itself: it may wait for the network, or for the person to let it
         // read the key, and the interview doesn't.
         let coach = agreed.cloud().then(|| {
@@ -220,7 +345,7 @@ impl Interview {
         let worker = std::thread::spawn({
             let (log, stop) = (log.clone(), stop.clone());
             move || {
-                let r = objc2::rc::autoreleasepool(|_| run(&helper?, source, cards, &locale, &log, &stop, &wake));
+                let r = objc2::rc::autoreleasepool(|_| run(&helper?, source, cards, &log, &stop, &wake));
                 // For the coach too.
                 stop.store(true, Ordering::SeqCst);
                 log.lock().unwrap().end(r.err().map(|e| format!("{e:#}")));
@@ -232,6 +357,11 @@ impl Interview {
 
     pub fn log(&self) -> std::sync::MutexGuard<'_, Log> {
         self.log.lock().unwrap()
+    }
+
+    /// They speak `lang` now. Until that is ready it goes on as it is.
+    pub fn speak(&self, lang: Lang) {
+        self.log().want = lang;
     }
 
     /// Stop listening. The last words still come in for a moment.
@@ -294,52 +424,102 @@ impl Drop for Helper {
     }
 }
 
-fn run(program: &std::path::Path, source: Source, cards: Option<Vec<Card>>, locale: &str, log: &Arc<Mutex<Log>>, stop: &Arc<AtomicBool>, wake: &Wake) -> Result<()> {
-    let mut child = Command::new(program)
-        .arg(locale)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .context("starting the transcriber")?;
-    let input = child.stdin.take().unwrap();
-    let output = child.stdout.take().unwrap();
-    let mut helper = Helper(child);
-    // The app leaves SIGPIPE at its default (see main): without this, a
-    // transcriber that dies would take the app and a recording with it.
-    // From sys/fcntl.h; the libc crate doesn't have it.
-    const F_SETNOSIGPIPE: libc::c_int = 73;
-    // SAFETY: a plain call on a file descriptor of ours.
-    if unsafe { libc::fcntl(input.as_raw_fd(), F_SETNOSIGPIPE, 1) } == -1 {
-        return Err(std::io::Error::last_os_error()).context("starting the transcriber");
-    }
-    let reader = std::thread::spawn({
-        let (log, wake) = (log.clone(), wake.clone());
-        move || {
-            for line in BufReader::new(output).lines().map_while(Result::ok) {
-                log.lock().unwrap().take(&line, cards.as_deref());
-                wake();
-            }
+/// A transcriber for one language, with its sound and its words.
+struct Ear {
+    id: usize,
+    lang: Lang,
+    helper: Option<Helper>,
+    sound: Option<SyncSender<Vec<u8>>>,
+    threads: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl Ear {
+    fn start(program: &std::path::Path, id: usize, lang: Lang, cards: Option<Vec<Card>>, log: &Arc<Mutex<Log>>, wake: &Wake) -> Result<Ear> {
+        let mut child = Command::new(program)
+            .arg(lang.locale())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .context("starting the transcriber")?;
+        let input = child.stdin.take().unwrap();
+        let output = child.stdout.take().unwrap();
+        let helper = Helper(child);
+        // The app leaves SIGPIPE at its default (see main): without this, a
+        // transcriber that dies would take the app and a recording with it.
+        // From sys/fcntl.h; the libc crate doesn't have it.
+        const F_SETNOSIGPIPE: libc::c_int = 73;
+        // SAFETY: a plain call on a file descriptor of ours.
+        if unsafe { libc::fcntl(input.as_raw_fd(), F_SETNOSIGPIPE, 1) } == -1 {
+            return Err(std::io::Error::last_os_error()).context("starting the transcriber");
         }
-    });
-    // Writing waits when the transcriber does: not on the thread that stops
-    // the capture. About ten seconds of sound.
-    let (tx, rx) = sync_channel::<Vec<u8>>(512);
-    let writer = std::thread::spawn(move || write(input, rx));
-    let r = feed(source, &tx, log, stop, &mut helper);
-    drop(tx);
+        let reader = std::thread::spawn({
+            let (log, wake) = (log.clone(), wake.clone());
+            move || {
+                for line in BufReader::new(output).lines().map_while(Result::ok) {
+                    log.lock().unwrap().hear(id, &line, cards.as_deref());
+                    wake();
+                }
+            }
+        });
+        // Writing waits when the transcriber does: not on the thread that
+        // stops the capture. About ten seconds of sound.
+        let (tx, rx) = sync_channel::<Vec<u8>>(512);
+        let writer = std::thread::spawn(move || write(input, rx));
+        Ok(Ear { id, lang, helper: Some(helper), sound: Some(tx), threads: vec![writer, reader] })
+    }
+
+    /// Why it stopped, if it did.
+    fn check(&mut self) -> Result<()> {
+        if let Some(h) = &mut self.helper
+            && let Some(s) = h.0.try_wait()?
+        {
+            bail!("the transcriber stopped ({s})");
+        }
+        Ok(())
+    }
+
+    fn send(&self, bytes: Vec<u8>) -> Result<()> {
+        match self.sound.as_ref().map(|s| s.try_send(bytes)) {
+            Some(Err(TrySendError::Full(_))) => bail!("the transcriber doesn't keep up"),
+            Some(Err(TrySendError::Disconnected(_))) => bail!("the transcriber stopped"),
+            _ => Ok(()),
+        }
+    }
+
+    /// No more sound: wait for the last words.
+    fn finish(&mut self) -> Result<()> {
+        self.sound = None;
+        self.helper.as_mut().map_or(Ok(()), Helper::finish)
+    }
+}
+
+impl Drop for Ear {
+    fn drop(&mut self) {
+        self.sound = None;
+        // This also ends a write that waits.
+        self.helper = None;
+        for t in self.threads.drain(..) {
+            let _ = t.join();
+        }
+    }
+}
+
+fn run(program: &std::path::Path, source: Source, cards: Option<Vec<Card>>, log: &Arc<Mutex<Log>>, stop: &Arc<AtomicBool>, wake: &Wake) -> Result<()> {
+    let start = |id, lang| Ear::start(program, id, lang, cards.clone(), log, wake);
+    let lang = log.lock().unwrap().lang;
+    let mut ear = start(0, lang)?;
+    let r = feed(source, &mut ear, &start, log, stop, wake);
     // The capture is over, whatever the reason.
     {
         let mut log = log.lock().unwrap();
+        log.stay(None);
         if !matches!(log.phase, Phase::Ended(_)) {
             log.phase = Phase::Stopping;
         }
     }
     wake();
-    let finished = helper.finish();
-    // This also ends a write that waits.
-    drop(helper);
-    let _ = writer.join();
-    let _ = reader.join();
+    let finished = ear.finish();
+    drop(ear);
     // Stopped before it was ready: nothing went wrong.
     if stop.load(Ordering::SeqCst) { r } else { r.and(finished) }
 }
@@ -353,8 +533,51 @@ fn write(mut input: ChildStdin, from: Receiver<Vec<u8>>) {
     }
 }
 
-/// Sound from `source` to the transcriber until it ends or is stopped.
-fn feed(source: Source, input: &SyncSender<Vec<u8>>, log: &Mutex<Log>, stop: &Arc<AtomicBool>, helper: &mut Helper) -> Result<()> {
+/// The wanted language, step by step: `next` is started, and takes over from
+/// `ear` once it is ready. Whatever happens to it, `ear` goes on.
+fn change_language(ear: &mut Ear, next: &mut Option<Ear>, start: &dyn Fn(usize, Lang) -> Result<Ear>, recent: &Recent, log: &Mutex<Log>, wake: &Wake) -> Result<()> {
+    let (want, state) = {
+        let log = log.lock().unwrap();
+        (log.want, log.next.clone())
+    };
+    let Some(n) = next else {
+        if want != ear.lang {
+            {
+                let mut log = log.lock().unwrap();
+                (log.next, log.fetching, log.lang_problem) = (Next::Waiting, false, None);
+            }
+            match start(ear.id + 1, want) {
+                Ok(n) => *next = Some(n),
+                Err(e) => log.lock().unwrap().stay(Some(format!("{e:#}"))),
+            }
+            wake();
+        }
+        return Ok(());
+    };
+    if want != n.lang {
+        // Changed back before it was ready.
+        *next = None;
+        log.lock().unwrap().stay(None);
+    } else if let Next::Failed(why) = state {
+        *next = None;
+        log.lock().unwrap().stay(Some(why));
+    } else if let Err(e) = n.check() {
+        *next = None;
+        log.lock().unwrap().stay(Some(format!("{e:#}")));
+    } else if state == Next::Ready {
+        let from = log.lock().unwrap().hand_over(n.id, recent.secs());
+        // The other one ends here.
+        *ear = next.take().unwrap();
+        ear.send(recent.since(from))?;
+    } else {
+        return Ok(());
+    }
+    wake();
+    Ok(())
+}
+
+/// Sound from `source` to `ear` until it ends or is stopped.
+fn feed(source: Source, ear: &mut Ear, start: &dyn Fn(usize, Lang) -> Result<Ear>, log: &Mutex<Log>, stop: &Arc<AtomicBool>, wake: &Wake) -> Result<()> {
     // Loading the model takes a moment, fetching it for the first time longer.
     loop {
         if stop.load(Ordering::SeqCst) {
@@ -366,9 +589,7 @@ fn feed(source: Source, input: &SyncSender<Vec<u8>>, log: &Mutex<Log>, stop: &Ar
             // It said why, or the person stopped it: don't begin to listen.
             Phase::Stopping | Phase::Ended(_) => return Ok(()),
         }
-        if let Some(s) = helper.0.try_wait()? {
-            bail!("the transcriber stopped ({s})");
-        }
+        ear.check()?;
         std::thread::sleep(Duration::from_millis(20));
     }
     // About ten seconds of sound.
@@ -390,14 +611,14 @@ fn feed(source: Source, input: &SyncSender<Vec<u8>>, log: &Mutex<Log>, stop: &Ar
             None
         }
     };
+    let (mut recent, mut next) = (Recent::default(), None);
     while !stop.load(Ordering::SeqCst) {
         // Its last words may say why.
         if matches!(log.lock().unwrap().phase, Phase::Ended(_)) {
             return Ok(());
         }
-        if let Some(s) = helper.0.try_wait()? {
-            bail!("the transcriber stopped ({s})");
-        }
+        ear.check()?;
+        change_language(ear, &mut next, start, &recent, log, wake)?;
         match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(Sound::Samples(s)) => {
                 let peak = s.iter().fold(0.0f32, |m, v| m.max(v.abs()));
@@ -409,16 +630,14 @@ fn feed(source: Source, input: &SyncSender<Vec<u8>>, log: &Mutex<Log>, stop: &Ar
                         log.loud = Some(Instant::now());
                     }
                 }
-                let bytes: Vec<u8> = s.iter().flat_map(|v| v.to_le_bytes()).collect();
-                match input.try_send(bytes) {
-                    Ok(()) => {}
-                    Err(TrySendError::Full(_)) => bail!("the transcriber doesn't keep up"),
-                    Err(TrySendError::Disconnected(_)) => bail!("the transcriber stopped"),
-                }
+                recent.add(&s);
+                ear.send(s.iter().flat_map(|v| v.to_le_bytes()).collect())?;
             }
             Ok(Sound::Lost(why)) => bail!("{why}"),
             Ok(Sound::End) => break,
             Err(RecvTimeoutError::Timeout) => {}
+            // Told to stop, the source may be the first to go.
+            Err(RecvTimeoutError::Disconnected) if stop.load(Ordering::SeqCst) => break,
             Err(RecvTimeoutError::Disconnected) => bail!("the sound ended"),
         }
     }
@@ -465,14 +684,28 @@ fn read_file(path: &std::path::Path) -> Result<Vec<f32>> {
 
 /// `openiv interview-check FILE`: run a file through the whole path and print
 /// what comes out, and when.
-pub fn check(file: PathBuf, cards: Vec<Card>, locale: &str, cloud: bool) -> Result<()> {
+pub fn check(file: PathBuf, cards: Vec<Card>, lang: Lang, switch: Option<f64>, cloud: bool) -> Result<()> {
     let agreed = Consent { told: true, transcript: true, suggestions: true, cloud }.agreed().unwrap();
-    let mut iv = Interview::start(agreed, Source::File(file), cards, locale, Arc::new(|| {}));
+    let mut iv = Interview::start(agreed, Source::File(file), cards, lang, Arc::new(|| {}));
+    let mut switch = switch;
+    let mut now = lang;
     let mut last = None;
     let mut coach = coach::Shown::default();
     while !iv.is_over() {
         std::thread::sleep(Duration::from_millis(10));
         let log = iv.log();
+        let at = log.since.map_or(0.0, |s| s.elapsed().as_secs_f64());
+        if log.lang != now {
+            now = log.lang;
+            println!("{at:6.2} s  now {now:?}");
+        }
+        if switch.is_some_and(|s| at >= s) {
+            switch = None;
+            drop(log);
+            iv.speak(if lang == Lang::Chinese { Lang::English } else { Lang::Chinese });
+            println!("{at:6.2} s  switch");
+            continue;
+        }
         if log.shown != last {
             last = log.shown.clone();
             if let Some(s) = &last {
@@ -563,6 +796,88 @@ mod tests {
         assert!(log.partial.is_empty());
     }
 
+    #[test]
+    fn the_last_seconds_of_sound_are_kept() {
+        let mut r = Recent::default();
+        for i in 0..40 {
+            r.add(&vec![i as f32; RATE as usize]);
+        }
+        assert_eq!((r.secs(), r.samples.len()), (40.0, (KEPT * RATE) as usize));
+        let from = r.since(38.0);
+        assert_eq!((from.len(), &from[..4]), (2 * RATE as usize * 4, &38f32.to_le_bytes()[..]));
+        assert_eq!(r.since(0.0).len(), (KEPT * RATE) as usize * 4, "no more than there is");
+        assert!(r.since(40.0).is_empty() && r.since(50.0).is_empty());
+    }
+
+    #[test]
+    fn only_recent_words_are_heard_again() {
+        let mut log = Log { want: Lang::English, ..Log::default() };
+        log.take(r#"{"type":"partial","text":"hao du yu","start":4,"end":6}"#, None);
+        assert_eq!(log.hand_over(1, 7.0), 3.7);
+        assert_eq!((log.lang, log.lines[0].text.as_str(), log.partial.as_str()), (Lang::English, "hao du yu", ""), "nothing is lost");
+        // Its own seconds begin there; the other one doesn't count any more.
+        log.hear(0, r#"{"type":"partial","text":"late"}"#, None);
+        log.hear(1, r#"{"type":"final","text":"How do you","start":0.3,"end":2.3}"#, None);
+        assert_eq!((log.lines.len(), log.lines[1].start), (2, 4.0));
+        log.want = Lang::Chinese;
+        assert_eq!(log.hand_over(2, 60.0), 60.0, "long ago");
+        log.take(r#"{"type":"partial","text":"…","start":0,"end":59}"#, None);
+        assert_eq!(log.hand_over(3, 120.0), 90.0, "as far as it is kept");
+    }
+
+    /// Two languages, `en` being the script for English.
+    fn with_languages(en: &str) -> Interview {
+        with_script(&format!(
+            r#"if [ $1 = zh-TW ]; then echo '{{"type":"ready"}}'; echo '{{"type":"partial","text":"hao du yu","start":0,"end":1}}'; exec sleep 30; fi; {en}"#
+        ))
+    }
+
+    fn wait(iv: &Interview, what: impl Fn(&Log) -> bool) -> Log {
+        let t = Instant::now();
+        while !what(&iv.log()) {
+            assert!(t.elapsed() < Duration::from_secs(5), "{:?}", iv.log());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        iv.log().clone()
+    }
+
+    #[test]
+    fn the_language_changes_while_it_listens() {
+        // It only answers once a second of sound is there: the old one.
+        let iv = with_languages(r#"echo '{"type":"ready"}'; head -c 192000 >/dev/null; echo '{"type":"partial","text":"How do you"}'; exec sleep 30"#);
+        std::thread::sleep(Duration::from_millis(1500));
+        iv.speak(Lang::English);
+        let log = wait(&iv, |l| l.partial == "How do you");
+        assert_eq!((log.lang, log.want, &log.phase, &log.lang_problem), (Lang::English, Lang::English, &Phase::Listening, &None));
+        assert_eq!(log.lines[0].text, "hao du yu");
+        // And back.
+        iv.speak(Lang::Chinese);
+        assert_eq!(wait(&iv, |l| l.lang == Lang::Chinese).lines.len(), 2);
+        iv.stop();
+        assert_eq!(ends_within(&iv, 6), Phase::Ended(None));
+    }
+
+    #[test]
+    fn without_the_other_language_it_goes_on() {
+        for en in [r#"echo '{"type":"downloading"}'; echo '{"type":"error","text":"offline"}'; exit 1"#, "exit 3"] {
+            let iv = with_languages(en);
+            iv.speak(Lang::English);
+            let log = wait(&iv, |l| l.lang_problem.is_some());
+            assert_eq!((log.lang, log.want, log.fetching, &log.phase), (Lang::Chinese, Lang::Chinese, false, &Phase::Listening));
+            assert_eq!(log.partial, "hao du yu");
+        }
+        // Still on its way: changed back, or stopped.
+        let iv = with_languages(r#"echo '{"type":"downloading"}'; exec sleep 30"#);
+        iv.speak(Lang::English);
+        wait(&iv, |l| l.fetching);
+        iv.speak(Lang::Chinese);
+        wait(&iv, |l| !l.fetching);
+        iv.speak(Lang::English);
+        wait(&iv, |l| l.fetching);
+        iv.stop();
+        assert!(matches!(ends_within(&iv, 6), Phase::Ended(_)));
+    }
+
     fn with_script(script: &str) -> Interview {
         with_coach(script, Consent { told: true, transcript: true, ..Default::default() }, coach::Setup::real())
     }
@@ -575,12 +890,15 @@ mod tests {
         std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
         let agreed = consent.agreed().unwrap();
-        let iv = Interview::with(Ok(path.clone()), setup, agreed, Source::Silence, vec![card()], "zh-TW", Arc::new(|| {}));
+        let iv = Interview::with(Ok(path.clone()), setup, agreed, Source::Silence, vec![card()], Lang::Chinese, Arc::new(|| {}));
         let t = Instant::now();
         while iv.log().since.is_none() && !iv.is_over() && t.elapsed() < Duration::from_secs(5) {
             std::thread::sleep(Duration::from_millis(5));
         }
-        let _ = std::fs::remove_file(&path);
+        // With more languages it is started again; macOS clears the folder.
+        if !script.contains("$1") {
+            let _ = std::fs::remove_file(&path);
+        }
         iv
     }
 
@@ -760,7 +1078,7 @@ mod tests {
     #[ignore = "speaks aloud; needs the screen recording permission"]
     fn it_hears_what_the_mac_plays() {
         let agreed = Consent { told: true, transcript: true, suggestions: true, cloud: false }.agreed().unwrap();
-        let iv = Interview::start(agreed, Source::System, vec![card()], "zh-TW", Arc::new(|| {}));
+        let iv = Interview::start(agreed, Source::System, vec![card()], Lang::Chinese, Arc::new(|| {}));
         let until = |what: &dyn Fn(&Log) -> bool, secs| {
             let t = Instant::now();
             while !what(&iv.log()) && t.elapsed() < Duration::from_secs(secs) {
@@ -794,9 +1112,9 @@ mod tests {
             }
             iv.log().phase.clone()
         };
-        let iv = Interview::start(agreed, Source::File("/etc/hosts".into()), vec![], "zh-TW", Arc::new(|| {}));
+        let iv = Interview::start(agreed, Source::File("/etc/hosts".into()), vec![], Lang::Chinese, Arc::new(|| {}));
         assert!(matches!(wait(&iv), Phase::Ended(Some(_))));
-        let iv = Interview::start(agreed, Source::File("/System/Library/Sounds/Glass.aiff".into()), vec![], "zh-TW", Arc::new(|| {}));
+        let iv = Interview::start(agreed, Source::File("/System/Library/Sounds/Glass.aiff".into()), vec![], Lang::Chinese, Arc::new(|| {}));
         iv.stop();
         assert_eq!(wait(&iv), Phase::Ended(None));
     }

@@ -15,13 +15,11 @@ use crate::interview::budget::{Book, Model};
 use crate::interview::cards::{self, Card};
 use crate::interview::claude::KEY;
 use crate::interview::coach::{Ai, Shown};
-use crate::interview::{Consent, Interview, Log, Phase, Source};
+use crate::interview::{Consent, Interview, Lang, Log, Phase, Source};
 
 const ORANGE: Color32 = Color32::from_rgb(0xff, 0x95, 0x00);
 const GREEN: Color32 = Color32::from_rgb(0x28, 0xa7, 0x45);
-/// The language the other side mostly speaks; English words in between are
-/// heard too, if not as well.
-const LOCALE: &str = "zh-TW";
+const LANGS: [(Lang, &str, bool, &str); 2] = [(Lang::Chinese, "Chinese", true, ""), (Lang::English, "English", true, "")];
 /// Quiet for this long after the start: something may be set up wrong.
 const QUIET: Duration = Duration::from_secs(12);
 
@@ -37,6 +35,8 @@ pub struct State {
     /// The file is there but unreadable: it must not be replaced.
     locked: bool,
     live: Option<Interview>,
+    /// What they speak; stays for the next interview.
+    pub lang: Lang,
     /// The card whose Remove was clicked once.
     removing: Option<usize>,
     /// The month's limit and costs, as read when the window last showed them
@@ -62,6 +62,7 @@ impl State {
             locked: problem.is_some(),
             problem,
             live: None,
+            lang: Lang::default(),
             removing: None,
             book: None,
             has_key: false,
@@ -96,7 +97,7 @@ impl State {
             return;
         }
         if let Some(agreed) = self.consent.agreed() {
-            self.live = Some(Interview::start(agreed, source, self.cards.clone(), LOCALE, Arc::new(super::wake)));
+            self.live = Some(Interview::start(agreed, source, self.cards.clone(), self.lang, Arc::new(super::wake)));
         }
     }
 
@@ -265,6 +266,11 @@ fn prepare(ui: &mut Ui, st: &mut State) {
             ui.add_space(6.0);
             w::hint(ui, "Claude stays off: turn on suggestions as well.");
         }
+        heading(ui, "What do they speak?");
+        w::card(ui, |ui| {
+            w::segmented(ui, &mut st.lang, &LANGS);
+            w::hint(ui, "Chinese also hears English words in between. For whole English sentences choose English. You can change it while they talk.");
+        });
         heading(ui, "Claude");
         claude(ui, st);
         heading(ui, "My experience cards");
@@ -321,15 +327,38 @@ fn prepare(ui: &mut Ui, st: &mut State) {
     });
 }
 
-fn running(ui: &mut Ui, st: &State, log: &Log) {
+fn running(ui: &mut Ui, st: &mut State, log: &Log) {
     let p = theme::pal(ui);
     let tall = ui.available_height();
     egui::Panel::bottom("interview-text")
         .exact_size((tall * 0.34).max(110.0))
         .frame(egui::Frame::NONE.fill(p.window).inner_margin(Margin::symmetric(16, 10)))
         .show(ui, |ui| {
-            ui.label(RichText::new(t("What they say")).font(theme::semibold(SECONDARY)).color(p.secondary));
+            ui.allocate_ui_with_layout(vec2(ui.available_width(), 28.0), Layout::right_to_left(Align::Center), |ui| {
+                if log.phase == Phase::Listening {
+                    ui.allocate_ui_with_layout(vec2(132.0, 28.0), Layout::left_to_right(Align::Center), |ui| {
+                        let mut lang = log.want;
+                        if w::segmented(ui, &mut lang, &LANGS)
+                            && let Some(l) = &st.live
+                        {
+                            l.speak(lang);
+                            st.lang = lang;
+                        }
+                    });
+                }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    let text = match log.want != log.lang {
+                        true if log.fetching => "Downloading the language…",
+                        true => "Changing the language…",
+                        false => "What they say",
+                    };
+                    ui.add(Label::new(RichText::new(t(text)).font(theme::semibold(SECONDARY)).color(p.secondary)).truncate());
+                });
+            });
             ui.add_space(4.0);
+            if let Some(e) = &log.lang_problem {
+                ui.add(Label::new(RichText::new(tf("The language stays as it was: {}", &[&t(e)])).size(SECONDARY).color(ORANGE)).truncate()).on_hover_text(t(e));
+            }
             ScrollArea::vertical().auto_shrink(false).stick_to_bottom(true).show(ui, |ui| {
                 for l in &log.lines {
                     ui.add(Label::new(RichText::new(&l.text).size(BODY)).wrap());
