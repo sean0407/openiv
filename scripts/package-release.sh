@@ -1,0 +1,51 @@
+#!/bin/sh
+# Pack dist/OpenREC.app for a GitHub release: the zip people download and
+# installed copies update from, and appcast.xml, the list they read. The zip
+# is signed with the Sparkle key read from standard input.
+#
+#   scripts/package-release.sh NOTES.txt < sparkle-private-key
+set -eu
+cd "$(dirname "$0")/.."
+NOTES="${1:?usage: package-release.sh NOTES.txt < key}"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
+URL="${REC_DOWNLOAD_URL:-https://github.com/sean0407/openrec/releases/download}"
+APP=dist/OpenREC.app
+VERSION="$(plutil -extract CFBundleShortVersionString raw "$APP/Contents/Info.plist")"
+MIN="$(plutil -extract LSMinimumSystemVersion raw "$APP/Contents/Info.plist")"
+ZIP="OpenREC-$VERSION.zip"
+SPARKLE="$(scripts/sparkle.sh "$CARGO_TARGET_DIR")"
+codesign --verify --deep --strict "$APP"
+# With any other certificate, or none, installed copies would lose their
+# permissions. OPENREC's own; see release.yml.
+CERT="${REC_CERTIFICATE:-271c9e14a2de27b380466a26ff8d6b218cd906b2}"
+codesign --verify -R="identifier \"io.github.sean0407.openrec\" and certificate leaf = H\"$CERT\"" "$APP"
+ditto -c -k --sequesterRsrc --keepParent "$APP" "dist/$ZIP"
+# sparkle:edSignature="…" length="…"
+SIGNATURE="$("$SPARKLE/bin/sign_update" --ed-key-file - "dist/$ZIP")"
+case "$SIGNATURE" in *edSignature=*length=*) ;; *) echo "no signature" >&2; exit 1 ;; esac
+VERSION="$VERSION" MIN="$MIN" SIGNATURE="$SIGNATURE" LINK="$URL/v$VERSION/$ZIP" python3 - "$NOTES" >dist/appcast.xml <<'P'
+import os, sys, html
+from email.utils import formatdate
+e = os.environ
+lines = [l.strip() for l in open(sys.argv[1], encoding="utf-8") if l.strip()]
+notes = "<ul>" + "".join(f"<li>{html.escape(l.lstrip('- '))}</li>" for l in lines) + "</ul>"
+print(f"""<?xml version="1.0" encoding="utf-8"?>
+<rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
+<channel>
+<title>OpenREC</title>
+<item>
+<title>{e['VERSION']}</title>
+<pubDate>{formatdate()}</pubDate>
+<sparkle:version>{e['VERSION']}</sparkle:version>
+<sparkle:shortVersionString>{e['VERSION']}</sparkle:shortVersionString>
+<sparkle:minimumSystemVersion>{e['MIN']}</sparkle:minimumSystemVersion>
+<sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+<description><![CDATA[{notes.replace(']]>', '')}]]></description>
+<enclosure url="{e['LINK']}" type="application/octet-stream" {e['SIGNATURE']}/>
+</item>
+</channel>
+</rss>""")
+P
+plutil -lint "$APP/Contents/Info.plist" >/dev/null
+xmllint --noout dist/appcast.xml
+echo "packed dist/$ZIP and dist/appcast.xml"

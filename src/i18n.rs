@@ -1,0 +1,559 @@
+//! The app's language. The English text in the code is the key; `ZH` has the
+//! Traditional Chinese for it. The command line stays in English: only the app
+//! calls `set`.
+
+use std::collections::HashMap;
+use std::fmt::Display;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// The language picked in the settings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(from = "String")]
+pub enum Language {
+    /// Chinese when macOS is in Chinese, else English.
+    #[default]
+    #[serde(rename = "system")]
+    System,
+    #[serde(rename = "zh-Hant")]
+    Chinese,
+    #[serde(rename = "en")]
+    English,
+}
+
+/// A language this version doesn't know follows the system: it must not cost
+/// the person the rest of their settings.
+impl From<String> for Language {
+    fn from(s: String) -> Language {
+        match s.as_str() {
+            "zh-Hant" => Language::Chinese,
+            "en" => Language::English,
+            _ => Language::System,
+        }
+    }
+}
+
+impl Language {
+    pub const ALL: [Language; 3] = [Language::System, Language::Chinese, Language::English];
+
+    /// Languages go by their own names, so anyone can find theirs.
+    pub fn label(self) -> &'static str {
+        match self {
+            Language::System => "跟隨系統 (System)",
+            Language::Chinese => "繁體中文",
+            Language::English => "English",
+        }
+    }
+
+    pub fn is_chinese(self) -> bool {
+        match self {
+            Language::System => system_is_chinese(),
+            l => l == Language::Chinese,
+        }
+    }
+}
+
+fn system_is_chinese() -> bool {
+    static ZH_SYSTEM: OnceLock<bool> = OnceLock::new();
+    *ZH_SYSTEM.get_or_init(|| {
+        objc2_foundation::NSLocale::preferredLanguages().firstObject().is_some_and(|l| l.to_string().starts_with("zh"))
+    })
+}
+
+static CHINESE: AtomicBool = AtomicBool::new(false);
+
+/// Use `l` from now on.
+pub fn set(l: Language) {
+    CHINESE.store(l.is_chinese(), Ordering::Relaxed);
+}
+
+/// `key` in the current language; text without a translation (a device's
+/// name) comes back as it is.
+pub fn t(key: &str) -> &str {
+    translate(CHINESE.load(Ordering::Relaxed), key)
+}
+
+/// `t` for a text with a `{}` for each of `args`.
+pub fn tf(key: &str, args: &[&dyn Display]) -> String {
+    fill(t(key), args)
+}
+
+pub fn translate(chinese: bool, key: &str) -> &str {
+    static TABLE: OnceLock<HashMap<&str, &str>> = OnceLock::new();
+    if !chinese {
+        return key;
+    }
+    TABLE.get_or_init(|| ZH.iter().copied().collect()).get(key).copied().unwrap_or(key)
+}
+
+fn fill(text: &str, args: &[&dyn Display]) -> String {
+    let mut out = String::new();
+    let mut args = args.iter();
+    let mut parts = text.split("{}");
+    out.push_str(parts.next().unwrap_or_default());
+    for p in parts {
+        if let Some(a) = args.next() {
+            out.push_str(&a.to_string());
+        }
+        out.push_str(p);
+    }
+    out
+}
+
+const ZH: &[(&str, &str)] = &[
+    // Toolbar, preview and the controls under it
+    ("SAVING…", "儲存中…"),
+    ("PAUSED  {}", "已暫停  {}"),
+    ("● REC  {}", "● 錄影中  {}"),
+    ("PREVIEW", "預覽"),
+    ("CARD ON", "卡片顯示中"),
+    ("MIC MUTED", "麥克風已靜音"),
+    ("SCREEN LOST, RETRYING", "螢幕畫面中斷，重試中"),
+    ("Settings…", "設定…"),
+    // The Dock icon's menu, and moving to another source
+    ("Displays", "螢幕"),
+    ("No windows to record", "沒有可錄製的視窗"),
+    ("Could not switch, still recording the same source: {}", "無法切換，繼續錄原來的來源：{}"),
+    ("the window is closed or not on screen", "視窗已關閉或不在螢幕上"),
+    ("Output, codec, resolution, audio (⌘,)", "輸出、編碼、解析度、音訊 (⌘,)"),
+    ("⇧⌘R unavailable", "⇧⌘R 無法使用"),
+    ("Request Permissions", "要求權限"),
+    ("Dismiss", "關閉"),
+    ("Saving…", "儲存中…"),
+    ("No preview", "沒有預覽畫面"),
+    ("Stop recording (⇧⌘R)", "停止錄影 (⇧⌘R)"),
+    ("Start recording (⇧⌘R)", "開始錄影 (⇧⌘R)"),
+    ("Resume", "繼續"),
+    ("Pause", "暫停"),
+    ("System", "系統"),
+    ("Mic", "麥克風"),
+    ("Open Folder", "打開資料夾"),
+    ("Reveal Last", "顯示上次錄影"),
+    ("Unmute {}", "取消{}靜音"),
+    ("Mute {}", "將{}靜音"),
+    ("{} level: drag, scroll for fine steps, double-click for 0 dB", "{}音量：拖曳調整，捲動可微調，按兩下回到 0 dB"),
+    ("Off", "關閉"),
+    ("Level in dB: click to type, drag to adjust", "音量 (dB)：按一下輸入數值，拖曳調整"),
+    // Scene and cards
+    ("Scene", "場景"),
+    ("Screen", "螢幕"),
+    ("Screen + Cam", "螢幕＋攝影機"),
+    ("Camera", "攝影機"),
+    ("Starting soon", "即將開始"),
+    ("Be right back", "馬上回來"),
+    ("A card with a countdown", "有倒數計時的卡片"),
+    ("A card for a break", "休息時顯示的卡片"),
+    (
+        "The recording shows the card, and your mic is off. Click it again to go back.",
+        "錄影畫面會顯示卡片，麥克風也會關閉。再按一次即可恢復。",
+    ),
+    ("Words and countdown", "文字與倒數"),
+    ("Start", "開場"),
+    ("Counts", "倒數"),
+    ("{} min", "{} 分鐘"),
+    ("Break", "休息"),
+    ("A line under it (optional)", "下方的說明文字 (選填)"),
+    ("Any moment now", "馬上開始"),
+    // Screen
+    ("Display {} — {}×{}", "螢幕 {} — {}×{}"),
+    ("Your display (not connected)", "你的螢幕 (未連接)"),
+    ("Entire display", "整個螢幕"),
+    ("Refresh windows and devices", "重新整理視窗與裝置"),
+    ("Hide from recording", "不要錄進去"),
+    ("App", "App"),
+    ("Every window of this app, and its sound", "這個 App 的所有視窗和聲音"),
+    ("Window", "視窗"),
+    ("This window only; its app's sound stays in", "只有這個視窗；App 的聲音仍會錄進去"),
+    ("Hide an app or window…", "選擇要隱藏的 App 或視窗…"),
+    ("Apps", "App"),
+    ("Windows", "視窗"),
+    (
+        "Read a script or notes while you record: what you hide stays on your screen but not in the recording.",
+        "錄影時可以看講稿或筆記：隱藏的內容仍在你的螢幕上，但不會錄進去。",
+    ),
+    ("Show", "顯示"),
+    ("Record it again", "恢復錄製"),
+    // Camera
+    ("Default camera", "預設攝影機"),
+    ("Resolution", "解析度"),
+    ("Stop recording to change the camera's resolution", "停止錄影後才能變更攝影機解析度"),
+    ("Pick a camera scene to use the webcam.", "選擇含攝影機的場景才能使用攝影機。"),
+    ("Camera Adjustments", "攝影機調整"),
+    ("No camera connected.", "沒有連接攝影機。"),
+    ("Picture", "畫面"),
+    ("Adjusted by OpenREC: in the preview and the recording", "由 OpenREC 調整，預覽和錄影都會套用"),
+    ("White bal.", "白平衡"),
+    (
+        "White balance in kelvin. 5600 K keeps the camera's color; lower is cooler, higher is warmer, as on a camera.",
+        "白平衡色溫 (K)。5600 K 維持攝影機原色；數值越低越冷，越高越暖。",
+    ),
+    ("Tint", "色調"),
+    ("Green (left) to magenta (right)", "往左偏綠，往右偏洋紅"),
+    ("Exposure", "曝光"),
+    ("In stops, applied by OpenREC", "單位為 EV (曝光級數)，由 OpenREC 套用"),
+    ("Brightness", "亮度"),
+    ("Contrast", "對比"),
+    ("Saturation", "飽和度"),
+    ("Sharpness", "銳利度"),
+    ("Below 0 softens, above 0 sharpens", "低於 0 較柔和，高於 0 較銳利"),
+    ("Denoise", "降噪"),
+    ("Noise reduction on top of the camera's own", "在攝影機本身的降噪之外再加強"),
+    (
+        "OpenREC can't set shutter speed or ISO over USB. Use Exposure instead.",
+        "OpenREC 無法透過 USB 設定快門或 ISO，請改用「曝光」。",
+    ),
+    ("Lens", "鏡頭"),
+    ("Set on the camera itself over USB", "透過 USB 直接設定攝影機"),
+    ("Reading the camera's controls…", "正在讀取攝影機的控制項…"),
+    ("Autofocus", "自動對焦"),
+    ("Zoom", "變焦"),
+    ("Roll", "旋轉"),
+    ("Focus", "對焦"),
+    ("Manual focus position (experimental)", "手動對焦位置 (實驗功能)"),
+    ("Turn off autofocus to focus by hand", "關閉自動對焦才能手動對焦"),
+    ("Guides", "輔助線"),
+    ("Preview", "預覽"),
+    ("Shown in the preview only, never recorded", "只顯示在預覽，不會錄進去"),
+    ("Zebras", "斑馬紋"),
+    ("Stripes over overexposed areas (95% and up)", "在過曝區域 (95% 以上)顯示斜紋"),
+    ("Thirds grid", "三分格線"),
+    ("Osmo studio (5600K)", "Osmo 棚拍 (5600K)"),
+    (
+        "White balance {} K, sharpness -1, autofocus, zebras and grid on; noise reduction off (OpenREC can't lower the camera's own). Zoom and roll stay.",
+        "白平衡 {} K、銳利度 -1，開啟自動對焦、斑馬紋與格線；關閉降噪 (無法降低攝影機本身的降噪)。變焦與旋轉不變。",
+    ),
+    ("Defaults", "預設值"),
+    (
+        "Back to the camera's own picture: OpenREC's adjustments off, the camera's controls to their defaults, guides off",
+        "恢復攝影機原本的畫面：關閉 OpenREC 的調整與輔助線，攝影機控制項回到預設值",
+    ),
+    ("Reset", "重設"),
+    // Camera overlay
+    ("Camera Overlay", "攝影機子畫面"),
+    ("Rounded", "圓角矩形"),
+    ("Circle", "圓形"),
+    ("Square", "正方形"),
+    ("Pill", "膠囊形"),
+    ("Squircle", "圓角方形"),
+    ("Rectangle", "矩形"),
+    ("Size", "大小"),
+    ("Roundness", "圓角"),
+    ("Border", "邊框"),
+    ("Position", "位置"),
+    ("Top left", "左上"),
+    ("Top right", "右上"),
+    ("Bottom left", "左下"),
+    ("Bottom right", "右下"),
+    ("custom", "自訂"),
+    ("Shadow", "陰影"),
+    ("Mirror", "鏡像"),
+    ("Drag the camera in the preview to move it; it snaps to corners.", "在預覽中拖曳攝影機畫面可移動位置，靠近角落會自動貼齊。"),
+    // Audio and output
+    ("Audio", "音訊"),
+    ("System audio", "系統聲音"),
+    ("Microphone", "麥克風"),
+    ("Default microphone", "預設麥克風"),
+    (" (not connected)", " (未連接)"),
+    ("Output", "輸出"),
+    ("Auto", "自動"),
+    ("Format", "格式"),
+    ("Codec", "編碼"),
+    ("Folder", "資料夾"),
+    ("Space for", "剩餘空間"),
+    ("Disk full", "磁碟已滿"),
+    ("{} of recording", "可錄 {}"),
+    (
+        "At least this long at these settings. A quiet screen takes less room. OpenREC saves the file and stops before the disk is full.",
+        "以目前設定至少可錄這麼久；畫面變化少時更省空間。磁碟快滿時，OpenREC 會先存檔再停止。",
+    ),
+    ("{} h", "{} 小時"),
+    ("{} h 30 min", "{} 小時 30 分鐘"),
+    ("over 100 h", "超過 100 小時"),
+    ("Separate files", "分開存檔"),
+    ("Record the screen and the camera to two files, in sync, to edit apart", "把螢幕和攝影機錄成兩個同步的檔案，方便分開剪輯"),
+    ("Pick a camera scene to record the camera separately.", "選擇含攝影機的場景才能分開錄製。"),
+    ("NAME-screen.mov and NAME-camera.mov start and stop together.", "「名稱-screen.mov」和「名稱-camera.mov」會同時開始和結束。"),
+    ("Composed video too", "同時存合成影片"),
+    // Replay buffer
+    ("Replay Buffer", "即時重播"),
+    ("Keep recent footage", "保留最近的畫面"),
+    ("Length", "長度"),
+    ("{} s", "{} 秒"),
+    ("Save the buffer to an MP4 without stopping (⇧⌘S)", "不中斷錄影，把重播存成 MP4 (⇧⌘S)"),
+    ("Save the buffer to an MP4 without stopping (⇧⌘S unavailable)", "不中斷錄影，把重播存成 MP4 (⇧⌘S 無法使用)"),
+    ("Save Replay", "儲存重播"),
+    ("{} s · {} in memory", "{} 秒 · 記憶體 {}"),
+    // Settings window
+    ("OpenREC Settings", "OpenREC 設定"),
+    ("Settings", "設定"),
+    ("Settings are locked while recording.", "錄影時無法變更設定。"),
+    ("GENERAL", "一般"),
+    ("Language", "語言"),
+    ("CAMERA OVERLAY", "攝影機子畫面"),
+    ("OUTPUT", "輸出"),
+    ("Choose…", "選擇…"),
+    ("Files", "檔案"),
+    ("One video (the scene)", "一個影片 (合成畫面)"),
+    ("Screen and camera, separately", "螢幕和攝影機分開"),
+    ("Both: the video and the two files", "兩者都存：合成影片和兩個分開的檔案"),
+    ("New file", "自動分段"),
+    ("Never (one file)", "不分段 (一個檔案)"),
+    ("Every 30 minutes", "每 30 分鐘"),
+    ("Every hour", "每 1 小時"),
+    ("Every 2 hours", "每 2 小時"),
+    ("Every 4 hours", "每 4 小時"),
+    ("Separate files need a camera scene.", "分開存檔需要選擇含攝影機的場景。"),
+    ("VIDEO", "影片"),
+    ("Native", "原始解析度"),
+    ("Frame rate", "影格率"),
+    ("Auto (H.264 ≤1080p, HEVC above)", "自動 (1080p 以下 H.264，以上 HEVC)"),
+    ("Bitrate", "位元率"),
+    ("Cursor", "游標"),
+    ("Highlight clicks", "標示滑鼠點擊"),
+    ("Low power (half resolution, 15 fps)", "省電 (一半解析度、15 fps)"),
+    ("AUDIO", "音訊"),
+    ("Record", "錄製"),
+    ("Tracks", "音軌"),
+    ("Mix + separate system & mic", "混音＋系統、麥克風各自分軌"),
+    ("Mix only", "只有混音"),
+    ("Separate only", "只有分軌"),
+    ("Levels", "音量"),
+    ("Set with the faders under the preview, also while recording.", "用預覽下方的滑桿調整，錄影中也可以。"),
+    ("REPLAY BUFFER", "即時重播"),
+    ("Video bitrate", "影片位元率"),
+    ("Automatic", "自動"),
+    ("Rate control", "位元率控制"),
+    ("Constant bitrate (CBR)", "固定位元率 (CBR)"),
+    ("Keyframe every", "關鍵影格間隔"),
+    (" s", " 秒"),
+    ("Audio bitrate", "音訊位元率"),
+    (
+        "The replay buffer keeps up to {}p at {} Mb/s. The frame keeps its shape and is never larger than the recording.",
+        "即時重播最高保留 {}p、{} Mb/s。畫面比例不變，也不會大於錄影尺寸。",
+    ),
+    ("CAMERA", "攝影機"),
+    ("{} (the camera's closest)", "{} (取攝影機最接近的尺寸)"),
+    ("Adjust the picture in the main window, under Camera Adjustments.", "畫面調整在主視窗的「攝影機調整」。"),
+    ("Restore Defaults", "恢復預設值"),
+    // Menus
+    ("Start Recording", "開始錄影"),
+    ("Stop Recording", "停止錄影"),
+    ("Show OpenREC Window", "顯示 OpenREC 視窗"),
+    ("Reveal Last Recording", "在 Finder 顯示上次錄影"),
+    ("Open Recordings Folder", "打開錄影資料夾"),
+    ("Global hotkey: ⇧⌘R", "全域快速鍵：⇧⌘R"),
+    ("Global hotkey ⇧⌘R unavailable", "全域快速鍵 ⇧⌘R 無法使用"),
+    ("Quit OpenREC", "結束 OpenREC"),
+    ("Hide Others", "隱藏其他"),
+    ("About OpenREC", "關於 OpenREC"),
+    ("Hide OpenREC", "隱藏 OpenREC"),
+    ("Show All", "顯示全部"),
+    ("Minimize", "縮到最小"),
+    ("Close", "關閉"),
+    // Banners, notices and notifications
+    (
+        "{}: OpenREC needs permission for {}. Click Request Permissions, then allow OpenREC when macOS asks or in System Settings > Privacy & Security.",
+        "{}：OpenREC 需要「{}」權限。請按「要求權限」，然後在 macOS 詢問時允許，或到「系統設定 > 隱私權與安全性」開啟。",
+    ),
+    (", ", "、"),
+    ("Screen & System Audio Recording", "螢幕與系統錄音"),
+    ("Preview unavailable", "無法預覽"),
+    ("Could not start recording", "無法開始錄影"),
+    ("{}: {}", "{}：{}"),
+    ("The display you picked isn't connected; using display 1", "你選的螢幕沒有連接，改用螢幕 1"),
+    ("another microphone", "另一個麥克風"),
+    ("Using {} now", "現在使用 {}"),
+    ("Your microphone was disconnected", "麥克風已中斷連接"),
+    ("OpenREC is using {} instead.", "OpenREC 改用 {}。"),
+    ("There is no other one, so the mic is silent until you connect it.", "沒有其他麥克風，重新連接前不會錄到麥克風聲音。"),
+    ("{} was disconnected", "{} 已中斷連接"),
+    ("The camera picture is frozen until you connect it again.", "重新連接前，攝影機畫面會停在最後一格。"),
+    ("{} is back", "{} 已重新連接"),
+    ("Your disk is filling up", "磁碟空間快滿了"),
+    ("There is room for about {} more of recording.", "大約還能再錄 {}。"),
+    ("macOS stopped the screen capture", "macOS 停止了螢幕擷取"),
+    (
+        "OpenREC keeps trying to start it again. The recording shows the last picture until then.",
+        "OpenREC 會持續嘗試重新啟動，在那之前錄影會停在最後的畫面。",
+    ),
+    ("The screen capture is back", "螢幕擷取已恢復"),
+    ("The recording carried on.", "錄影沒有中斷。"),
+    ("Starting the camera…", "正在啟動攝影機…"),
+    ("Could not start the camera: {}", "無法啟動攝影機：{}"),
+    ("You're muted", "麥克風已靜音"),
+    ("OpenREC hears you talking, but your mic is muted in the recording.", "偵測到你在說話，但錄影中的麥克風是靜音。"),
+    ("Replay: {}", "即時重播：{}"),
+    ("Replay saved: {}", "已儲存重播：{}"),
+    ("Replay: the writer crashed", "即時重播：寫入程式異常結束"),
+    ("Recording failed: {}", "錄影失敗：{}"),
+    ("Recording stopped: {}", "錄影已停止：{}"),
+    ("The recording stopped", "錄影已停止"),
+    ("{}.", "{}。"),
+    ("Preview stopped: {}", "預覽已停止：{}"),
+    // Errors that say why
+    ("the disk is almost full ({} free), so OpenREC saved the file", "磁碟快滿了 (剩 {})，OpenREC 已先存檔"),
+    ("UPDATES", "更新"),
+    ("Automatic updates", "自動更新"),
+    ("Install new versions in the background", "在背景安裝新版"),
+    ("Version", "版本"),
+    ("Update…", "更新…"),
+    ("en_US", "zh_TW"),
+    ("Update Now", "立即更新"),
+    ("Check Now", "立即檢查"),
+    ("Move OpenREC to the Applications folder to get updates.", "請把 OpenREC 移到「應用程式」資料夾，才能更新。"),
+    ("The update installs once the replay buffer is off or OpenREC quits.", "關閉即時重播或結束 OpenREC 後就會安裝更新。"),
+    ("Installing an update; OpenREC reopens in a moment.", "正在安裝更新，OpenREC 稍後會重新打開。"),
+    ("Check for Updates…", "檢查更新…"),
+    ("Not checked yet", "尚未檢查"),
+    ("Last checked: {}", "上次檢查：{}"),
+    ("{} is available", "有新版 {}"),
+    ("{} is downloaded and installs when the Mac is idle or OpenREC quits.", "{} 已下載，會在 Mac 閒置或結束 OpenREC 時安裝。"),
+    ("This build can't update itself. Get new versions from GitHub.", "這個版本無法自動更新，請到 GitHub 下載新版。"),
+    ("Checked at launch and once a day, only by reading the list of versions on GitHub. Updates never interrupt a recording.",
+        "開啟時和每天檢查一次，只會向 GitHub 讀取版本清單。更新不會中斷錄影。"),
+    ("OpenREC {} is available", "OpenREC {} 可以更新了"),
+    ("Click to see what's new and update.", "按一下查看更新內容並安裝。"),
+    ("OpenREC was updated to {}", "OpenREC 已更新到 {}"),
+    ("Your settings are as they were.", "你的設定都保留著。"),
+    ("OpenREC will update later", "OpenREC 稍後更新"),
+    ("The update installs once the recording is saved.", "錄影存檔後就會安裝更新。"),
+    ("the recorded window was closed", "錄製中的視窗已關閉"),
+    ("the display is not connected or not awake", "螢幕沒有連接或已進入睡眠"),
+    ("screen sharing was stopped from the menu bar", "已從選單列停止螢幕分享"),
+    ("no camera found (see `openrec devices`)", "找不到攝影機"),
+    ("no screen frames were captured, nothing written", "沒有擷取到螢幕畫面，因此沒有存檔"),
+    ("not enough disk space: {} free leaves less than a minute of recording at these settings", "磁碟空間不足：剩下 {}，以目前設定錄不到一分鐘"),
+    ("the replay buffer is off", "即時重播沒有開啟"),
+    ("the replay buffer is still empty", "還沒有可儲存的畫面"),
+    ("writer failed: {}", "寫入檔案失敗：{}"),
+    ("camera {}: {}", "攝影機 {}：{}"),
+    ("cannot use camera {}", "無法使用攝影機 {}"),
+    ("cannot add camera output", "無法取得攝影機畫面"),
+    ("camera {} failed to start", "攝影機 {} 無法啟動"),
+    ("microphone not found", "找不到麥克風"),
+    ("microphone: {}", "麥克風：{}"),
+    ("cannot use microphone", "無法使用麥克風"),
+    ("cannot add microphone output", "無法取得麥克風聲音"),
+    ("could not set {}: IOKit error {}", "無法設定{}：IOKit 錯誤 {}"),
+    ("could not reset {}: IOKit error {}", "無法重設{}：IOKit 錯誤 {}"),
+    ("zoom", "變焦"),
+    ("roll", "旋轉"),
+    ("autofocus", "自動對焦"),
+    ("focus", "對焦"),
+    ("the camera was not found on USB", "在 USB 上找不到攝影機"),
+    ("could not open the USB device", "無法開啟 USB 裝置"),
+    ("could not open the USB device (IOKit error {})", "無法開啟 USB 裝置 (IOKit 錯誤 {})"),
+    ("could not read the USB device (IOKit error {})", "無法讀取 USB 裝置 (IOKit 錯誤 {})"),
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn texts_are_filled_in_and_unknown_ones_kept() {
+        assert_eq!(fill(translate(true, "{} s · {} in memory"), &[&12, &"30 MB"]), "12 秒 · 記憶體 30 MB");
+        assert_eq!(fill(translate(false, "{} s · {} in memory"), &[&12, &"30 MB"]), "12 s · 30 MB in memory");
+        assert_eq!(fill("{}", &[&"a {} b"]), "a {} b", "a name with braces stays whole");
+        assert_eq!(translate(true, "Logitech Webcam C925e"), "Logitech Webcam C925e");
+        assert!(Language::Chinese.is_chinese() && !Language::English.is_chinese());
+    }
+
+    #[test]
+    fn translations_keep_their_blanks() {
+        let mut seen = std::collections::HashSet::new();
+        for (en, zh) in ZH {
+            assert_eq!(en.matches("{}").count(), zh.matches("{}").count(), "{en}");
+            assert!(seen.insert(en), "listed twice: {en}");
+        }
+    }
+
+    /// The string literals of `src`, without comments and its tests.
+    fn literals(src: &str) -> Vec<String> {
+        let code = src.split("#[cfg(test)]").next().unwrap();
+        let mut out = vec![];
+        for line in code.lines() {
+            let (mut cur, mut inside, mut prev) = (String::new(), false, ' ');
+            let mut chars = line.chars().peekable();
+            while let Some(c) = chars.next() {
+                match c {
+                    '/' if !inside && chars.peek() == Some(&'/') => break,
+                    '\\' if inside => cur.extend(chars.next()),
+                    '"' if inside => {
+                        out.push(std::mem::take(&mut cur));
+                        inside = false;
+                    }
+                    '"' if prev != '\'' => inside = true,
+                    c if inside => cur.push(c),
+                    _ => {}
+                }
+                prev = c;
+            }
+        }
+        out
+    }
+
+    /// Text added to the windows or menus must get a translation too.
+    #[test]
+    fn everything_in_the_windows_and_menus_is_translated() {
+        // Names, units and what isn't shown.
+        let same = [
+            "OpenREC", "HEVC", "H264", "Hevc", "Prores", "H.264", "ProRes 422", "ProRes 422 (.mov)", "HEVC (H.265)", "QuickTime (.mov)",
+            "MPEG-4 (.mp4)", "HOME", "REC_DEBUG_PREVIEW", "RecMenuTarget", "4K",
+        ];
+        let known: std::collections::HashSet<&str> = ZH.iter().map(|(en, _)| *en).collect();
+        let missing: Vec<String> = [include_str!("app/ui.rs"), include_str!("app/menubar.rs")]
+            .iter()
+            .flat_map(|src| literals(src))
+            .filter(|l| l.chars().next().is_some_and(|c| c.is_uppercase()) || l.contains(' '))
+            .filter(|l| l.chars().filter(|c| c.is_alphabetic()).count() > 1)
+            .filter(|l| !known.contains(l.as_str()) && !same.contains(&l.as_str()) && !l.starts_with("rec: "))
+            .filter(|l| ![" Mb/s", " kb/s", " EV", "{} fps", "{k} kb/s", "{f} fps", "{} · {} fps", "{codec} · .{}", "{:.1} GB", "{:.0} MB", "{v:.0} px", "{t:.0} K", "{d:+.1} dB", "0.0 dB", "-∞ dB"].contains(&l.as_str()))
+            .collect();
+        assert!(missing.is_empty(), "no Chinese for {missing:#?}");
+        // Keys given to t and tf elsewhere, also on the line after.
+        let mut found = 0;
+        for src in [
+            include_str!("app/mod.rs"), include_str!("app/ui.rs"), include_str!("app/updater.rs"), include_str!("disk.rs"), include_str!("record.rs"),
+            include_str!("capture.rs"), include_str!("screen.rs"), include_str!("card.rs"), include_str!("camera.rs"),
+            include_str!("writer.rs"), include_str!("uvc.rs"), include_str!("live/mod.rs"),
+        ] {
+            let src = src.split("#[cfg(test)]").next().unwrap();
+            for call in ["t(", "tf(", "set_error("] {
+                for (i, _) in src.match_indices(call) {
+                    let own_name = !src[..i].chars().next_back().is_some_and(|c| c.is_alphanumeric() || c == '_');
+                    let Some(rest) = src[i + call.len()..].trim_start().strip_prefix('"') else { continue };
+                    if own_name {
+                        let key = rest.split('"').next().unwrap();
+                        assert!(known.contains(key) || key == "OpenREC", "no Chinese for {key:?}");
+                        found += 1;
+                    }
+                }
+            }
+        }
+        assert!(found > 100, "the scan finds the calls: {found}");
+        // Keys that reach t in a variable.
+        let mut keys = vec!["Screen & System Audio Recording", "Microphone", "Camera", "Native", "Preview unavailable", "Could not start recording"];
+        keys.extend({
+            use crate::compose::Shape::*;
+            [Rounded, Circle, Square, Pill, Squircle, Rect].map(|s| s.label())
+        });
+        keys.extend(crate::uvc::Control::ALL.iter().map(|c| c.name()));
+        for key in keys {
+            assert!(known.contains(key), "no Chinese for {key:?}");
+        }
+    }
+
+    /// egui's own widgets don't translate: their text must come through t.
+    #[test]
+    fn no_text_goes_to_egui_untranslated() {
+        let ui = include_str!("app/ui.rs").split("#[cfg(test)]").next().unwrap();
+        for call in ["ui.label(\"", ".button(\"", "Button::new(\"", "RichText::new(\"", "on_hover_text(\"", "hint_text(\""] {
+            for (i, _) in ui.match_indices(call) {
+                let text = ui[i + call.len()..].split('"').next().unwrap();
+                let words = text.chars().filter(|c| c.is_alphabetic()).count() > 1;
+                assert!(!words || ["OpenREC", "5000K"].contains(&text), "{call}{text}: not through t");
+            }
+        }
+    }
+}

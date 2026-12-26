@@ -1,0 +1,3 @@
+"NSCameraUsageDescription" = "OpenREC 會把攝影機畫面錄進影片。";
+"NSMicrophoneUsageDescription" = "OpenREC 會把麥克風聲音錄進影片。";
+"NSScreenCaptureUsageDescription" = "OpenREC 會錄製螢幕畫面與系統聲音。";

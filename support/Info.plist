@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- macOS's own parts of the app (file dialogs, prompts) follow the system. -->
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleLocalizations</key>
+	<array>
+		<string>en</string>
+		<string>zh-Hant</string>
+	</array>
+	<key>CFBundleDisplayName</key>
+	<string>OpenREC</string>
+	<key>CFBundleExecutable</key>
+	<string>openrec</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
+	<key>CFBundleIdentifier</key>
+	<string>io.github.sean0407.openrec</string>
+	<key>CFBundleName</key>
+	<string>OpenREC</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<!-- Both match the version in Cargo.toml. -->
+	<key>CFBundleShortVersionString</key>
+	<string>0.4.0</string>
+	<key>CFBundleVersion</key>
+	<string>0.4.0</string>
+	<key>NSHumanReadableCopyright</key>
+	<string>Based on rec-rs. Copyright © 2026 Michael Shimeles. MIT OR Apache-2.0</string>
+	<key>LSAppNapIsDisabled</key>
+	<true/>
+	<key>LSMinimumSystemVersion</key>
+	<string>15.0</string>
+	<key>LSUIElement</key>
+	<false/>
+	<!-- Updates (src/app/updater.rs). The private half of the key signs each one. -->
+	<key>SUFeedURL</key>
+	<string>https://github.com/sean0407/openrec/releases/latest/download/appcast.xml</string>
+	<key>SUPublicEDKey</key>
+	<string>4ZKeeztq+s8era/vVLh5DXgOe60W+0/+VBDtOop6xZE=</string>
+	<key>SUVerifyUpdateBeforeExtraction</key>
+	<true/>
+	<key>SUEnableAutomaticChecks</key>
+	<true/>
+	<key>SUScheduledCheckInterval</key>
+	<integer>86400</integer>
+	<key>SUAutomaticallyUpdate</key>
+	<false/>
+	<key>SUEnableSystemProfiling</key>
+	<false/>
+	<key>NSCameraReactionEffectGesturesEnabledDefault</key>
+	<false/>
+	<key>NSCameraUsageDescription</key>
+	<string>OpenREC records your webcam into screen recordings.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>OpenREC records your microphone into screen recordings.</string>
+	<key>NSScreenCaptureUsageDescription</key>
+	<string>OpenREC records your screen and system audio.</string>
+</dict>
+</plist>
