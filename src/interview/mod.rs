@@ -18,6 +18,7 @@ pub mod practice;
 pub mod prefs;
 pub mod review;
 pub mod terms;
+pub mod vet;
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::fd::AsRawFd;

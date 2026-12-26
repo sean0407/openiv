@@ -26,6 +26,7 @@ use crate::interview::past::{self, Past};
 use crate::interview::practice;
 use crate::interview::prefs::Prefs;
 use crate::interview::review::{self, Review};
+use crate::interview::vet::{self, Basic, Done, Finding, Vet};
 use crate::interview::{Agreed, Consent, Interview, Lang, Line, Log, Phase, Plan, Source, Who};
 use crate::settings::Settings;
 use crate::tcc::{self, Status};
@@ -49,6 +50,8 @@ pub struct State {
     problem: Option<String>,
     /// The file is there but unreadable: it must not be replaced.
     locked: bool,
+    /// A self-test: nothing of the person's is written or deleted.
+    testing: bool,
     live: Option<Interview>,
     /// What they speak; stays for the next interview.
     pub lang: Lang,
@@ -68,6 +71,10 @@ pub struct State {
     job_unsaved: bool,
     page: JobPage,
     import: Option<Importing>,
+    /// The last check of the cards and a resume.
+    vet: Vet,
+    /// Its page is open.
+    checking: Option<Checking>,
     /// Back was clicked once while there were drafts.
     leaving: bool,
     /// Claude thinks of questions for a practice interview.
@@ -194,6 +201,36 @@ impl Importing {
     }
 }
 
+/// The page where the person's own material is checked.
+#[derive(Default)]
+struct Checking {
+    /// A resume that was just read; it is never saved.
+    resume: String,
+    running: Option<Running<Vet>>,
+    problem: Option<String>,
+    /// What goes to Claude and its cost, until something changes.
+    sent: Option<(String, f64)>,
+    show: bool,
+    /// Answers being typed, by finding.
+    answers: HashMap<usize, String>,
+    /// Cards being corrected.
+    fixes: HashMap<usize, String>,
+    /// Cards picked for them; None is a new one.
+    to: HashMap<usize, Option<usize>>,
+    deleting: bool,
+}
+
+impl Checking {
+    fn new(resume: &str) -> Checking {
+        Checking { resume: import::mask(resume).0, ..Checking::default() }
+    }
+
+    /// Something was typed that isn't on a card yet.
+    fn typing(&self, cards: &[Card]) -> bool {
+        self.answers.values().any(|a| !a.trim().is_empty()) || self.fixes.iter().any(|(i, f)| cards.get(*i).is_some_and(|c| c.points != *f))
+    }
+}
+
 impl State {
     pub fn new() -> State {
         let (cards, problem) = match cards::load(&cards::path()) {
@@ -210,6 +247,7 @@ impl State {
             cards,
             unsaved: false,
             locked: problem.is_some(),
+            testing: false,
             problem,
             live: None,
             lang: prefs.lang,
@@ -224,6 +262,8 @@ impl State {
             job_unsaved: false,
             page: JobPage::default(),
             import: None,
+            vet: vet::load(&vet::path()).unwrap_or_default(),
+            checking: None,
             leaving: false,
             asking: None,
             review: None,
@@ -421,6 +461,7 @@ impl State {
         }
         // Drafts were paid for: they are still there next time.
         self.import = self.import.take().filter(|i| i.drafts.is_some());
+        self.checking = self.checking.take().filter(|c| c.running.is_some() || c.typing(&self.cards));
         self.again();
     }
 
@@ -454,8 +495,25 @@ impl State {
 
     /// Example cards for the window's self-test; they are not saved.
     pub fn for_test(&mut self, cards: Vec<Card>) {
-        self.locked = true;
+        (self.locked, self.testing) = (true, true);
+        self.vet = Vet::default();
         self.cards = cards;
+    }
+
+    /// The page that checks the cards and this resume, asking the stand-in;
+    /// `last` is what the check before found.
+    pub fn check_for_test(&mut self, file: std::path::PathBuf, last: Option<Vet>) {
+        self.vet = last.unwrap_or_default();
+        let mut c = Checking::new(&import::read_file(&file).map(|p| p.text).unwrap_or_default());
+        if crate::interview::coach::stand_in().is_some() {
+            c.running = Some(vet::start(Setup::real(), &self.cards, &c.resume, &self.job, &self.vet, Arc::new(super::wake)));
+        }
+        self.checking = Some(c);
+    }
+
+    /// What went wrong, if it did.
+    fn save_vet(&self) -> Option<String> {
+        if self.testing { None } else { vet::save(&vet::path(), &self.vet).err().map(|e| format!("{e:#}")) }
     }
 
     /// The import page with this file read; with Claude's stand-in, its drafts.
@@ -492,6 +550,21 @@ pub fn window(ui: &mut Ui, st: &mut State) {
                     status(ui, log);
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| match log.as_ref().map(|l| &l.phase) {
+                    None if st.checking.is_some() => {
+                        // Leaving stops it, but it was paid for.
+                        let busy = st.checking.as_ref().is_some_and(|c| c.running.is_some());
+                        let ask = busy || st.checking.as_ref().is_some_and(|c| c.typing(&st.cards));
+                        let sure = st.leaving && ask;
+                        let b = ui.button(if sure { RichText::new(t(if busy { "Stop the check?" } else { "Leave without your answers?" })).color(ORANGE) } else { t("Back").into() });
+                        if b.clicked() && (sure || !ask) {
+                            (st.checking, st.leaving) = (None, false);
+                            st.refresh();
+                        } else if b.clicked() {
+                            st.leaving = true;
+                        } else if b.clicked_elsewhere() {
+                            st.leaving = false;
+                        }
+                    }
                     None if st.import.is_some() => {
                         let left = st.import.as_ref().is_some_and(Importing::undecided);
                         let sure = st.leaving && left;
@@ -534,12 +607,13 @@ pub fn window(ui: &mut Ui, st: &mut State) {
         st.marking = None;
     }
     // A practice that was being thought of doesn't begin behind another page.
-    if log.is_some() || st.import.is_some() || st.looking.is_some() {
+    if log.is_some() || st.import.is_some() || st.looking.is_some() || st.checking.is_some() {
         st.asking = None;
     }
     match &log {
         _ if st.marking.is_some() => marking(ui, st),
         Some(log) => running(ui, st, log),
+        None if st.checking.is_some() => checking(ui, st),
         None if st.import.is_some() => importing(ui, st),
         None if st.looking.is_some() => saved(ui, st),
         None => prepare(ui, st),
@@ -1013,7 +1087,7 @@ fn prepare(ui: &mut Ui, st: &mut State) {
                             } else if sure && b.clicked_elsewhere() {
                                 st.removing = None;
                             }
-                            edit(ui, &mut c.title, "Title, such as RAG support bot", 1);
+                            edit(ui, &mut c.title, "Title, such as Handling a complaint", 1);
                         });
                     });
                     edit(ui, &mut c.keywords, "Keywords, separated by commas", 1);
@@ -1035,7 +1109,14 @@ fn prepare(ui: &mut Ui, st: &mut State) {
                 if ui.button(t("From a Resume or LinkedIn…")).clicked() {
                     st.import = Some(Importing::new(Into::Cards));
                 }
+                if ui.button(t("Check My Material…")).clicked() {
+                    st.checking = Some(Checking::new(""));
+                }
             });
+            let first = st.vet.findings.iter().filter(|f| f.first && f.done == Done::Open).count();
+            if first > 0 {
+                ui.label(RichText::new(tf("The last check left {} to settle first.", &[&first.to_string()])).size(SECONDARY + 1.0).color(ORANGE));
+            }
         });
         if let Some(i) = gone {
             st.cards.remove(i);
@@ -1204,6 +1285,10 @@ fn importing(ui: &mut Ui, st: &mut State) {
                 i.drafts = Some(Organizer::start(i.text.clone(), Arc::new(super::wake)));
             }
         }
+        ui.add_space(6.0);
+        if ui.add_enabled(enough, Button::new(t("Check My Material…"))).on_hover_text(t("Whether it is clear and agrees with your cards.")).clicked() {
+            st.checking = Some(Checking::new(&i.text));
+        }
     });
     if !over {
         st.import = Some(i);
@@ -1284,8 +1369,283 @@ fn drafts(ui: &mut Ui, st: &mut State, i: &mut Importing, over: &mut bool) {
             if open == 0 && ui.button(t("Done")).clicked() {
                 *over = true;
             }
+            if open == 0 && ui.button(t("Check My Material…")).clicked() {
+                st.checking = Some(Checking::new(&i.text));
+            }
         });
     }
+}
+
+/// What Claude calls a kind of finding, for people.
+fn kind(k: &str) -> &'static str {
+    t(match k {
+        "角色" => "Your part",
+        "成果" => "Result",
+        "數字" => "Number",
+        "不一致" => "Doesn't agree",
+        "追問" => "They will ask",
+        _ => "Clarity",
+    })
+}
+
+/// Where the person's own material is unclear, and what to add.
+fn checking(ui: &mut Ui, st: &mut State) {
+    let Some(mut c) = st.checking.take() else { return };
+    let mut now = None;
+    if let Some((v, state)) = c.running.as_ref().map(Running::now) {
+        if state == import::State::Working {
+            now = Some(v);
+        } else {
+            c.running = None;
+            c.problem = match state {
+                import::State::Failed(e) => Some(tf("Claude didn't answer: {}", &[&t(&e)])),
+                _ if !v.whole => Some(t("Claude didn't finish, so something may be missing.").into()),
+                _ => None,
+            };
+            let kept = vet::kept(v, &st.vet);
+            if kept != st.vet {
+                st.vet = kept;
+                (c.answers, c.fixes, c.to) = (HashMap::new(), HashMap::new(), HashMap::new());
+                c.problem = st.save_vet().or(c.problem);
+            }
+            st.refresh();
+        }
+    }
+    let busy = now.is_some();
+    let mut changed = false;
+    body(ui, "checking", |ui| {
+        let p = theme::pal(ui);
+        heading(ui, "Check my material");
+        w::hint(ui, "It looks for what is unclear, doesn't agree, or will be asked about. It can't tell whether something is true, and it is no score.");
+        ui.add_space(8.0);
+        w::card(ui, |ui| {
+            let typing = c.typing(&st.cards);
+            let (text, cost) = c.sent.get_or_insert_with(|| vet::sent(&st.cards, &c.resume, &st.job));
+            let what = if c.resume.trim().is_empty() { "Sends your cards and this interview's job to Claude. It costs at most US${}." } else { "Sends your cards, the resume you just read and this interview's job to Claude. It costs at most US${}." };
+            w::hint(ui, &tf(what, &[&format!("{:.2}", *cost + 0.005)]));
+            let some = c.resume.chars().chain(st.cards.iter().flat_map(|c| c.points.chars())).filter(|c| c.is_alphanumeric()).count() >= 10;
+            ui.horizontal_wrapped(|ui| {
+                let on = some && st.has_key && !busy && !typing;
+                let label = RichText::new(t(if st.vet.at > 0 { "Check Again with Claude" } else { "Check with Claude" })).font(theme::semibold(BODY));
+                let b = if on { Button::new(label.color(Color32::WHITE)).fill(theme::accent()) } else { Button::new(label) };
+                if ui.add_enabled(on, b).clicked() {
+                    c.problem = None;
+                    c.running = Some(vet::start(Setup::real(), &st.cards, &c.resume, &st.job, &st.vet, Arc::new(super::wake)));
+                }
+                if ui.button(t(if c.show { "Hide the Text" } else { "Show What Is Sent" })).clicked() {
+                    c.show = !c.show;
+                }
+            });
+            if c.show {
+                ScrollArea::vertical().id_salt("sent").max_height(180.0).show(ui, |ui| ui.add(Label::new(RichText::new(text.as_str()).size(SECONDARY).color(p.secondary)).wrap()));
+            }
+            if busy {
+                ui.label(RichText::new(t("Claude is reading your material…")).color(theme::accent()));
+            } else if !some {
+                w::hint(ui, "Add an experience card or read a resume first.");
+            } else if typing {
+                w::hint(ui, "Add or clear what you typed before checking again.");
+            } else if !st.has_key {
+                w::hint(ui, "Save a Claude API key for the full check. What is below was found on this Mac.");
+            }
+            for e in [&c.problem, &st.problem].into_iter().flatten() {
+                ui.add(Label::new(RichText::new(e).size(SECONDARY + 1.0).color(ORANGE)).wrap());
+            }
+        });
+        let v = now.as_ref().unwrap_or(&st.vet).clone();
+        // Claude has looked at the rest, on the cards that are as they were.
+        let seen: Vec<bool> = st.cards.iter().map(|c| busy || v.seen.contains(&vet::mark(c))).collect();
+        let basics: Vec<Basic> = vet::basics(&st.cards).into_iter().filter(|b| b.first || !seen[b.card]).collect();
+        let mut act = None;
+        for first in [true, false] {
+            let found: Vec<_> = v.findings.iter().enumerate().filter(|(_, f)| f.first == first && f.done == Done::Open).collect();
+            let plain: Vec<_> = basics.iter().filter(|b| b.first == first).collect();
+            if found.is_empty() && plain.is_empty() {
+                continue;
+            }
+            heading(ui, if first { "Settle these first" } else { "These would make it stronger" });
+            for b in plain {
+                w::card(ui, |ui| {
+                    ui.add(Label::new(RichText::new(named(&st.cards, b.card)).font(theme::semibold(BODY))).wrap());
+                    ui.add(Label::new(RichText::new(t(b.text)).size(SECONDARY + 1.0)).wrap());
+                });
+                ui.add_space(8.0);
+            }
+            for (n, f) in found {
+                w::card(ui, |ui| act = finding(ui, &mut st.cards, st.locked, &mut c, n, f, busy).map(|a| (n, a)).or(act.take()));
+                ui.add_space(8.0);
+            }
+        }
+        if !v.needs.is_empty() {
+            heading(ui, "What this job asks for");
+            w::card(ui, |ui| {
+                for n in &v.needs {
+                    ui.add(Label::new(RichText::new(&n.need).font(theme::semibold(BODY))).wrap());
+                    let (text, color) = if n.shown { (tf("You have: {}", &[&n.have]), p.secondary) } else { (tf("Nothing shows it yet. {}", &[&n.have]), ORANGE) };
+                    ui.add(Label::new(RichText::new(text).size(SECONDARY + 1.0).color(color)).wrap());
+                    ui.add_space(4.0);
+                }
+            });
+        }
+        let ready: Vec<String> = (0..st.cards.len())
+            .filter(|i| !st.cards[*i].is_empty() && !basics.iter().any(|b| b.card == *i))
+            .filter(|i| !v.findings.iter().any(|f| f.done == Done::Open && [(&f.at, &f.quote), (&f.other_at, &f.other)].iter().any(|(at, q)| vet::locate(&st.cards, at, q) == Some(*i))))
+            .map(|i| named(&st.cards, i))
+            .collect();
+        if !busy && !ready.is_empty() {
+            heading(ui, "Fine as they are");
+            w::card(ui, |ui| {
+                for r in &ready {
+                    ui.add(Label::new(RichText::new(format!("✓ {r}")).size(SECONDARY + 1.0)).wrap());
+                }
+            });
+        }
+        if busy || v.at == 0 {
+            return;
+        }
+        let settled: Vec<_> = v.findings.iter().enumerate().filter(|(_, f)| f.done != Done::Open).collect();
+        if !settled.is_empty() {
+            heading(ui, "Settled");
+            w::card(ui, |ui| {
+                for (n, f) in settled {
+                    ui.allocate_ui_with_layout(vec2(ui.available_width(), 26.0), Layout::right_to_left(Align::Center), |ui| {
+                        if f.done == Done::Skipped && ui.button(t("Undo")).clicked() {
+                            act = Some((n, Done::Open));
+                        }
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            let text = if f.done == Done::Added { tf("Added: {}", &[&f.quote]) } else { tf("Left as it is: {}", &[&f.quote]) };
+                            ui.add(Label::new(RichText::new(text).size(SECONDARY + 1.0).color(p.secondary)).truncate());
+                        });
+                    });
+                }
+            });
+        }
+        if let Some((n, done)) = act {
+            st.vet.findings[n].done = done;
+            st.unsaved |= done == Done::Added;
+            changed = true;
+        }
+        ui.add_space(8.0);
+        if v.dropped > 0 {
+            w::hint(ui, &tf("{} remarks were left out: they didn't quote your material.", &[&v.dropped.to_string()]));
+        }
+        w::hint(ui, "The resume itself isn't saved. This check is, on this Mac only.");
+        ui.add_space(6.0);
+        if delete_button(ui, &mut c.deleting, "Delete This Check", "Delete for good?") {
+            c.deleting = false;
+            match if st.testing { Ok(()) } else { past::remove(&vet::path()) } {
+                Ok(()) => st.vet = Vet::default(),
+                Err(e) => c.problem = Some(format!("{e:#}")),
+            }
+            (c.answers, c.fixes, c.to) = (HashMap::new(), HashMap::new(), HashMap::new());
+        }
+    });
+    if changed {
+        c.sent = None;
+        st.save();
+    }
+    if changed {
+        c.problem = st.save_vet().or(c.problem);
+    }
+    st.checking = Some(c);
+}
+
+/// A card's title, or what stands for it.
+fn named(cards: &[Card], i: usize) -> String {
+    match cards[i].title.trim() {
+        "" => tf("Card {} (no title)", &[&(i + 1).to_string()]),
+        s if cards.iter().filter(|c| c.title.trim() == s).count() > 1 => format!("{s} ({})", i + 1),
+        s => s.into(),
+    }
+}
+
+/// One finding with room for the answer; returns what was done about it. A
+/// card only changes with that click.
+fn finding(ui: &mut Ui, cards: &mut Vec<Card>, locked: bool, c: &mut Checking, n: usize, f: &Finding, busy: bool) -> Option<Done> {
+    let p = theme::pal(ui);
+    let (one, two) = (vet::locate(cards, &f.at, &f.quote), vet::locate(cards, &f.other_at, &f.other));
+    let from = |at: &Option<String>, card: Option<usize>| match (at, card) {
+        (None, _) => t("From your resume").to_string(),
+        (_, Some(i)) => tf("From: {}", &[&named(cards, i)]),
+        _ => t("This card was changed or deleted since").to_string(),
+    };
+    let small = |ui: &mut Ui, text: String, color| {
+        ui.add(Label::new(RichText::new(text).size(SECONDARY + 1.0).color(color)).wrap());
+    };
+    small(ui, format!("{} · {}", kind(&f.kind), from(&f.at, one)), p.secondary);
+    ui.add(Label::new(RichText::new(format!("「{}」", f.quote)).font(theme::semibold(BODY))).wrap());
+    if !f.other.is_empty() {
+        small(ui, from(&f.other_at, two), p.secondary);
+        ui.add(Label::new(RichText::new(format!("「{}」", f.other)).font(theme::semibold(BODY))).wrap());
+    }
+    if !f.why.is_empty() {
+        small(ui, f.why.clone(), p.secondary);
+    }
+    ui.add(Label::new(RichText::new(&f.ask).size(BODY).color(theme::accent())).wrap());
+    if busy {
+        return None;
+    }
+    let mut done = None;
+    let field = |ui: &mut Ui, text: &mut String, hint: &str| {
+        ui.add(TextEdit::multiline(text).hint_text(t(hint)).char_limit(600).desired_rows(2).margin(vec2(8.0, 4.0)).desired_width(ui.available_width()));
+    };
+    if f.other.is_empty() {
+        field(ui, c.answers.entry(n).or_default(), "Your answer: only what is true");
+        let mut to = c.to.get(&n).copied().unwrap_or(one).filter(|i| *i < cards.len());
+        let name = |i: Option<usize>| i.map_or(t("A new card").to_string(), |i| named(cards, i));
+        egui::ComboBox::from_id_salt(("to", n)).width(ui.available_width()).truncate().icon(w::popup_chevrons).selected_text(tf("Onto: {}", &[&name(to)])).show_ui(ui, |ui| {
+            ui.set_max_width(320.0);
+            for i in (0..cards.len()).map(Some).chain([None]) {
+                if ui.add(Button::selectable(to == i, name(i)).truncate()).clicked() {
+                    to = i;
+                }
+            }
+        });
+        c.to.insert(n, to);
+        let answer = c.answers[&n].clone();
+        ui.horizontal_wrapped(|ui| {
+            let ok = !locked && answer.chars().any(char::is_alphanumeric);
+            if ui.add_enabled(ok, Button::new(t("Add to Card"))).clicked() && vet::add(cards, to, &f.quote, &answer) {
+                // A correction under way on that card must not undo it.
+                if let Some(fix) = to.and_then(|i| c.fixes.get_mut(&i)) {
+                    *fix = format!("{}\n{}", fix.trim_end(), answer.split_whitespace().collect::<Vec<_>>().join(" "));
+                }
+                done = Some(Done::Added);
+            }
+            if ui.button(t("No Change Needed")).clicked() {
+                done = Some(Done::Skipped);
+            }
+        });
+        if done.is_some() {
+            c.answers.remove(&n);
+        }
+        return done;
+    }
+    // Two places: the wrong one is corrected where it is.
+    let mut places: Vec<usize> = one.into_iter().chain(two).collect();
+    places.dedup();
+    for i in &places {
+        small(ui, tf("On the card “{}”:", &[&named(cards, *i)]), p.secondary);
+        field(ui, c.fixes.entry(*i).or_insert_with(|| cards[*i].points.clone()), "Points, one a line");
+    }
+    if places.is_empty() && f.at.is_none() && f.other_at.is_none() {
+        small(ui, t("Correct it in your resume file.").into(), p.secondary);
+    }
+    ui.horizontal_wrapped(|ui| {
+        let differs = places.iter().any(|i| c.fixes[i] != cards[*i].points);
+        if !places.is_empty() && ui.add_enabled(!locked && differs, Button::new(t("Save the Correction"))).clicked() {
+            for i in &places {
+                cards[*i].points = c.fixes[i].clone();
+            }
+            c.fixes.retain(|i, _| !places.contains(i));
+            done = Some(Done::Added);
+        }
+        if ui.button(t("No Change Needed")).clicked() {
+            c.fixes.retain(|i, _| !places.contains(i));
+            done = Some(Done::Skipped);
+        }
+    });
+    done
 }
 
 /// Choose what Claude reads.
@@ -1855,6 +2215,45 @@ mod tests {
         frame(&mut share, vec![]);
         assert_eq!(share, None);
         assert_eq!(keep, 2, "kept once each");
+    }
+
+    #[test]
+    fn a_card_only_changes_with_the_click() {
+        let card = |title: &str, points: &str| Card { title: title.into(), points: points.into(), ..Card::default() };
+        // Where the button is that does it, found by clicking down the page.
+        let run = |f: &Finding, prepare: &dyn Fn(&mut Checking), locked: bool, click: bool| {
+            let (mut cards, mut c) = (vec![card("團隊", "帶 25 人"), card("別的", "不變")], Checking::default());
+            prepare(&mut c);
+            let (ctx, mut done, mut time) = (egui::Context::default(), None, 0.0);
+            theme::install_fonts(&ctx);
+            let mut frame = |events: Vec<egui::Event>| {
+                time += 0.05;
+                let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(360.0, 600.0));
+                let input = egui::RawInput { screen_rect: Some(screen), time: Some(time), events, ..Default::default() };
+                let _ = ctx.run_ui(input, |ui| done = done.or(finding(ui, &mut cards, locked, &mut c, 0, f, false)));
+                done
+            };
+            frame(vec![]);
+            for y in (0..600).step_by(6).filter(|_| click) {
+                let pos = egui::pos2(24.0, y as f32);
+                let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+                if frame(vec![egui::Event::PointerMoved(pos)]).or(frame(vec![button(true)])).or(frame(vec![button(false)])).is_some() {
+                    break;
+                }
+            }
+            (done, cards.iter().map(|c| c.points.clone()).collect::<Vec<_>>())
+        };
+        let before = vec!["帶 25 人".to_string(), "不變".into()];
+        let one = Finding { quote: "帶 25 人".into(), at: Some("團隊".into()), ask: "怎麼帶".into(), ..Finding::default() };
+        let typed = |c: &mut Checking| drop(c.answers.insert(0, "我排班".into()));
+        assert_eq!(run(&one, &typed, false, false), (None, before.clone()), "typing alone changes nothing");
+        assert_eq!(run(&one, &typed, true, true).1, before, "nor when they can't be saved");
+        assert_eq!(run(&one, &typed, false, true), (Some(Done::Added), vec!["帶 25 人\n我排班".into(), "不變".into()]));
+        let two = Finding { quote: "管理 30 人".into(), other: "帶 25 人".into(), other_at: Some("團隊".into()), ..one.clone() };
+        let two = Finding { at: None, ..two };
+        let fixed = |c: &mut Checking| drop(c.fixes.insert(0, "帶 30 人".into()));
+        assert_eq!(run(&two, &fixed, false, false), (None, before));
+        assert_eq!(run(&two, &fixed, false, true), (Some(Done::Added), vec!["帶 30 人".into(), "不變".into()]));
     }
 
     #[test]

@@ -535,7 +535,7 @@ struct Reading {
 }
 
 /// Letters and digits only: PDFs break lines and add spaces anywhere.
-fn bare(s: &str) -> String {
+pub(super) fn bare(s: &str) -> String {
     s.chars()
         .map(|c| if ('\u{ff01}'..='\u{ff5e}').contains(&c) { char::from_u32(c as u32 - 0xfee0).unwrap_or(c) } else { c })
         .filter(|c| c.is_alphanumeric())

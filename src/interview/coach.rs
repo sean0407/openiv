@@ -140,7 +140,7 @@ const RULES: &str = "\
 
 怎麼回答：
 - 第一句直接回答問題本身，30 字以內。不要先鋪陳，也不要只重複經歷卡的標題。
-- 接著說當時的問題和我怎麼做，最後說結果，以及這對這個職缺有什麼用。
+- 接著說當時的問題、我怎麼做和結果，最後說我的判斷，以及在這個職位會怎麼用。
 - 要針對這一題選材料、換說法。把相關的事實連成因果，不要把卡片的短句原樣列出來。一句只用一張卡的事實，要用到兩張卡就分成兩句。
 - 問「為什麼、怎麼算、誰、哪一個」時，卡上有就回答；卡上沒有，就用 ? 那一行提醒求職者補上，不要拿別的事實充數。
 - 情境題或問看法的題目（如果…你會怎麼做）：用 [思路] 寫具體的處理步驟，再用一句相關的經歷支持。
@@ -156,7 +156,7 @@ const RULES: &str = "\
 
 輸出格式，每行一項，不加任何其他文字：
 Q: 面試官的問題，完整好懂，30 字以內
-W: 拆解這一題：面試官真正想確認的 2 到 3 件事，用「／」隔開，總共 40 字以內
+W: 拆解這一題：面試官擔心或想確認的 1 到 3 件事，用「／」隔開，總共 40 字以內
 - [經歷卡編號] 可以直接說的一句話
 - [思路] 我會怎麼做的一句話
 ? 面試官問到、但經歷卡沒寫的事，40 字以內，最多一行；沒有就不寫
@@ -164,6 +164,10 @@ W: 拆解這一題：面試官真正想確認的 2 到 3 件事，用「／」�
 例外：
 - 面試官沒有在提問，也沒有請求職者說明什麼，畫面上（如果有）也沒有題目：只輸出 NOQ
 - 有提問，但沒有任何經歷卡相關：先輸出 Q: 和 W: 那兩行，再輸出 NOCARD，然後最多 2 行 [思路]";
+
+/// How to answer well, whatever the job is: what is behind each kind of
+/// question, and how to get from a story to a point of view.
+const SKILL: &str = include_str!("skill.md");
 
 /// Text from outside can't close the tags it is put in.
 pub(super) fn plain(s: &str) -> String {
@@ -189,7 +193,7 @@ pub(super) fn about(cards: &[Card], job: &str) -> String {
 }
 
 fn request(model: Model, cards: &[Card], job: &str, heard: &str, picture: Option<&Picture>) -> Value {
-    let mut system = format!("{RULES}\n\n");
+    let mut system = format!("{RULES}\n\n{SKILL}\n");
     system += &about(cards, job);
     let skip = heard.chars().count().saturating_sub(RECENT);
     let recent: String = heard.chars().skip(skip).collect();
@@ -426,8 +430,21 @@ pub(super) fn holds(point: &str, card: &Card) -> bool {
 }
 
 /// A few of something to list ("兩個方向", "three steps") is no claim.
-fn no_claims(s: &str) -> bool {
+pub(super) fn no_claims(s: &str) -> bool {
     numbers(s).iter().all(|(n, unit)| matches!(unit, Unit::Plain | Unit::Counter('個' | '項' | '件' | '題' | '層' | '條')) && n.parse::<f64>().is_ok_and(|n| n <= 5.0))
+}
+
+/// "沒做過", "還沒有直接做過": what came before says that it wasn't done.
+fn not_yet(before: &[char]) -> bool {
+    let s: String = before.iter().collect();
+    // The first half of the verb, then how it wasn't done.
+    let mut s = s.strip_suffix(|c| "管帶負處使經參執規主開設撰推製銷".contains(c)).unwrap_or(&s);
+    while let Some(rest) = ["直接", "實際", "親自", "正式", "真正", "獨立", "完整", "有"].iter().find_map(|w| s.strip_suffix(w)) {
+        s = rest;
+    }
+    let Some(s) = s.strip_suffix(['沒', '未']) else { return false };
+    let s = s.trim_end_matches(['從', '還', '尚', '都', '並']);
+    !["不是", "並非", "不算", "不會"].iter().any(|w| s.ends_with(w))
 }
 
 /// Whether an idea says what they would do, and nothing that they did.
@@ -436,7 +453,7 @@ fn only_an_idea(s: &str) -> bool {
     let would = ["我會", "我建議", "我傾向", "我想先"].iter().any(|w| s.contains(w)) || [" i'd ", " i would ", " i'll ", " i will "].iter().any(|w| en.contains(w));
     let chars: Vec<char> = s.chars().collect();
     // "管理過", but not "處理過程" or "用過濾".
-    let done = chars.windows(2).enumerate().any(|(i, w)| w[1] == '過' && "做帶用理領行與劃責入建辦寫導推談賣開".contains(w[0]) && !chars.get(i + 2).is_some_and(|c| "程濾多於去高低度期渡".contains(*c)));
+    let done = chars.windows(2).enumerate().any(|(i, w)| w[1] == '過' && "做帶用理領行與劃責入建辦寫導推談賣開".contains(w[0]) && !chars.get(i + 2).is_some_and(|c| "程濾多於去高低度期渡".contains(*c)) && !not_yet(&chars[..i]));
     let claims = done
         || ["曾", "當時", "我以前", "以前我就", "我之前", "之前我就", "上一份", "上份工作", "前公司", "前一家", "去年", "前年", "我過去", "過去我", "我們成功", "我成功"].iter().any(|w| s.contains(w))
         || (s.contains("我有") && s.contains("經驗"))
@@ -871,10 +888,10 @@ mod tests {
     fn ideas_are_marked_and_never_something_they_did() {
         let a = read("Q: 資源砍半怎麼辦\n- [思路] 我會先確認目標，再把資源集中在重點門市\n- [2] 我讓費用下降四成").answer;
         assert_eq!(a.points.iter().map(|p| (p.idea, p.source.as_str())).collect::<Vec<_>>(), [(true, ""), (false, "成本")]);
-        for bad in ["- [思路] 我曾經把資源集中在重點門市", "- [思路] 我會讓業績成長 30%", "- [思路] I've done this before", "- [思路]", "- [思路] 我之前就是這樣讓團隊達標的，我會照做", "- [思路] 我帶領過跨部門團隊，我會先溝通", "- [思路] 我有多年 B2B 經驗，我會先談價格", "- [思路] In my last role we did this, and I would again", "- [思路] 先開會再決定", "- [思路] 我會花 3 個月導入", "- [思路] 我會帶 5 人一起做"] {
+        for bad in ["- [思路] 我曾經把資源集中在重點門市", "- [思路] 我會讓業績成長 30%", "- [思路] I've done this before", "- [思路]", "- [思路] 我之前就是這樣讓團隊達標的，我會照做", "- [思路] 我帶領過跨部門團隊，我會先溝通", "- [思路] 我有多年 B2B 經驗，我會先談價格", "- [思路] In my last role we did this, and I would again", "- [思路] 先開會再決定", "- [思路] 我未畢業就帶過團隊，我會先溝通", "- [思路] 我不是沒做過，我會先盤點", "- [思路] 比照未來店專案帶過的方式，我會先排班", "- [思路] 我會花 3 個月導入", "- [思路] 我會帶 5 人一起做"] {
             assert_eq!((read(bad).answer.points.len(), read(bad).answer.dropped), (0, 1), "{bad}");
         }
-        for good in ["- [思路] 上線以前我會先測試", "- [思路] 處理過程中我會每天回報", "- [思路] 我會先用過濾條件縮小範圍", "- [思路] 我會從兩個方向下手", "- [思路] If I was in charge, I'd look at two things first"] {
+        for good in ["- [思路] 上線以前我會先測試", "- [思路] 處理過程中我會每天回報", "- [思路] 我會先用過濾條件縮小範圍", "- [思路] 我會從兩個方向下手", "- [思路] 這部分我還沒有直接做過，我會先跟著前輩做一次", "- [思路] 我沒帶過實習生，我會先示範", "- [思路] 我從未管理過倉庫，我會先跟班", "- [思路] If I was in charge, I'd look at two things first"] {
             assert_eq!(read(good).answer.points.len(), 1, "{good}");
         }
         let a = read("Q: 有帶過業務嗎\nNOCARD\n- [思路] 我會先跟著資深業務拜訪客戶").answer;

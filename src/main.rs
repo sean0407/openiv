@@ -87,6 +87,21 @@ enum Cmd {
         #[arg(long)]
         claude: bool,
     },
+    /// Check cards and a resume as the interview window does, and print what is
+    /// found (self-test).
+    #[command(hide = true)]
+    MaterialCheck {
+        #[arg(long)]
+        cards: PathBuf,
+        /// A resume: PDF, Word or text.
+        #[arg(long)]
+        resume: Option<PathBuf>,
+        #[arg(long, default_value = "")]
+        job: String,
+        /// Have Claude look at it too, which costs money.
+        #[arg(long)]
+        claude: bool,
+    },
     /// Read a resume or a public page as the import does, and print it (self-test).
     #[command(hide = true)]
     ImportCheck {
@@ -733,6 +748,10 @@ fn main() {
         Cmd::Stop => record::stop_running(),
         Cmd::InterviewCheck { file, mic, cards, locale, switch, claude } => {
             interview::cards::load(&cards.unwrap_or_else(interview::cards::path)).and_then(|c| interview::check(file, mic, c, locale, switch, claude))
+        }
+        Cmd::MaterialCheck { cards, resume, job, claude } => {
+            let resume = resume.map_or(Ok(Default::default()), |r| interview::import::read_file(&r));
+            resume.and_then(|r| interview::vet::check(&interview::cards::load(&cards)?, &r.text, &job, claude))
         }
         Cmd::ImportCheck { from, claude } => interview::import::check(&from, claude),
         Cmd::Pause => record::signal_running(libc::SIGUSR1),

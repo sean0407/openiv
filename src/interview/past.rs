@@ -60,7 +60,8 @@ pub fn new_path(dir: &Path) -> PathBuf {
     dir.join(format!("{}-{}-{}.json", now(), std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)))
 }
 
-fn exclude(dir: &Path) {
+/// Not in Time Machine.
+pub(super) fn exclude(dir: &Path) {
     use objc2_foundation::{NSNumber, NSString, NSURL, NSURLIsExcludedFromBackupKey};
     let url = NSURL::fileURLWithPath(&NSString::from_str(&dir.to_string_lossy()));
     // SAFETY: that key takes a boolean number.
