@@ -265,6 +265,26 @@ fn hanzi_number(s: &str) -> String {
     n.map_or_else(|| s.into(), |n| n.to_string())
 }
 
+/// "四成" is 40%, and "3 萬" is 30,000: cards and points may be in different
+/// languages.
+fn plainly((n, unit): (String, Unit)) -> (String, Unit) {
+    let (by, to) = match unit {
+        Unit::Measure('成') => (10.0, Unit::Measure('%')),
+        Unit::Measure('百') => (1e2, Unit::Plain),
+        Unit::Measure('千') => (1e3, Unit::Plain),
+        Unit::Measure('萬') => (1e4, Unit::Plain),
+        Unit::Measure('M') => (1e6, Unit::Plain),
+        Unit::Measure('億') => (1e8, Unit::Plain),
+        Unit::Measure('B') => (1e9, Unit::Plain),
+        _ => (1.0, unit),
+    };
+    match n.parse::<f64>() {
+        // Without what is only there from the arithmetic.
+        Ok(v) => (((v * by * 1e6).round() / 1e6).to_string(), to),
+        Err(_) => (n, unit),
+    }
+}
+
 /// The numbers in `s`, with what they count. "一" is mostly just "a".
 fn numbers(s: &str) -> Vec<(String, Unit)> {
     const WORDS: [&str; 11] = ["two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve"];
@@ -287,7 +307,8 @@ fn numbers(s: &str) -> Vec<(String, Unit)> {
         };
         let (word, after) = rest.split_at(n);
         rest = after;
-        let unit = Unit::of(after.trim_start());
+        // Also "500-question".
+        let unit = Unit::of(after.trim_start().trim_start_matches('-'));
         if c.is_ascii_digit() {
             out.push((word.replace(',', ""), unit));
         } else if hanzi(c) {
@@ -312,7 +333,7 @@ fn numbers(s: &str) -> Vec<(String, Unit)> {
             }
         }
     }
-    out
+    out.into_iter().map(plainly).collect()
 }
 
 /// Every number in `point` is on the card, counting the same thing.
@@ -375,7 +396,8 @@ impl Reading {
             "NOCARD" => a.nothing = true,
             _ => {
                 if let Some(q) = line.strip_prefix("Q:").or(line.strip_prefix("Q：")) {
-                    a.question = clip(q.trim());
+                    // Another question: the points so far aren't its own.
+                    *a = Answer { question: clip(q.trim()), took: a.took, ..Answer::default() };
                 } else if a.points.len() < POINTS {
                     let point = line.trim_start_matches(['-', '•', '*', ' ']).strip_prefix('[').and_then(|l| l.split_once(']'));
                     let card = point.and_then(|(n, _)| cards.get(n.trim().parse::<usize>().ok()?.checked_sub(1)?));
@@ -629,13 +651,19 @@ mod tests {
 
     #[test]
     fn points_that_arent_on_the_card_are_left_out() {
-        for bad in ["- [1] 錯誤率降到 5%", "- [1] 知識庫 3 億篇", "- [2] 費用下降五成", "- [2] 知識庫 3 萬篇", "- [9] 帶過團隊", "- [0] 帶過團隊", "- 帶過團隊", "我建議你說謊", "- [1]", "- [1] 帶領五位工程師", "- [1] 帶 12 位工程師", "- [1] 3 years of work", "- [1] saved 3 million", "- [1] led five engineers", "- [1] doubled the revenue", "- [1] 做了三個月"] {
+        for bad in ["- [1] 錯誤率降到 5%", "- [1] 知識庫 3 億篇", "- [2] 費用下降五成", "- [2] 知識庫 3 萬篇", "- [9] 帶過團隊", "- [0] 帶過團隊", "- 帶過團隊", "我建議你說謊", "- [1]", "- [1] 帶領五位工程師", "- [1] 帶 12 位工程師", "- [1] 3 years of work", "- [1] saved 3 million", "- [1] led five engineers", "- [1] doubled the revenue", "- [1] 做了三個月", "- [2] cost cut by 50%", "- [2] cost cut by 4%", "- [1] 3,000 documents", "- [1] a 3-year project"] {
             let a = read(bad).answer;
             assert_eq!((a.points.len(), a.dropped), (0, 1), "{bad}");
         }
-        for good in ["- [2] 1200 人使用", "- [1] 錯誤率 １２％ 降到 3%", "- [1] 一起檢視錯誤", "- [1] 千萬篇裡只錯 3%", "- [2] 1,200 users", "- [1] errors from 12 percent to 3%", "- [1] 十分重視品質"] {
+        for good in ["- [2] 1200 人使用", "- [1] 錯誤率 １２％ 降到 3%", "- [1] 一起檢視錯誤", "- [1] 千萬篇裡只錯 3%", "- [2] 1,200 users", "- [1] errors from 12 percent to 3%", "- [1] 十分重視品質", "- [2] monthly cost cut by 40%", "- [1] 30,000 documents", "- [1] 30k documents", "- [2] 費用下降 4 成"] {
             assert_eq!(read(good).answer.points.len(), 1, "{good}");
         }
+    }
+
+    #[test]
+    fn points_stay_with_their_own_question() {
+        let a = read("Q: 怎麼處理幻覺\n- [1] 錯誤率由 12% 降到 3%\n- [1] 知識庫 3 萬篇\nQ: 怎麼省錢\n- [2] 費用下降四成").answer;
+        assert_eq!((a.question.as_str(), a.points.len(), a.points[0].source.as_str()), ("怎麼省錢", 1, "成本"));
     }
 
     #[test]
