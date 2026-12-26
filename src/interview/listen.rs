@@ -11,9 +11,10 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{AnyThread, DefinedClass, define_class, msg_send};
 use objc2_core_media::{CMSampleBuffer, CMTime};
-use objc2_foundation::{NSArray, NSError, NSObject, NSObjectProtocol};
+use objc2_foundation::{NSArray, NSError, NSObject, NSObjectProtocol, NSString};
 use objc2_screen_capture_kit::*;
 
+use crate::mixer::Resampler;
 use crate::screen::wait_err;
 
 /// Samples a second, in mono.
@@ -22,6 +23,8 @@ pub const RATE: f64 = 48000.0;
 /// What a source of sound hands over.
 pub enum Sound {
     Samples(Vec<f32>),
+    /// From the microphone.
+    Mine(Vec<f32>),
     /// It stopped by itself; why.
     Lost(String),
     /// The file is over.
@@ -30,6 +33,8 @@ pub enum Sound {
 
 pub struct Ivars {
     to: Mutex<SyncSender<Sound>>,
+    /// The microphone may come at another rate.
+    mic: Mutex<Option<Resampler>>,
 }
 
 define_class!(
@@ -44,10 +49,16 @@ define_class!(
         #[unsafe(method(stream:didOutputSampleBuffer:ofType:))]
         unsafe fn did_output(&self, _stream: &SCStream, sb: &CMSampleBuffer, kind: SCStreamOutputType) {
             // The picture (2 x 2 pixels) is thrown away.
-            if kind != SCStreamOutputType::Audio || !unsafe { sb.is_valid() } {
+            if kind == SCStreamOutputType::Screen || !unsafe { sb.is_valid() } {
                 return;
             }
-            let Some((_, rate, frames)) = crate::mixer::decode(sb) else { return };
+            let Some((pts, rate, frames)) = crate::mixer::decode(sb) else { return };
+            if kind == SCStreamOutputType::Microphone {
+                let mut mic = self.ivars().mic.lock().unwrap();
+                let frames = if rate == RATE { frames } else { mic.get_or_insert_with(|| Resampler::new(rate, RATE, pts)).push(pts, rate, frames).1 };
+                self.send(Sound::Mine(frames.iter().map(|f| (f[0] + f[1]) / 2.0).collect()));
+                return;
+            }
             if rate != RATE {
                 self.send(Sound::Lost(format!("system audio came at {rate} Hz")));
                 return;
@@ -67,7 +78,7 @@ define_class!(
 impl Output {
     fn send(&self, s: Sound) {
         // Never wait on the capture's queue; the receiver holds many seconds.
-        if let Err(TrySendError::Full(Sound::Samples(_))) = self.ivars().to.lock().unwrap().try_send(s) {
+        if let Err(TrySendError::Full(Sound::Samples(_) | Sound::Mine(_))) = self.ivars().to.lock().unwrap().try_send(s) {
             eprintln!("rec: interview: sound dropped, the transcriber is behind");
         }
     }
@@ -80,7 +91,8 @@ pub struct SystemSound {
 }
 
 impl SystemSound {
-    pub fn start(to: SyncSender<Sound>) -> Result<SystemSound> {
+    /// `mic`: the microphone too, by its ID; None in it for the Mac's own choice.
+    pub fn start(to: SyncSender<Sound>, mic: Option<Option<String>>) -> Result<SystemSound> {
         let displays = crate::screen::displays()?;
         let display = &displays.first().context("no display is connected")?.display;
         // SAFETY: plain ScreenCaptureKit calls; `output` and the queue live as
@@ -97,11 +109,15 @@ impl SystemSound {
             conf.setSampleRate(RATE as isize);
             conf.setChannelCount(2);
             conf.setExcludesCurrentProcessAudio(true);
-            let output = Output::alloc().set_ivars(Ivars { to: Mutex::new(to) });
+            if let Some(id) = &mic {
+                conf.setCaptureMicrophone(true);
+                conf.setMicrophoneCaptureDeviceID(id.as_deref().map(NSString::from_str).as_deref());
+            }
+            let output = Output::alloc().set_ivars(Ivars { to: Mutex::new(to), mic: Mutex::new(None) });
             let output: Retained<Output> = msg_send![super(output), init];
             let stream = SCStream::initWithFilter_configuration_delegate(SCStream::alloc(), &filter, &conf, Some(ProtocolObject::from_ref(&*output)));
             let queue = DispatchQueue::new("openiv.interview.sound", None);
-            for kind in [SCStreamOutputType::Screen, SCStreamOutputType::Audio] {
+            for kind in [SCStreamOutputType::Screen, SCStreamOutputType::Audio].into_iter().chain(mic.is_some().then_some(SCStreamOutputType::Microphone)) {
                 stream
                     .addStreamOutput_type_sampleHandlerQueue_error(ProtocolObject::from_ref(&*output), kind, Some(&queue))
                     .map_err(|e| anyhow!("{}", e.localizedDescription()))?;

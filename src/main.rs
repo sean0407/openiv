@@ -75,6 +75,9 @@ enum Cmd {
         /// Cards to pick from (default: the app's).
         #[arg(long)]
         cards: Option<PathBuf>,
+        /// Another file as the microphone.
+        #[arg(long)]
+        mic: Option<PathBuf>,
         #[arg(long, value_enum, default_value = "zh-TW")]
         locale: interview::Lang,
         /// Change to the other language after this many seconds.
@@ -728,8 +731,8 @@ fn main() {
             r
         }
         Cmd::Stop => record::stop_running(),
-        Cmd::InterviewCheck { file, cards, locale, switch, claude } => {
-            interview::cards::load(&cards.unwrap_or_else(interview::cards::path)).and_then(|c| interview::check(file, c, locale, switch, claude))
+        Cmd::InterviewCheck { file, mic, cards, locale, switch, claude } => {
+            interview::cards::load(&cards.unwrap_or_else(interview::cards::path)).and_then(|c| interview::check(file, mic, c, locale, switch, claude))
         }
         Cmd::ImportCheck { from, claude } => interview::import::check(&from, claude),
         Cmd::Pause => record::signal_running(libc::SIGUSR1),

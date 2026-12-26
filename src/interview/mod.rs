@@ -11,6 +11,9 @@ pub mod coach;
 pub mod import;
 pub mod listen;
 pub mod once;
+pub mod own;
+pub mod prefs;
+pub mod terms;
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::fd::AsRawFd;
@@ -25,6 +28,8 @@ use anyhow::{Context, Result, bail};
 
 use cards::Card;
 use listen::{RATE, Sound, SystemSound};
+use own::Own;
+use terms::Terms;
 
 /// What the other side agreed to for this one interview, as the person says.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -63,7 +68,7 @@ impl Agreed {
 
 /// The language they speak. Apple's model for Chinese also hears English words
 /// in between, but not whole English sentences.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum, serde::Serialize, serde::Deserialize)]
 pub enum Lang {
     #[default]
     #[value(name = "zh-TW")]
@@ -88,6 +93,8 @@ pub struct Plan {
     /// What the job asks for, if the person put it in.
     pub job: String,
     pub lang: Lang,
+    /// The person's microphone too: its ID, or None for the Mac's choice.
+    pub mic: Option<Option<String>>,
 }
 
 /// Where the sound comes from.
@@ -96,6 +103,8 @@ pub enum Source {
     System,
     /// An audio file, at the speed of talk (for tests and trials).
     File(PathBuf),
+    /// And another file as the microphone.
+    Both(PathBuf, PathBuf),
     /// Nothing, for a minute.
     #[cfg(test)]
     Silence,
@@ -113,12 +122,36 @@ pub enum Phase {
     Ended(Option<String>),
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Who {
+    #[default]
+    Them,
+    Me,
+}
+
 /// Text that won't change any more.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Line {
+    pub who: Who,
     pub text: String,
     /// Seconds since the listening began.
     pub start: f64,
+    pub end: f64,
+}
+
+/// The microphone's side.
+#[derive(Clone, Debug, Default)]
+pub struct Mine {
+    /// It is meant to listen.
+    pub on: bool,
+    pub partial: String,
+    /// Why it doesn't.
+    pub problem: Option<String>,
+    /// The transcriber whose unsettled words count, and one that is ready.
+    ear: usize,
+    ready: Option<usize>,
+    /// When the sound of each began.
+    bases: Vec<f64>,
 }
 
 /// A card that came up.
@@ -156,6 +189,8 @@ pub struct Log {
     base: f64,
     said: Option<(f64, f64)>,
     pub coach: coach::Shown,
+    pub mine: Mine,
+    terms: Arc<Terms>,
 }
 
 /// A transcriber for another language, until it takes over.
@@ -230,15 +265,15 @@ impl Log {
                 self.since = Some(Instant::now());
             }
             "partial" => {
-                self.partial = e.text;
+                self.partial = self.terms.fix(&e.text);
                 self.heard(e.start, e.end);
                 self.suggest(cards);
             }
             "final" => {
                 self.partial.clear();
                 if !e.text.trim().is_empty() {
-                    self.lines.push(Line { text: e.text.trim().into(), start: self.base + e.start });
                     self.heard(e.start, e.end);
+                    self.they_said(self.terms.fix(e.text.trim()), self.base + e.start, self.base + e.end);
                 }
                 self.suggest(cards);
             }
@@ -255,13 +290,90 @@ impl Log {
     fn settle(&mut self, now: f64) {
         let rest = std::mem::take(&mut self.partial);
         if !rest.trim().is_empty() {
-            self.lines.push(Line { text: rest.trim().into(), start: self.said.map_or(now, |s| s.0) });
+            let (start, end) = self.said.unwrap_or((now, now));
+            self.they_said(rest.trim().into(), start, end);
         }
+    }
+
+    /// A line of theirs: after all their others, and before what the person
+    /// said later.
+    fn they_said(&mut self, text: String, start: f64, end: f64) {
+        let last = self.lines.iter().rposition(|l| l.who == Who::Them).map_or(0, |i| i + 1);
+        let at = last + self.lines[last..].iter().take_while(|l| l.start <= start).count();
+        self.lines.insert(at, Line { who: Who::Them, text, start, end });
+        // The microphone may have written it down first.
+        let theirs: Vec<Line> = self.lines.iter().filter(|l| l.who == Who::Them).cloned().collect();
+        self.lines.retain(|l| l.who == Who::Them || !echo(&theirs, l));
+    }
+
+    /// Transcriber `id` of the microphone may take over: it hears from `now`.
+    fn own_ready(&mut self, id: usize, now: f64) -> bool {
+        let m = &mut self.mine;
+        if m.ready != Some(id) {
+            return false;
+        }
+        m.ear = id;
+        m.bases.resize(id + 1, now);
+        m.bases[id] = now;
+        true
+    }
+
+    /// A line of the microphone's transcriber number `id`.
+    fn own(&mut self, id: usize, line: &str) {
+        let Ok(e) = serde_json::from_str::<Event>(line) else { return };
+        match e.r#type.as_str() {
+            "ready" => self.mine.ready = Some(id),
+            "error" => self.mine.problem = Some(e.text),
+            "partial" | "final" => {
+                let Some(base) = self.mine.bases.get(id).copied() else { return };
+                let text = self.terms.fix(e.text.trim());
+                let new = Line { who: Who::Me, text, start: base + e.start, end: base + e.end };
+                let mut theirs: Vec<Line> = self.lines.iter().filter(|l| l.who == Who::Them).cloned().collect();
+                if let Some((start, end)) = self.said {
+                    theirs.push(Line { text: self.partial.clone(), start, end, ..Line::default() });
+                }
+                let new = Some(new).filter(|l| !l.text.is_empty() && !echo(&theirs, l));
+                if e.r#type == "final" {
+                    if let Some(l) = new {
+                        let at = self.lines.iter().rposition(|x| x.start <= l.start).map_or(0, |i| i + 1);
+                        self.lines.insert(at, l);
+                    }
+                    if id == self.mine.ear {
+                        self.mine.partial.clear();
+                    }
+                } else if id == self.mine.ear {
+                    self.mine.partial = new.map(|l| l.text).unwrap_or_default();
+                }
+                self.tick_off();
+            }
+            _ => {}
+        }
+    }
+
+    /// Mark the points that the person has made since they came up.
+    fn tick_off(&mut self) {
+        let Some(a) = &mut self.coach.answer else { return };
+        let from = a.from.unwrap_or(0.0) - 1.0;
+        let said = self.lines.iter().filter(|l| l.who == Who::Me && l.end > from).map(|l| l.text.as_str()).chain([self.mine.partial.as_str()]).collect::<Vec<_>>().join("\n");
+        for p in &mut a.points {
+            p.made |= cards::made(&said, &p.text);
+        }
+    }
+
+    /// What both said lately, for Claude; without the microphone, only theirs.
+    fn talk(&self) -> String {
+        if !self.mine.on {
+            return self.text();
+        }
+        let name = |who| if who == Who::Them { "面試官" } else { "求職者" };
+        let settled = self.lines.iter().map(|l| (l.who, l.text.as_str()));
+        let open = [(Who::Me, self.mine.partial.as_str()), (Who::Them, self.partial.as_str())];
+        settled.chain(open).filter(|l| !l.1.is_empty()).map(|(who, text)| format!("{}：{text}", name(who))).collect::<Vec<_>>().join("\n")
     }
 
     /// All that was said so far.
     fn text(&self) -> String {
-        self.lines.iter().map(|l| l.text.as_str()).chain([self.partial.as_str()]).collect::<Vec<_>>().join("\n")
+        self.lines.iter().filter(|l| l.who == Who::Them).map(|l| l.text.as_str()).chain([self.partial.as_str()]).collect::<Vec<_>>().join("\n")
     }
 
     /// The card that fits stays until another one fits better.
@@ -269,7 +381,7 @@ impl Log {
         let Some(cards) = cards else { return };
         // Enough text for `cards::best`, which looks at the end.
         let mut recent = self.partial.clone();
-        for l in self.lines.iter().rev() {
+        for l in self.lines.iter().rev().filter(|l| l.who == Who::Them) {
             if recent.chars().count() > 1000 {
                 break;
             }
@@ -286,10 +398,21 @@ impl Log {
     /// The first reason counts.
     fn end(&mut self, why: Option<String>) {
         if !matches!(self.phase, Phase::Ended(_)) {
-            self.settle(self.since.map_or(0.0, |s| s.elapsed().as_secs_f64()));
+            let now = self.since.map_or(0.0, |s| s.elapsed().as_secs_f64());
+            self.settle(now);
+            let rest = std::mem::take(&mut self.mine.partial);
+            if !rest.is_empty() {
+                self.lines.push(Line { who: Who::Me, text: rest, start: now, end: now });
+            }
             self.phase = Phase::Ended(why);
         }
     }
+}
+
+/// Whether the microphone's `line` is what the loudspeakers said just then.
+fn echo(theirs: &[Line], line: &Line) -> bool {
+    let near: Vec<&str> = theirs.iter().filter(|t| t.start < line.end + 1.5 && t.end > line.start - 2.5).map(|t| t.text.as_str()).collect();
+    !near.is_empty() && cards::same(&line.text, &near.join("\n"))
 }
 
 /// After a change of language, words said up to this many seconds ago are
@@ -346,8 +469,10 @@ impl Interview {
     }
 
     fn with(helper: Result<PathBuf>, setup: coach::Setup, agreed: Agreed, source: Source, plan: Plan, wake: Wake) -> Interview {
-        let Plan { cards, job, lang } = plan;
-        let log = Arc::new(Mutex::new(Log { lang, want: lang, ..Log::default() }));
+        let Plan { cards, job, lang, mic } = plan;
+        let terms = Arc::new(Terms::new(&cards, &job));
+        let mine = Mine { on: mic.is_some(), ..Mine::default() };
+        let log = Arc::new(Mutex::new(Log { lang, want: lang, terms, mine, ..Log::default() }));
         let stop = Arc::new(AtomicBool::new(false));
         // By itself: it may wait for the network, or for the person to let it
         // read the key, and the interview doesn't.
@@ -359,7 +484,7 @@ impl Interview {
         let worker = std::thread::spawn({
             let (log, stop) = (log.clone(), stop.clone());
             move || {
-                let r = objc2::rc::autoreleasepool(|_| run(&helper?, source, cards, &log, &stop, &wake));
+                let r = objc2::rc::autoreleasepool(|_| run(&helper?, source, mic, cards, &log, &stop, &wake));
                 // For the coach too.
                 stop.store(true, Ordering::SeqCst);
                 log.lock().unwrap().end(r.err().map(|e| format!("{e:#}")));
@@ -439,7 +564,7 @@ impl Drop for Helper {
 }
 
 /// A transcriber for one language, with its sound and its words.
-struct Ear {
+pub(crate) struct Ear {
     id: usize,
     lang: Lang,
     helper: Option<Helper>,
@@ -448,7 +573,8 @@ struct Ear {
 }
 
 impl Ear {
-    fn start(program: &std::path::Path, id: usize, lang: Lang, cards: Option<Vec<Card>>, log: &Arc<Mutex<Log>>, wake: &Wake) -> Result<Ear> {
+    /// `hear` gets each line it writes.
+    fn start(program: &std::path::Path, id: usize, lang: Lang, mut hear: impl FnMut(&str) + Send + 'static) -> Result<Ear> {
         let mut child = Command::new(program)
             .arg(lang.locale())
             .stdin(Stdio::piped())
@@ -466,13 +592,9 @@ impl Ear {
         if unsafe { libc::fcntl(input.as_raw_fd(), F_SETNOSIGPIPE, 1) } == -1 {
             return Err(std::io::Error::last_os_error()).context("starting the transcriber");
         }
-        let reader = std::thread::spawn({
-            let (log, wake) = (log.clone(), wake.clone());
-            move || {
-                for line in BufReader::new(output).lines().map_while(Result::ok) {
-                    log.lock().unwrap().hear(id, &line, cards.as_deref());
-                    wake();
-                }
+        let reader = std::thread::spawn(move || {
+            for line in BufReader::new(output).lines().map_while(Result::ok) {
+                hear(&line);
             }
         });
         // Writing waits when the transcriber does: not on the thread that
@@ -518,11 +640,25 @@ impl Drop for Ear {
     }
 }
 
-fn run(program: &std::path::Path, source: Source, cards: Option<Vec<Card>>, log: &Arc<Mutex<Log>>, stop: &Arc<AtomicBool>, wake: &Wake) -> Result<()> {
-    let start = |id, lang| Ear::start(program, id, lang, cards.clone(), log, wake);
+fn run(program: &std::path::Path, source: Source, mic: Option<Option<String>>, cards: Option<Vec<Card>>, log: &Arc<Mutex<Log>>, stop: &Arc<AtomicBool>, wake: &Wake) -> Result<()> {
+    let start = |id, lang| {
+        let (cards, log, wake) = (cards.clone(), log.clone(), wake.clone());
+        Ear::start(program, id, lang, move |line| {
+            log.lock().unwrap().hear(id, line, cards.as_deref());
+            wake();
+        })
+    };
     let lang = log.lock().unwrap().lang;
     let mut ear = start(0, lang)?;
-    let r = feed(source, &mut ear, &start, log, stop, wake);
+    let start_own = |program: &std::path::Path, id, lang| {
+        let (log, wake) = (log.clone(), wake.clone());
+        Ear::start(program, id, lang, move |line| {
+            log.lock().unwrap().own(id, line);
+            wake();
+        })
+    };
+    let mut own = mic.is_some().then(Own::new);
+    let r = feed(source, mic, &mut ear, &start, &mut own, &|own, lang| own.step(program, lang, &start_own, log), log, stop, wake);
     // The capture is over, whatever the reason.
     {
         let mut log = log.lock().unwrap();
@@ -532,8 +668,13 @@ fn run(program: &std::path::Path, source: Source, cards: Option<Vec<Card>>, log:
         }
     }
     wake();
+    // Both at once: each may take a moment.
+    let own = own.map(|o| std::thread::spawn(move || o.finish()));
     let finished = ear.finish();
     drop(ear);
+    if let Some(o) = own {
+        let _ = o.join();
+    }
     // Stopped before it was ready: nothing went wrong.
     if stop.load(Ordering::SeqCst) { r } else { r.and(finished) }
 }
@@ -594,7 +735,8 @@ fn change_language(ear: &mut Ear, next: &mut Option<Ear>, start: &dyn Fn(usize, 
 }
 
 /// Sound from `source` to `ear` until it ends or is stopped.
-fn feed(source: Source, ear: &mut Ear, start: &dyn Fn(usize, Lang) -> Result<Ear>, log: &Mutex<Log>, stop: &Arc<AtomicBool>, wake: &Wake) -> Result<()> {
+#[allow(clippy::too_many_arguments)]
+fn feed(source: Source, mic: Option<Option<String>>, ear: &mut Ear, start: &dyn Fn(usize, Lang) -> Result<Ear>, own: &mut Option<Own>, step: &dyn Fn(&mut Own, Lang) -> Result<()>, log: &Mutex<Log>, stop: &Arc<AtomicBool>, wake: &Wake) -> Result<()> {
     // Loading the model takes a moment, fetching it for the first time longer.
     loop {
         if stop.load(Ordering::SeqCst) {
@@ -612,19 +754,34 @@ fn feed(source: Source, ear: &mut Ear, start: &dyn Fn(usize, Lang) -> Result<Ear
     // About ten seconds of sound.
     let (tx, rx) = sync_channel(512);
     let _system = match source {
-        Source::System => Some(SystemSound::start(tx)?),
+        Source::System => match SystemSound::start(tx.clone(), mic.clone()) {
+            // Better their words alone than nothing.
+            Err(e) if mic.is_some() => {
+                let s = SystemSound::start(tx, None)?;
+                log.lock().unwrap().mine.problem = Some(format!("{e:#}"));
+                Some(s)
+            }
+            r => Some(r?),
+        },
         Source::File(path) => {
             let mut samples = read_file(&path)?;
             // The other side listens for a while after the last question.
             samples.extend(vec![0.0; RATE as usize * 6]);
             let stop = stop.clone();
-            std::thread::spawn(move || play(samples, tx, &stop));
+            std::thread::spawn(move || play(samples, vec![], tx, &stop));
+            None
+        }
+        Source::Both(path, mine) => {
+            let (mut samples, mine) = (read_file(&path)?, read_file(&mine)?);
+            samples.resize(samples.len().max(mine.len()) + RATE as usize * 6, 0.0);
+            let stop = stop.clone();
+            std::thread::spawn(move || play(samples, mine, tx, &stop));
             None
         }
         #[cfg(test)]
         Source::Silence => {
             let stop = stop.clone();
-            std::thread::spawn(move || play(vec![0.0; RATE as usize * 60], tx, &stop));
+            std::thread::spawn(move || play(vec![0.0; RATE as usize * 60], vec![], tx, &stop));
             None
         }
     };
@@ -636,6 +793,18 @@ fn feed(source: Source, ear: &mut Ear, start: &dyn Fn(usize, Lang) -> Result<Ear
         }
         ear.check()?;
         change_language(ear, &mut next, start, &recent, log, wake)?;
+        // The microphone's side never ends the interview.
+        let without = |own: &mut Option<Own>, r: Result<()>| {
+            if let Err(e) = r {
+                *own = None;
+                log.lock().unwrap().mine.problem.get_or_insert(format!("{e:#}"));
+                wake();
+            }
+        };
+        if let Some(o) = own {
+            let r = step(o, ear.lang);
+            without(own, r);
+        }
         match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(Sound::Samples(s)) => {
                 let peak = s.iter().fold(0.0f32, |m, v| m.max(v.abs()));
@@ -647,8 +816,17 @@ fn feed(source: Source, ear: &mut Ear, start: &dyn Fn(usize, Lang) -> Result<Ear
                         log.loud = Some(Instant::now());
                     }
                 }
+                if let Some(o) = own {
+                    o.gate.plays(&s);
+                }
                 recent.add(&s);
                 ear.send(s.iter().flat_map(|v| v.to_le_bytes()).collect())?;
+            }
+            Ok(Sound::Mine(s)) => {
+                if let Some(o) = own {
+                    let r = o.hear(&s);
+                    without(own, r);
+                }
             }
             Ok(Sound::Lost(why)) => bail!("{why}"),
             Ok(Sound::End) => break,
@@ -661,13 +839,18 @@ fn feed(source: Source, ear: &mut Ear, start: &dyn Fn(usize, Lang) -> Result<Ear
     Ok(())
 }
 
-/// `samples` in pieces of 20 ms, each when it would be heard.
-fn play(samples: Vec<f32>, to: SyncSender<Sound>, stop: &AtomicBool) {
+/// `samples`, and `mine` as the microphone's, in pieces of 20 ms, each when it
+/// would be heard.
+fn play(samples: Vec<f32>, mine: Vec<f32>, to: SyncSender<Sound>, stop: &AtomicBool) {
     let t0 = Instant::now();
+    let mut mine = mine.chunks((RATE / 50.0) as usize);
     for (i, s) in samples.chunks((RATE / 50.0) as usize).enumerate() {
         std::thread::sleep((t0 + Duration::from_millis(20 * i as u64)).saturating_duration_since(Instant::now()));
         if stop.load(Ordering::SeqCst) || to.send(Sound::Samples(s.to_vec())).is_err() {
             return;
+        }
+        if let Some(m) = mine.next() {
+            let _ = to.send(Sound::Mine(m.to_vec()));
         }
     }
     let _ = to.send(Sound::End);
@@ -701,9 +884,11 @@ fn read_file(path: &std::path::Path) -> Result<Vec<f32>> {
 
 /// `openiv interview-check FILE`: run a file through the whole path and print
 /// what comes out, and when.
-pub fn check(file: PathBuf, cards: Vec<Card>, lang: Lang, switch: Option<f64>, cloud: bool) -> Result<()> {
+pub fn check(file: PathBuf, mic: Option<PathBuf>, cards: Vec<Card>, lang: Lang, switch: Option<f64>, cloud: bool) -> Result<()> {
     let agreed = Consent { told: true, transcript: true, suggestions: true, cloud }.agreed().unwrap();
-    let mut iv = Interview::start(agreed, Source::File(file), Plan { cards, job: cards::load_job(&cards::job_path()).unwrap_or_default(), lang }, Arc::new(|| {}));
+    let plan = Plan { cards, job: cards::load_job(&cards::job_path()).unwrap_or_default(), lang, mic: mic.is_some().then_some(None) };
+    let source = if let Some(m) = mic { Source::Both(file, m) } else { Source::File(file) };
+    let mut iv = Interview::start(agreed, source, plan, Arc::new(|| {}));
     let mut switch = switch;
     let mut now = lang;
     let mut last = None;
@@ -745,7 +930,10 @@ pub fn check(file: PathBuf, cards: Vec<Card>, lang: Lang, switch: Option<f64>, c
         println!("Claude: {:?} ${:.5}, ${:.2} this month", log.coach.ai, log.coach.cost, log.coach.month);
     }
     for l in &log.lines {
-        println!("{:6.2} s  {}", l.start, l.text);
+        println!("{:6.2} s  {}{}", l.start, if l.who == Who::Me { "ME " } else { "" }, l.text);
+    }
+    if let Some(p) = &log.mine.problem {
+        println!("microphone: {p}");
     }
     match &log.phase {
         Phase::Ended(Some(why)) => bail!("{why}"),
@@ -786,7 +974,7 @@ mod tests {
         log.take(r#"{"type":"partial","text":"你怎麼處理幻覺","start":0,"end":2}"#, Some(&cards));
         assert_eq!(log.shown.as_ref().map(|s| &s.card), Some(&cards[0]));
         log.take(r#"{"type":"final","text":"你怎麼處理幻覺？ ","start":0.5,"end":2}"#, Some(&cards));
-        assert_eq!((log.partial.as_str(), &log.lines), ("", &vec![Line { text: "你怎麼處理幻覺？".into(), start: 0.5 }]));
+        assert_eq!((log.partial.as_str(), &log.lines), ("", &vec![Line { text: "你怎麼處理幻覺？".into(), start: 0.5, end: 2.0, ..Line::default() }]));
         let shown = log.shown.clone();
         log.take(r#"{"type":"final","text":"謝謝","start":3,"end":4}"#, Some(&cards));
         assert_eq!(log.shown, shown, "it stays");
@@ -794,6 +982,37 @@ mod tests {
         log.take(r#"{"type":"error","text":"gone"}"#, Some(&cards));
         log.end(None);
         assert_eq!(log.phase, Phase::Ended(Some("gone".into())), "the first reason counts");
+    }
+
+    #[test]
+    fn both_sides_are_told_apart_and_the_loudspeakers_dont_count() {
+        let mut log = Log { mine: Mine { on: true, ..Mine::default() }, ..Log::default() };
+        let them = |log: &mut Log, text: &str, start: f64, end: f64| log.take(&format!(r#"{{"type":"final","text":"{text}","start":{start},"end":{end}}}"#), None);
+        assert!(!log.own_ready(0, 0.0), "not yet");
+        log.own(0, r#"{"type":"ready"}"#);
+        assert!(log.own_ready(0, 1.0));
+        them(&mut log, "請談談你怎麼處理模型的幻覺", 0.0, 4.0);
+        // The loudspeakers, a little different and later.
+        log.own(0, r#"{"type":"final","text":"談談你怎麼處理模型的換覺","start":0.2,"end":3.2}"#);
+        assert_eq!(log.lines.len(), 1);
+        log.coach.answer = Some(coach::Answer {
+            points: ["錯誤率由 12% 降到 3%", "離線評估集 500 題"].map(|t| coach::Point { text: t.into(), source: String::new(), made: false }).into(),
+            from: Some(5.0),
+            ..coach::Answer::default()
+        });
+        log.own(0, r#"{"type":"partial","text":"我們的錯誤率從 12% 降到了 3%","start":5,"end":8}"#);
+        assert_eq!(log.coach.answer.as_ref().unwrap().points.iter().map(|p| p.made).collect::<Vec<_>>(), [true, false]);
+        // The person is written down first, though they spoke earlier.
+        log.own(0, r#"{"type":"final","text":"我們的錯誤率從 12% 降到了 3%","start":5,"end":8}"#);
+        log.own(0, r#"{"type":"final","text":"那下一題請介紹成本優化","start":11.2,"end":13}"#);
+        them(&mut log, "好的", 4.5, 5.0);
+        them(&mut log, "那下一題請介紹成本優化", 12.0, 14.0);
+        let who: Vec<(Who, &str)> = log.lines.iter().map(|l| (l.who, l.text.as_str())).collect();
+        assert_eq!(who, [(Who::Them, "請談談你怎麼處理模型的幻覺"), (Who::Them, "好的"), (Who::Me, "我們的錯誤率從 12% 降到了 3%"), (Who::Them, "那下一題請介紹成本優化")]);
+        assert_eq!(log.text().lines().count(), 3, "Claude is asked about their words only");
+        assert!(log.talk().contains("求職者：我們的錯誤率"));
+        log.own(0, r#"{"type":"error","text":"gone"}"#);
+        assert!(log.mine.problem.is_some() && log.phase == Phase::Starting, "the interview goes on");
     }
 
     #[test]
@@ -1021,7 +1240,7 @@ mod tests {
         let iv = with_coach(ASKS, ALL, setup);
         let s = until(&iv, |s| s.cost > 0.0);
         let a = s.answer.unwrap();
-        assert_eq!(a.points, [coach::Point { text: "準確率 92%".into(), source: "RAG 客服系統".into() }]);
+        assert_eq!(a.points, [coach::Point { text: "準確率 92%".into(), source: "RAG 客服系統".into(), made: false }]);
         assert_eq!(a.dropped, 1, "99% is on no card");
         assert!((s.cost - 0.0008).abs() < 1e-9, "{}", s.cost);
         assert!((budget::Book::load(&book).unwrap().spent() - 0.0008).abs() < 1e-9);

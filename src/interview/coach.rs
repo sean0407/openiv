@@ -40,6 +40,8 @@ pub struct Point {
     pub text: String,
     /// The title of the card it comes from.
     pub source: String,
+    /// The person has made it (if the microphone is on).
+    pub made: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -52,6 +54,8 @@ pub struct Answer {
     pub dropped: usize,
     /// From the end of the question's words to the first point.
     pub took: Option<Duration>,
+    /// Seconds into the interview when it first showed.
+    pub from: Option<f64>,
 }
 
 /// What the coach shows, in the interview's log.
@@ -120,7 +124,7 @@ const RECENT: usize = 1500;
 const RULES: &str = "\
 你在一場線上面試中協助求職者。面試官已同意使用 AI。你的輸出是給求職者看一眼的提醒，由求職者用自己的話回答，不是講稿。
 
-你會收到面試官說的話（語音辨識，可能有錯字，英文術語尤其容易聽錯；最新的在最後）。找出面試官最後在問的事，從下面的經歷卡挑出最能回答的事實。
+你會收到面試官說的話（語音辨識，可能有錯字，英文術語尤其容易聽錯；最新的在最後）。有些逐字稿也有求職者的話，用來理解追問，那時每行開頭會標明是誰說的。找出面試官最後在問的事，從下面的經歷卡挑出最能回答的事實。
 
 規則：
 - 只能用經歷卡上寫的事實。不補充、不推測、不換算，數字照抄。
@@ -437,7 +441,7 @@ impl Reading {
                     let card = point.and_then(|(n, _)| cards.get(n.trim().parse::<usize>().ok()?.checked_sub(1)?));
                     match (point, card) {
                         (Some((_, text)), Some(card)) if letters(text) > 0 && holds(text, card) => {
-                            a.points.push(Point { text: clip(text.trim()), source: card.title.trim().into() });
+                            a.points.push(Point { text: clip(text.trim()), source: card.title.trim().into(), made: false });
                         }
                         _ => a.dropped += 1,
                     }
@@ -539,8 +543,13 @@ impl Coach {
         // Until there is something to read, the last answer stays.
         if !r.none && (!r.answer.points.is_empty() || r.answer.nothing || (end == Some(None) && r.answer.dropped > 0)) {
             r.answer.took.get_or_insert(a.since.elapsed());
-            let new = r.answer.clone();
-            self.show(|s| s.answer = Some(new));
+            let mut l = self.log.lock().unwrap();
+            let now = l.since.map_or(0.0, |s| s.elapsed().as_secs_f64());
+            r.answer.from.get_or_insert(now);
+            l.coach.answer = Some(r.answer.clone());
+            l.tick_off();
+            drop(l);
+            (self.wake)();
         }
         let Some(trouble) = end else { return Ok(go_on) };
         self.finish((known || !sent).then_some(()))?;
@@ -604,12 +613,12 @@ fn follow(setup: Setup, cards: Vec<Card>, job: String, log: &Arc<Mutex<Log>>, st
         if stop.load(Ordering::SeqCst) {
             break Ok(());
         }
-        let (text, loud) = {
+        let (text, talk, loud) = {
             let l = log.lock().unwrap();
             if matches!(l.phase, Phase::Stopping | Phase::Ended(_)) {
                 break Ok(());
             }
-            (l.text(), l.loud)
+            (l.text(), l.talk(), l.loud)
         };
         if letters(&text) != letters(&last) {
             changed = Instant::now();
@@ -634,7 +643,7 @@ fn follow(setup: Setup, cards: Vec<Card>, job: String, log: &Arc<Mutex<Log>>, st
             } else {
                 follow_ups += 1;
             }
-            match coach.ask(&last, since) {
+            match coach.ask(&talk, since) {
                 Ok(true) => {}
                 Ok(false) => break Ok(()),
                 Err(e) => break Err(e),

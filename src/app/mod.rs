@@ -2032,7 +2032,10 @@ impl SelfTest {
                         iv.start(crate::interview::Source::File(f.clone().into()));
                         println!("selftest: started without consent={}", iv.running());
                         iv.consent = consent;
-                        iv.start(crate::interview::Source::File(f.into()));
+                        iv.start(match std::env::var_os("REC_INTERVIEW_MIC") {
+                            Some(m) => crate::interview::Source::Both(f.into(), m.into()),
+                            None => crate::interview::Source::File(f.into()),
+                        });
                         println!("selftest: started with consent={}", iv.running());
                     }
                     self.step = 1;

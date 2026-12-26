@@ -59,27 +59,40 @@ pub fn read_file(path: &Path) -> Result<Page> {
     Page::new(&text)
 }
 
+/// The host of a web address, if it is written the plain way: anything else
+/// may mean one thing here and another to curl.
+fn host(url: &str) -> Option<String> {
+    let rest = url.trim().split_once("://").map_or(url.trim(), |r| r.1);
+    let host = rest.split(['/', '?', '#']).next()?;
+    let (host, port) = host.split_once(':').unwrap_or((host, ""));
+    let host = host.trim_end_matches('.').to_lowercase();
+    let plain = !host.is_empty() && host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-')) && port.chars().all(|c| c.is_ascii_digit());
+    plain.then_some(host)
+}
+
 /// LinkedIn doesn't allow software to read profiles, one's own included.
 pub fn is_linkedin(url: &str) -> bool {
-    let rest = url.trim().split_once("://").map_or(url.trim(), |r| r.1);
-    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    let host = host.rsplit('@').next().unwrap_or_default().split(':').next().unwrap_or_default().to_lowercase();
-    ["linkedin.com", "lnkd.in"].iter().any(|d| host == *d || host.ends_with(&format!(".{d}")))
+    host(url).is_some_and(|h| ["linkedin.com", "lnkd.in"].iter().any(|d| h == *d || h.ends_with(&format!(".{d}"))))
+}
+
+/// Only what may be read passes.
+fn allowed(url: &str) -> Result<()> {
+    ensure!((url.starts_with("https://") || url.starts_with("http://")) && host(url).is_some(), "Only web addresses can be read.");
+    ensure!(!is_linkedin(url), "LinkedIn doesn't allow this. Save the profile as a PDF there and choose that file.");
+    Ok(())
 }
 
 /// A public page, once, without any login.
 pub fn read_url(url: &str) -> Result<Page> {
     let url = url.trim();
     let url = if url.contains("://") { url.to_string() } else { format!("https://{url}") };
-    ensure!(url.starts_with("https://") || url.starts_with("http://"), "Only web addresses can be read.");
-    const LINKEDIN: &str = "LinkedIn doesn't allow this. Save the profile as a PDF there and choose that file.";
-    ensure!(!is_linkedin(&url), LINKEDIN);
     let to = Temp::new()?;
     // One step at a time, so that nothing is asked of LinkedIn by a detour.
     let mut at = url;
     for _ in 0..6 {
+        allowed(&at)?;
         let out = Command::new("/usr/bin/curl")
-            .args(["-q", "-sS", "--proto", "=http,https", "--max-time", "20", "--max-filesize", &BYTES.to_string(), "-w", "%{http_code}\n%{content_type}\n%{redirect_url}", "-o"])
+            .args(["-q", "-g", "-sS", "--proto", "=http,https", "--max-time", "20", "--max-filesize", &BYTES.to_string(), "-w", "%{http_code}\n%{content_type}\n%{redirect_url}", "-o"])
             .arg(&to.0)
             .args(["--", &at])
             .stdin(Stdio::null())
@@ -90,7 +103,6 @@ pub fn read_url(url: &str) -> Result<Page> {
         let mut said = said.lines();
         let (status, kind, next) = (said.next().unwrap_or_default(), said.next().unwrap_or_default().to_lowercase(), said.next().unwrap_or_default());
         if status.starts_with('3') && !next.is_empty() {
-            ensure!(!is_linkedin(next), LINKEDIN);
             at = next.into();
             continue;
         }
@@ -98,7 +110,14 @@ pub fn read_url(url: &str) -> Result<Page> {
         let text = if kind.contains("pdf") {
             pdf(&to.0)?
         } else if kind.contains("html") {
-            textutil(&["-stdin", "-stdout", "-convert", "txt", "-format", "html", "-noload"], None, Some(&to.0))?
+            // What it is written in: textutil only looks for a tag in it.
+            let said = kind.split("charset=").nth(1).map(|c| c.trim_matches(['"', ' ', ';']).to_string());
+            let charset = if std::str::from_utf8(&std::fs::read(&to.0)?).is_ok() { Some("utf-8".into()) } else { said };
+            let mut args = vec!["-stdin", "-stdout", "-convert", "txt", "-format", "html", "-noload"];
+            if let Some(c) = &charset {
+                args.extend(["-inputencoding", c]);
+            }
+            textutil(&args, None, Some(&to.0))?
         } else if kind.starts_with("text/") {
             words(&std::fs::read(&to.0)?)?
         } else {
@@ -206,22 +225,27 @@ const MASK: &str = "［已遮］";
 
 /// Takes out e-mail addresses, phone numbers, Taiwan ID numbers, birthdays,
 /// postal addresses and LinkedIn links, as far as they are easy to tell.
+/// Once more, it finds nothing.
 pub fn mask(text: &str) -> (String, usize) {
     let mut n = 0;
+    let mut next = Next::Any;
     let lines: Vec<String> = text
         .lines()
         .map(|l| {
             let c: Vec<char> = l.chars().collect();
+            let mut found = private(&c, &mut next);
+            // What was taken out before stays as it is.
+            found.retain(|(a, b)| !c[*a..*b].iter().collect::<String>().trim().starts_with(MASK));
+            found.sort();
             let mut out = String::new();
             let mut i = 0;
-            let mut found = private(&c);
-            found.sort();
             for (from, to) in found {
                 if from >= i {
                     out.extend(&c[i..from]);
                     out += MASK;
-                    (i, n) = (to, n + 1);
+                    n += 1;
                 }
+                i = i.max(to);
             }
             out.extend(&c[i..]);
             out
@@ -230,65 +254,145 @@ pub fn mask(text: &str) -> (String, usize) {
     (lines.join("\n"), n)
 }
 
-/// From where to where a line is private.
-fn private(c: &[char]) -> Vec<(usize, usize)> {
-    let mut out = vec![];
-    let low: String = c.iter().map(|c| c.to_ascii_lowercase()).collect();
-    // In characters, not bytes.
-    let after = |word: &str| low.find(word).map(|b| low[..b + word.len()].chars().count());
-    for w in ["地址", "住址", "address:", "address："] {
-        if let Some(mut i) = after(w).filter(|i| *i <= 10) {
-            while i < c.len() && matches!(c[i], ':' | '：' | ' ') {
-                i += 1;
-            }
-            // Not "IP address: ..." in the middle of a sentence.
-            if i < c.len() {
-                out.push((i, c.len()));
-            }
+/// What a label or half a link on this line makes of the next one.
+#[derive(Clone, Copy, PartialEq)]
+enum Next {
+    Any,
+    Address,
+    Birthday,
+    Link,
+}
+
+const MONTHS: [&str; 12] = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+
+/// From where to where a date goes that begins soon after `from`.
+fn date(c: &[char], from: usize) -> Option<(usize, usize)> {
+    let word = |i: usize| -> String { c[i..].iter().take_while(|c| c.is_ascii_alphabetic()).map(char::to_ascii_lowercase).collect() };
+    let month = |i: usize| (i == 0 || !c[i - 1].is_ascii_alphabetic()) && MONTHS.iter().any(|m| word(i).starts_with(m));
+    let start = (from..c.len().min(from + 12)).find(|i| c[*i].is_ascii_digit() || month(*i))?;
+    let (mut i, mut to) = (start, start);
+    while i < c.len() {
+        if c[i].is_ascii_digit() || "年月日".contains(c[i]) {
+            i += 1;
+            to = i;
+        } else if month(i) {
+            i += word(i).len();
+            to = i;
+        } else if "/-., ".contains(c[i]) {
+            i += 1;
+        } else {
+            break;
         }
     }
-    for w in ["生日", "出生", "birth"] {
-        if let Some(i) = after(w)
-            && let Some(from) = (i..c.len().min(i + 12)).find(|i| c[*i].is_ascii_digit())
-        {
-            let mut to = from;
-            while to < c.len() && (c[to].is_ascii_digit() || "/-.年月日 ".contains(c[to])) {
-                to += 1;
-            }
-            while to > from && c[to - 1] == ' ' {
-                to -= 1;
-            }
-            out.push((from, to));
+    Some((start, to))
+}
+
+/// From where to where a line is private.
+fn private(line: &[char], next: &mut Next) -> Vec<(usize, usize)> {
+    // Full-width letters and the many dashes in their plain form, one for one.
+    let c: Vec<char> = line
+        .iter()
+        .map(|c| match c {
+            '\u{ff01}'..='\u{ff5e}' => char::from_u32(*c as u32 - 0xfee0).unwrap_or(*c),
+            '\u{2010}'..='\u{2015}' | '\u{2212}' => '-',
+            c => *c,
+        })
+        .collect();
+    let c = &c[..];
+    let mut out = vec![];
+    if c.iter().all(|c| c.is_whitespace()) {
+        return out;
+    }
+    let before = std::mem::replace(next, Next::Any);
+    let first = c.iter().position(|c| !c.is_whitespace()).unwrap_or(0);
+    match before {
+        Next::Address if c.len() < 120 => out.push((first, c.len())),
+        Next::Birthday => out.extend(date(c, first)),
+        Next::Link => {
+            let end = (first..c.len()).find(|i| !(c[*i].is_ascii_alphanumeric() || "-_%/".contains(c[*i]))).unwrap_or(c.len());
+            out.push((first, end));
+        }
+        _ => {}
+    }
+    // Without spaces ("地 址"), and where each letter is.
+    let (small, at): (Vec<char>, Vec<usize>) = c.iter().enumerate().filter(|(_, c)| !c.is_whitespace()).map(|(i, c)| (c.to_ascii_lowercase(), i)).unzip();
+    // Where a label ends, in the line.
+    let after = |word: &str| {
+        let w: Vec<char> = word.chars().collect();
+        small.windows(w.len()).position(|x| x == w).map(|i| (at[i], at[i + w.len() - 1] + 1))
+    };
+    for w in ["地址", "住址", "address"] {
+        let Some((_, mut i)) = after(w).filter(|r| r.0 <= 12) else { continue };
+        // Not a word in a sentence ("地址管理系統", "address space").
+        let colon = c[i..].iter().find(|c| !c.is_whitespace()) == Some(&':');
+        let spaced = w != "address" && c.get(i).is_some_and(|c| c.is_whitespace());
+        while i < c.len() && (c[i] == ':' || c[i].is_whitespace()) {
+            i += 1;
+        }
+        if i == c.len() {
+            *next = Next::Address;
+        } else if colon || spaced {
+            out.push((i, c.len()));
+        }
+    }
+    for w in ["生日", "出生", "birth", "dob"] {
+        let Some((from, i)) = after(w) else { continue };
+        if w == "dob" && (from > 0 && c[from - 1].is_ascii_alphabetic() || c.get(i).is_some_and(|c| c.is_ascii_alphabetic())) {
+            continue;
+        }
+        match date(c, i) {
+            Some(d) => out.push(d),
+            None if c[i..].iter().filter(|c| c.is_alphanumeric()).count() <= 6 && c.len() < 20 => *next = Next::Birthday,
+            None => {}
         }
     }
     let mut from = 0;
     for word in c.split(|c| c.is_whitespace()) {
         let w: String = word.iter().collect::<String>().to_lowercase();
+        let to = from + word.len();
         if w.contains("linkedin.com/") {
-            out.push((from, from + word.len()));
+            out.push((from, to));
+            // Broken over two lines, as LinkedIn's own PDF does.
+            if w.ends_with('-') && c[to..].iter().all(|c| c.is_whitespace()) {
+                *next = Next::Link;
+            }
         }
-        from += word.len() + 1;
+        from = to + 1;
     }
-    let edge = |i: usize| i == 0 || !c[i - 1].is_ascii_alphanumeric();
     for i in 0..c.len() {
         let user = |c: char| c.is_ascii_alphanumeric() || "._%+-".contains(c);
-        if matches!(c[i], '@' | '＠') {
+        if c[i] == '@' {
             let from = (0..i).rev().take_while(|j| user(c[*j])).last().unwrap_or(i);
             let to = (i + 1..c.len()).take_while(|j| user(c[*j])).last().map_or(i, |j| j + 1);
             if from < i && to > i && c[i..to].contains(&'.') {
                 out.push((from, to));
             }
         }
-        if c[i].is_ascii_uppercase() && edge(i) && c.len() >= i + 10 && c[i + 1..i + 10].iter().all(char::is_ascii_digit) && c.get(i + 10).is_none_or(|c| !c.is_ascii_alphanumeric()) {
+        let edge = i == 0 || !c[i - 1].is_ascii_alphanumeric();
+        if !edge {
+            continue;
+        }
+        if c[i].is_ascii_alphabetic() && c.len() >= i + 10 && c[i + 1..i + 10].iter().all(char::is_ascii_digit) && c.get(i + 10).is_none_or(|c| !c.is_ascii_alphanumeric()) {
             out.push((i, i + 10));
         }
+        // Part of a longer number or a date?
+        let inside = i > 0 && (matches!(c[i - 1], '/' | '.' | ',' | '+' | '(') || (c[i - 1] == '-' && i > 1 && c[i - 2].is_ascii_digit()));
+        if inside {
+            continue;
+        }
+        // 415-555-2671, 415.555.2671
+        let shape: String = c[i..].iter().take(13).map(|c| if c.is_ascii_digit() { '9' } else { *c }).collect();
+        if (shape.starts_with("999-999-9999") || shape.starts_with("999.999.9999")) && !shape.ends_with("99999") {
+            out.push((i, i + 12));
+        }
         let begins = c[i] == '+' || c[i] == '0' || (c[i] == '(' && c.get(i + 1).is_some_and(|c| *c == '0' || *c == '+'));
-        if begins && edge(i) && (i == 0 || !matches!(c[i - 1], '/' | '-' | '.' | ',' | '+' | '(')) {
+        if begins {
+            let mobile = c[i] == '+' || c[i..].starts_with(&['0', '9']);
             let (mut digits, mut gap, mut to) = (0, 0, i);
             for (j, x) in c.iter().enumerate().skip(i) {
                 if x.is_ascii_digit() {
                     (digits, gap, to) = (digits + 1, 0, j + 1);
-                } else if " -()".contains(*x) && gap < 2 {
+                } else if (" -()".contains(*x) || (*x == '.' && digits >= 3)) && gap < if mobile { 3 } else { 2 } {
                     gap += 1;
                 } else if j > i {
                     break;
@@ -481,7 +585,7 @@ impl Reading {
         } else if let Some(p) = line.strip_prefix(['-', '•']) {
             let (point, quote) = p.split_once("||").map_or((p.trim(), ""), |(p, q)| (p.trim(), q.trim()));
             let words = Card { points: quote.into(), ..Card::default() };
-            if letters(point) > 0 && letters(quote) >= 4 && self.letters.contains(&bare(quote)) && holds(point, &words) && d.quotes.len() < 6 {
+            if letters(point) > 0 && letters(quote) >= 4 && self.letters.contains(&bare(quote)) && holds(point, &words) && holds(quote, &self.source) && d.quotes.len() < 6 {
                 if !d.card.points.is_empty() {
                     d.card.points.push('\n');
                 }
@@ -568,9 +672,51 @@ mod tests {
     }
 
     #[test]
+    fn private_details_are_found_however_they_are_written() {
+        for (text, gone) in [
+            ("地址：台北市信義路 1 號", "信義路"),
+            ("地 址： 台北市信義路 1 號", "信義路"),
+            ("地址\n台北市信義路 1 號\n經歷", "信義路"),
+            ("生日\n1990/01/02", "1990"),
+            ("出生年月日\n\n1990 年 1 月 2 日", "1990"),
+            ("DOB: 1990.01.02", "1990"),
+            ("Birthday: January 2, 1990", "1990"),
+            ("0912.345.678", "345"),
+            ("0912 - 345 - 678", "345"),
+            ("電話-0912345678", "345"),
+            ("手機：０９１２３４５６７８", "３４５"),
+            ("0912–345–678", "345"),
+            ("415-555-2671", "555"),
+            ("身分證 a123456789", "3456"),
+            ("0912345678@gmail.com", "gmail"),
+            ("www.linkedin.com/in/ming-example-\nabc123 (LinkedIn)", "abc123"),
+        ] {
+            let (out, n) = mask(text);
+            assert!(!out.contains(gone) && n == text.matches("linkedin").count() + 1, "{text}: {out} {n}");
+            assert_eq!(mask(&out), (out.clone(), 0), "once is enough: {text}");
+        }
+        assert!(mask("地址\n台北市\n經歷").0.ends_with("經歷"));
+        for kept in ["地址管理系統", "address space layout", "01.2019 - 03.2023", "01.02.2019 - 03.04.2020", "01-2019 - 03-2023", "2019-03-01 2020-04-05", "version 1.2.3", "2015 出生率分析", "Adobe Photoshop", "10.120.300.4000"] {
+            assert_eq!(mask(kept), (kept.into(), 0));
+        }
+    }
+
+    #[test]
+    fn a_quote_cut_out_of_a_number_doesnt_count() {
+        let mut r = Reading::new("處理時間縮短 1.5 萬秒，服務 120 人的團隊");
+        r.add("T: 甲\n- 縮短 15 萬秒 || 縮短 15 萬秒\n- 服務 20 人 || 20 人的團隊\n- 服務 120 人 || 服務 120 人的團隊\n");
+        r.end(true);
+        assert_eq!((r.drafts[0].card.points.as_str(), r.dropped), ("服務 120 人", 2));
+    }
+
+    #[test]
     fn linkedin_is_left_alone() {
-        for l in ["https://www.linkedin.com/in/x", "linkedin.com/in/x", "http://tw.linkedin.com?x", "https://lnkd.in/abc", "https://me@LinkedIn.com:443/in"] {
-            assert!(is_linkedin(l) && read_url(l).is_err(), "{l}");
+        for l in ["https://www.linkedin.com/in/x", "linkedin.com/in/x", "http://tw.linkedin.com?x", "https://lnkd.in/abc", "https://LinkedIn.com:443/in", "https://www.linkedin.com./in/x"] {
+            assert!(is_linkedin(l) && allowed(&format!("https://{}", l.split("://").last().unwrap())).is_err(), "{l}");
+        }
+        // Curl would make LinkedIn of these.
+        for l in ["https://me@linkedin.com/in", "https:///www.linkedin.com", "https://%6cinkedin.com", "https://{www.linkedin.com}", "https://www。linkedin。com/"] {
+            assert!(allowed(l).is_err(), "{l}");
         }
         for l in ["https://example.com/linkedin.com", "https://notlinkedin.com", "https://linkedin.com.example.org"] {
             assert!(!is_linkedin(l), "{l}");
@@ -599,6 +745,11 @@ mod tests {
         let html = format!("<html><head><meta charset=utf-8><script>var secret=1</script></head><body><h1>關於我</h1><p>{}</p></body></html>", CV.replace('\n', ""));
         let p = read_url(&page("200 OK\r\ncontent-type: text/html", &html)).unwrap();
         assert!(p.text.contains("關於我") && p.text.contains("3 萬篇") && !p.text.contains("secret"), "{}", p.text);
+        // Its encoding only in the header, or nowhere.
+        for kind in ["text/html; charset=UTF-8", "text/html"] {
+            let p = read_url(&page(&format!("200 OK\r\ncontent-type: {kind}"), &html.replace("<meta charset=utf-8>", ""))).unwrap();
+            assert!(p.text.contains("關於我"), "{kind}: {}", p.text);
+        }
         let p = read_url(&page(&format!("302 Found\r\nlocation: {}", page("200 OK\r\ncontent-type: text/plain; charset=utf-8", CV)), "")).unwrap();
         assert!(p.text.contains("架構師"));
         for (head, body, says) in [

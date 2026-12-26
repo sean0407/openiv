@@ -84,7 +84,7 @@ fn pieces(normal: &str) -> Vec<String> {
 }
 
 /// The letters to insert, remove or change to get from `a` to `b`.
-fn distance(a: &str, b: &str) -> usize {
+pub(super) fn distance(a: &str, b: &str) -> usize {
     let b: Vec<char> = b.chars().collect();
     let mut row: Vec<usize> = (0..=b.len()).collect();
     for (i, x) in a.chars().enumerate() {
@@ -95,6 +95,30 @@ fn distance(a: &str, b: &str) -> usize {
         }
     }
     row[b.len()]
+}
+
+/// How much of `what` is in `text`, from 0 to 1: words, numbers and pairs of
+/// Chinese characters.
+fn share(text: &str, what: &str) -> f32 {
+    let bits = |s: &str| -> Vec<String> {
+        let p = pieces(&normal(s));
+        let mut out: Vec<String> = p.iter().filter(|p| p.chars().all(latin)).cloned().collect();
+        out.extend(p.windows(2).filter(|w| w.iter().all(|p| !p.chars().all(latin))).map(|w| w.concat()));
+        out
+    };
+    let have: std::collections::HashSet<String> = bits(text).into_iter().collect();
+    let want = bits(what);
+    if want.len() < 2 { 0.0 } else { want.iter().filter(|w| have.contains(*w)).count() as f32 / want.len() as f32 }
+}
+
+/// Whether someone who said `text` has made this point.
+pub fn made(text: &str, point: &str) -> bool {
+    share(text, point) >= 0.5
+}
+
+/// Whether `text` is `other` heard once more.
+pub fn same(text: &str, other: &str) -> bool {
+    share(other, text) >= 0.6
 }
 
 /// The place after the last mention of `cue` in `text`, both in pieces. Long
@@ -249,6 +273,14 @@ mod tests {
         let c = [Card { title: "幻覺".into(), ..Default::default() }];
         assert_eq!(best(&c, "幻覺"), None);
         assert_eq!(Card { points: "1\n2\n \n3\n4".into(), ..Default::default() }.shown_points(), ["1", "2", "3"]);
+    }
+
+    #[test]
+    fn a_point_counts_as_made_once_most_of_it_was_said() {
+        assert!(made("我們先對齊目標然後再談怎麼做", "先對齊目標，再談作法"));
+        assert!(made("the error rate went from 12% down to 3%", "Error rate from 12% to 3%"));
+        assert!(!made("我們有一個知識庫", "錯誤率由 12% 降到 3%"));
+        assert!(!made("", "做") && !made("做", "做"), "too little to tell");
     }
 
     #[test]

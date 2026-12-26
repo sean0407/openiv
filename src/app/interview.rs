@@ -18,7 +18,10 @@ use crate::interview::cards::{self, Card};
 use crate::interview::claude::KEY;
 use crate::interview::coach::{Ai, Shown};
 use crate::interview::import::{self, Organizer, Page};
-use crate::interview::{Consent, Interview, Lang, Log, Phase, Plan, Source};
+use crate::interview::prefs::Prefs;
+use crate::interview::{Consent, Interview, Lang, Log, Phase, Plan, Source, Who};
+use crate::settings::Settings;
+use crate::tcc::{self, Status};
 
 const ORANGE: Color32 = Color32::from_rgb(0xff, 0x95, 0x00);
 const GREEN: Color32 = Color32::from_rgb(0x28, 0xa7, 0x45);
@@ -40,6 +43,7 @@ pub struct State {
     live: Option<Interview>,
     /// What they speak; stays for the next interview.
     pub lang: Lang,
+    prefs: Prefs,
     /// The card whose Remove was clicked once.
     removing: Option<usize>,
     /// The month's limit and costs, as read when the window last showed them
@@ -54,6 +58,8 @@ pub struct State {
     job: String,
     job_unsaved: bool,
     import: Option<Importing>,
+    /// Back was clicked once while there were drafts.
+    leaving: bool,
 }
 
 /// Where the text goes.
@@ -83,6 +89,11 @@ impl Importing {
         Importing { to, address: String::new(), text: String::new(), reading: None, masked: None, cut: false, problem: None, drafts: None, done: HashMap::new() }
     }
 
+    /// Drafts that were neither added nor left out, or are still to come.
+    fn undecided(&self) -> bool {
+        self.drafts.as_ref().map(Organizer::found).is_some_and(|f| f.state == import::State::Working || f.drafts.len() > self.done.len())
+    }
+
     /// Reading may take a while: not on the window's thread.
     fn read(&mut self, how: impl FnOnce() -> anyhow::Result<Page> + Send + 'static) {
         let (tx, rx) = channel();
@@ -110,6 +121,11 @@ impl State {
             Ok(c) => (c, None),
             Err(e) => (vec![], Some(format!("{e:#}"))),
         };
+        let (job, problem) = match cards::load_job(&cards::job_path()) {
+            Ok(j) => (j, problem),
+            Err(e) => (String::new(), problem.or(Some(format!("{e:#}")))),
+        };
+        let prefs = Prefs::load(&Prefs::path());
         State {
             consent: Consent::default(),
             cards,
@@ -117,16 +133,18 @@ impl State {
             locked: problem.is_some(),
             problem,
             live: None,
-            lang: Lang::default(),
+            lang: prefs.lang,
+            prefs,
             removing: None,
             book: None,
             has_key: false,
             key: String::new(),
             key_problem: None,
             removing_key: false,
-            job: cards::load_job(&cards::job_path()).unwrap_or_default(),
+            job,
             job_unsaved: false,
             import: None,
+            leaving: false,
         }
     }
 
@@ -138,6 +156,18 @@ impl State {
     /// An interview runs or its text is still there: an update must wait.
     pub fn open(&self) -> bool {
         self.live.is_some()
+    }
+
+    /// The microphone to listen to, if it is wanted: the one for recordings.
+    fn mic(&self, source: &Source) -> Option<Option<String>> {
+        match source {
+            Source::System if self.prefs.mic && tcc::mic_status() == Status::Granted => {
+                let s = Settings::load();
+                Some(s.mic.as_deref().and_then(|m| crate::camera::pick_mic(m, s.mic_name.as_deref()).id))
+            }
+            Source::Both(..) => Some(None),
+            _ => None,
+        }
     }
 
     fn save(&mut self) {
@@ -161,7 +191,8 @@ impl State {
             return;
         }
         if let Some(agreed) = self.consent.agreed() {
-            self.live = Some(Interview::start(agreed, source, Plan { cards: self.cards.clone(), job: self.job.clone(), lang: self.lang }, Arc::new(super::wake)));
+            let mic = self.mic(&source);
+            self.live = Some(Interview::start(agreed, source, Plan { cards: self.cards.clone(), job: self.job.clone(), lang: self.lang, mic }, Arc::new(super::wake)));
         }
     }
 
@@ -173,7 +204,8 @@ impl State {
             // It waits for the transcriber to end.
             std::thread::spawn(move || drop(l));
         }
-        self.import = None;
+        // Drafts were paid for: they are still there next time.
+        self.import = self.import.take().filter(|i| i.drafts.is_some());
         self.again();
     }
 
@@ -239,9 +271,16 @@ pub fn window(ui: &mut Ui, st: &mut State) {
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| match log.as_ref().map(|l| &l.phase) {
                     None if st.import.is_some() => {
-                        if ui.button(t("Back")).clicked() {
-                            st.import = None;
+                        let left = st.import.as_ref().is_some_and(Importing::undecided);
+                        let sure = st.leaving && left;
+                        let b = ui.button(if sure { RichText::new(t("Discard the drafts?")).color(ORANGE) } else { t("Back").into() });
+                        if b.clicked() && (sure || !left) {
+                            (st.import, st.leaving) = (None, false);
                             st.refresh();
+                        } else if b.clicked() {
+                            st.leaving = true;
+                        } else if b.clicked_elsewhere() {
+                            st.leaving = false;
                         }
                     }
                     None => {}
@@ -356,8 +395,28 @@ fn prepare(ui: &mut Ui, st: &mut State) {
         }
         heading(ui, "What do they speak?");
         w::card(ui, |ui| {
-            w::segmented(ui, &mut st.lang, &LANGS);
+            if w::segmented(ui, &mut st.lang, &LANGS) && !st.locked {
+                st.prefs.lang = st.lang;
+                st.prefs.save(&Prefs::path());
+            }
             w::hint(ui, "Chinese also hears English words in between. For whole English sentences choose English. You can change it while they talk.");
+        });
+        heading(ui, "My own words");
+        w::card(ui, |ui| {
+            let mut on = st.prefs.mic;
+            if w::row(ui, "Turn my microphone into text too", |ui| w::switch(ui, &mut on, true)).changed() {
+                st.prefs.mic = on;
+                if !st.locked {
+                    st.prefs.save(&Prefs::path());
+                }
+                if on {
+                    tcc::request_all(false, true, false, Duration::ZERO);
+                }
+            }
+            w::hint(ui, "Ticks off the points you've made. Works without headphones: what your loudspeakers play is left out.");
+            if st.prefs.mic && matches!(tcc::mic_status(), Status::Denied | Status::Restricted) {
+                ui.add(Label::new(RichText::new(t("OpenIV may not use the microphone. Allow it in System Settings > Privacy & Security > Microphone.")).size(SECONDARY + 1.0).color(ORANGE)).wrap());
+            }
         });
         heading(ui, "Claude");
         claude(ui, st);
@@ -623,8 +682,8 @@ fn drafts(ui: &mut Ui, st: &mut State, i: &mut Importing, over: &mut bool) {
     if f.state != import::State::Working {
         ui.add_space(8.0);
         ui.horizontal(|ui| {
-            if ui.button(t("Back to the Text")).clicked() {
-                i.drafts = None;
+            if (open == 0 || f.drafts.is_empty()) && ui.button(t("Back to the Text")).clicked() {
+                (i.drafts, i.done) = (None, HashMap::new());
             }
             if open == 0 && ui.button(t("Done")).clicked() {
                 *over = true;
@@ -657,6 +716,7 @@ fn running(ui: &mut Ui, st: &mut State, log: &Log) {
                     let text = match log.want != log.lang {
                         true if log.fetching => "Downloading the language…",
                         true => "Changing the language…",
+                        false if log.mine.on => "The conversation",
                         false => "What they say",
                     };
                     ui.add(Label::new(RichText::new(t(text)).font(theme::semibold(SECONDARY)).color(p.secondary)).truncate());
@@ -666,12 +726,27 @@ fn running(ui: &mut Ui, st: &mut State, log: &Log) {
             if let Some(e) = &log.lang_problem {
                 ui.add(Label::new(RichText::new(tf("The language stays as it was: {}", &[&t(e)])).size(SECONDARY).color(ORANGE)).truncate()).on_hover_text(t(e));
             }
+            if let Some(e) = &log.mine.problem {
+                ui.add(Label::new(RichText::new(tf("Your microphone isn't heard: {}", &[&t(e)])).size(SECONDARY).color(ORANGE)).truncate()).on_hover_text(t(e));
+            }
             ScrollArea::vertical().auto_shrink(false).stick_to_bottom(true).show(ui, |ui| {
+                let say = |ui: &mut Ui, who: Who, text: &str, settled: bool| {
+                    let mut job = egui::text::LayoutJob::default();
+                    let color = if settled { p.text } else { p.secondary };
+                    if log.mine.on {
+                        let (name, c) = if who == Who::Me { ("Me", theme::accent()) } else { ("Them", p.secondary) };
+                        job.append(&format!("{}  ", t(name)), 0.0, egui::TextFormat { font_id: theme::semibold(SECONDARY), color: c, ..Default::default() });
+                    }
+                    job.append(text, 0.0, egui::TextFormat { font_id: egui::FontId::proportional(BODY), color, ..Default::default() });
+                    ui.add(Label::new(job).wrap());
+                };
                 for l in &log.lines {
-                    ui.add(Label::new(RichText::new(&l.text).size(BODY)).wrap());
+                    say(ui, l.who, &l.text, true);
                 }
-                if !log.partial.is_empty() {
-                    ui.add(Label::new(RichText::new(&log.partial).size(BODY).color(p.secondary)).wrap());
+                for (who, text) in [(Who::Them, &log.partial), (Who::Me, &log.mine.partial)] {
+                    if !text.is_empty() {
+                        say(ui, who, text, false);
+                    }
                 }
                 if log.lines.is_empty() && log.partial.is_empty() {
                     let quiet = log.since.is_some_and(|s| s.elapsed() > QUIET) && !log.heard_sound;
@@ -804,8 +879,8 @@ fn ai(ui: &mut Ui, c: &Shown) {
             ui.add_space(4.0);
         }
         for point in &a.points {
-            bullet(ui, |ui| {
-                ui.add(Label::new(RichText::new(&point.text).size(17.0).color(p.text)).wrap());
+            tick(ui, point.made, |ui| {
+                ui.add(Label::new(RichText::new(&point.text).size(17.0).color(if point.made { p.secondary } else { p.text })).wrap());
                 ui.add(Label::new(RichText::new(tf("From: {}", &[&point.source])).size(SECONDARY).color(p.secondary)).truncate());
             });
         }
@@ -818,9 +893,19 @@ fn ai(ui: &mut Ui, c: &Shown) {
 }
 
 fn bullet(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    tick(ui, false, add);
+}
+
+/// A bullet, or a tick once the point is made.
+fn tick(ui: &mut Ui, made: bool, add: impl FnOnce(&mut Ui)) {
     ui.horizontal_top(|ui| {
         let (r, _) = ui.allocate_exact_size(vec2(14.0, 24.0), Sense::hover());
-        ui.painter().rect_filled(egui::Rect::from_center_size(r.center(), vec2(6.0, 6.0)), CornerRadius::same(3), theme::accent());
+        let c = r.center();
+        if made {
+            ui.painter().add(egui::Shape::line(vec![c + vec2(-5.0, 0.0), c + vec2(-1.5, 4.0), c + vec2(5.0, -4.5)], egui::Stroke::new(2.0, GREEN)));
+        } else {
+            ui.painter().rect_filled(egui::Rect::from_center_size(c, vec2(6.0, 6.0)), CornerRadius::same(3), theme::accent());
+        }
         ui.vertical(add);
     });
     ui.add_space(4.0);
