@@ -14,6 +14,9 @@ pub struct Card {
     pub keywords: String,
     /// What to say, a point a line.
     pub points: String,
+    /// What an import found missing: a reminder for the person, never sent.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub missing: Vec<String>,
 }
 
 /// Points shown of a card: more can't be read while talking.
@@ -154,6 +157,26 @@ pub fn path() -> PathBuf {
     crate::settings::Settings::path().with_file_name("cards.json")
 }
 
+/// What the job asks for.
+pub fn job_path() -> PathBuf {
+    crate::settings::Settings::path().with_file_name("job.json")
+}
+
+/// Letters of it that count.
+pub const JOB_ROOM: usize = 6000;
+
+pub fn load_job(path: &Path) -> Result<String> {
+    match std::fs::read_to_string(path) {
+        Ok(t) => serde_json::from_str(&t).with_context(|| path.display().to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(e).with_context(|| path.display().to_string()),
+    }
+}
+
+pub fn save_job(path: &Path, job: &str) -> Result<()> {
+    super::budget::write_private(path, serde_json::to_string(job)?.as_bytes())
+}
+
 /// The saved cards; none if there is no file. A file that can't be read is an
 /// error, so it isn't replaced by an empty one.
 pub fn load(path: &Path) -> Result<Vec<Card>> {
@@ -175,7 +198,7 @@ mod tests {
     use super::*;
 
     fn card(title: &str, keywords: &str) -> Card {
-        Card { title: title.into(), keywords: keywords.into(), points: "做了什麼\n\n結果".into() }
+        Card { title: title.into(), keywords: keywords.into(), points: "做了什麼\n\n結果".into(), ..Default::default() }
     }
 
     fn cards() -> Vec<Card> {

@@ -2024,6 +2024,9 @@ impl SelfTest {
                     if std::env::var("REC_INTERVIEW_LANG").as_deref() == Ok("en") {
                         iv.lang = crate::interview::Lang::English;
                     }
+                    if let Some(f) = std::env::var_os("REC_INTERVIEW_IMPORT") {
+                        iv.import_for_test(f.into());
+                    }
                     if let Some(f) = std::env::var_os("REC_INTERVIEW_FILE") {
                         let consent = crate::interview::Consent { told: true, transcript: true, suggestions: true, cloud: crate::interview::coach::stand_in().is_some() };
                         iv.start(crate::interview::Source::File(f.clone().into()));

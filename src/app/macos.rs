@@ -179,3 +179,10 @@ pub fn open_folder(dir: &std::path::Path) {
     let url = objc2_foundation::NSURL::fileURLWithPath(&crate::util::ns(&dir.to_string_lossy()));
     objc2_app_kit::NSWorkspace::sharedWorkspace().openURL(&url);
 }
+
+/// Open a web page in the browser.
+pub fn open_url(url: &str) {
+    if let Some(url) = objc2_foundation::NSURL::URLWithString(&crate::util::ns(url)).filter(|_| url.starts_with("https://") || url.starts_with("http://")) {
+        objc2_app_kit::NSWorkspace::sharedWorkspace().openURL(&url);
+    }
+}

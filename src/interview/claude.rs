@@ -95,13 +95,14 @@ pub struct Client {
 }
 
 impl Client {
-    pub fn new(url: &str, key: String) -> Result<Client> {
+    /// `patience`: how long a whole answer may take.
+    pub fn new(url: &str, key: String, patience: Duration) -> Result<Client> {
         let url = NSURL::URLWithString(&NSString::from_str(url)).context("not an address")?;
         let calls = Calls::default();
         let conf = NSURLSessionConfiguration::ephemeralSessionConfiguration();
-        // A ping comes at least every 30 s; an answer this late is no help.
-        conf.setTimeoutIntervalForRequest(15.0);
-        conf.setTimeoutIntervalForResource(30.0);
+        // Without anything at all for half of it, nothing more will come.
+        conf.setTimeoutIntervalForRequest((patience.as_secs_f64() / 2.0).min(60.0));
+        conf.setTimeoutIntervalForResource(patience.as_secs_f64());
         conf.setURLCache(None);
         conf.setHTTPCookieStorage(None);
         let d = Delegate::alloc().set_ivars(Ivars { calls: calls.clone() });

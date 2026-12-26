@@ -8,7 +8,9 @@ pub mod budget;
 pub mod cards;
 pub mod claude;
 pub mod coach;
+pub mod import;
 pub mod listen;
+pub mod once;
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::fd::AsRawFd;
@@ -77,6 +79,15 @@ impl Lang {
             Lang::English => "en-US",
         }
     }
+}
+
+/// What an interview goes by.
+#[derive(Clone, Debug, Default)]
+pub struct Plan {
+    pub cards: Vec<Card>,
+    /// What the job asks for, if the person put it in.
+    pub job: String,
+    pub lang: Lang,
 }
 
 /// Where the sound comes from.
@@ -330,19 +341,19 @@ pub struct Interview {
 impl Interview {
     /// Start listening; `wake` is called whenever the log changes. It returns
     /// at once: `Phase` tells how it goes.
-    pub fn start(agreed: Agreed, source: Source, cards: Vec<Card>, lang: Lang, wake: Wake) -> Interview {
-        Interview::with(transcriber(), coach::Setup::real(), agreed, source, cards, lang, wake)
+    pub fn start(agreed: Agreed, source: Source, plan: Plan, wake: Wake) -> Interview {
+        Interview::with(transcriber(), coach::Setup::real(), agreed, source, plan, wake)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn with(helper: Result<PathBuf>, setup: coach::Setup, agreed: Agreed, source: Source, cards: Vec<Card>, lang: Lang, wake: Wake) -> Interview {
+    fn with(helper: Result<PathBuf>, setup: coach::Setup, agreed: Agreed, source: Source, plan: Plan, wake: Wake) -> Interview {
+        let Plan { cards, job, lang } = plan;
         let log = Arc::new(Mutex::new(Log { lang, want: lang, ..Log::default() }));
         let stop = Arc::new(AtomicBool::new(false));
         // By itself: it may wait for the network, or for the person to let it
         // read the key, and the interview doesn't.
         let coach = agreed.cloud().then(|| {
             let (cards, log, stop, wake) = (cards.clone(), log.clone(), stop.clone(), wake.clone());
-            std::thread::spawn(move || coach::run(setup, cards, log, stop, wake))
+            std::thread::spawn(move || coach::run(setup, cards, job, log, stop, wake))
         });
         let cards = agreed.suggestions().then_some(cards);
         let worker = std::thread::spawn({
@@ -692,7 +703,7 @@ fn read_file(path: &std::path::Path) -> Result<Vec<f32>> {
 /// what comes out, and when.
 pub fn check(file: PathBuf, cards: Vec<Card>, lang: Lang, switch: Option<f64>, cloud: bool) -> Result<()> {
     let agreed = Consent { told: true, transcript: true, suggestions: true, cloud }.agreed().unwrap();
-    let mut iv = Interview::start(agreed, Source::File(file), cards, lang, Arc::new(|| {}));
+    let mut iv = Interview::start(agreed, Source::File(file), Plan { cards, job: cards::load_job(&cards::job_path()).unwrap_or_default(), lang }, Arc::new(|| {}));
     let mut switch = switch;
     let mut now = lang;
     let mut last = None;
@@ -747,7 +758,7 @@ mod tests {
     use super::*;
 
     fn card() -> Card {
-        Card { title: "RAG 客服系統".into(), keywords: "幻覺".into(), points: "準確率 92%".into() }
+        Card { title: "RAG 客服系統".into(), keywords: "幻覺".into(), points: "準確率 92%".into(), ..Card::default() }
     }
 
     #[test]
@@ -898,7 +909,7 @@ mod tests {
         std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
         let agreed = consent.agreed().unwrap();
-        let iv = Interview::with(Ok(path.clone()), setup, agreed, Source::Silence, vec![card()], Lang::Chinese, Arc::new(|| {}));
+        let iv = Interview::with(Ok(path.clone()), setup, agreed, Source::Silence, Plan { cards: vec![card()], ..Plan::default() }, Arc::new(|| {}));
         let t = Instant::now();
         while iv.log().since.is_none() && !iv.is_over() && t.elapsed() < Duration::from_secs(5) {
             std::thread::sleep(Duration::from_millis(5));
@@ -1086,7 +1097,7 @@ mod tests {
     #[ignore = "speaks aloud; needs the screen recording permission"]
     fn it_hears_what_the_mac_plays() {
         let agreed = Consent { told: true, transcript: true, suggestions: true, cloud: false }.agreed().unwrap();
-        let iv = Interview::start(agreed, Source::System, vec![card()], Lang::Chinese, Arc::new(|| {}));
+        let iv = Interview::start(agreed, Source::System, Plan { cards: vec![card()], ..Plan::default() }, Arc::new(|| {}));
         let until = |what: &dyn Fn(&Log) -> bool, secs| {
             let t = Instant::now();
             while !what(&iv.log()) && t.elapsed() < Duration::from_secs(secs) {
@@ -1120,9 +1131,9 @@ mod tests {
             }
             iv.log().phase.clone()
         };
-        let iv = Interview::start(agreed, Source::File("/etc/hosts".into()), vec![], Lang::Chinese, Arc::new(|| {}));
+        let iv = Interview::start(agreed, Source::File("/etc/hosts".into()), Plan::default(), Arc::new(|| {}));
         assert!(matches!(wait(&iv), Phase::Ended(Some(_))));
-        let iv = Interview::start(agreed, Source::File("/System/Library/Sounds/Glass.aiff".into()), vec![], Lang::Chinese, Arc::new(|| {}));
+        let iv = Interview::start(agreed, Source::File("/System/Library/Sounds/Glass.aiff".into()), Plan::default(), Arc::new(|| {}));
         iv.stop();
         assert_eq!(wait(&iv), Phase::Ended(None));
     }

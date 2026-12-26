@@ -84,6 +84,14 @@ enum Cmd {
         #[arg(long)]
         claude: bool,
     },
+    /// Read a resume or a public page as the import does, and print it (self-test).
+    #[command(hide = true)]
+    ImportCheck {
+        from: String,
+        /// Have Claude make cards of it too, which costs money.
+        #[arg(long)]
+        claude: bool,
+    },
     /// Pause the running recording (resume with `openiv resume`).
     Pause,
     /// Resume a paused recording.
@@ -723,6 +731,7 @@ fn main() {
         Cmd::InterviewCheck { file, cards, locale, switch, claude } => {
             interview::cards::load(&cards.unwrap_or_else(interview::cards::path)).and_then(|c| interview::check(file, c, locale, switch, claude))
         }
+        Cmd::ImportCheck { from, claude } => interview::import::check(&from, claude),
         Cmd::Pause => record::signal_running(libc::SIGUSR1),
         Cmd::Resume => record::signal_running(libc::SIGUSR2),
         Cmd::SaveReplay => record::signal_running(libc::SIGINFO),

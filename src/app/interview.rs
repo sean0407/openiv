@@ -2,7 +2,9 @@
 //! card that fits and the words while it runs. An ordinary window: whoever
 //! sees the screen sees it too.
 
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::mpsc::{Receiver, channel};
 use std::time::Duration;
 
 use egui::{Align, Button, Color32, CornerRadius, Label, Layout, Margin, RichText, ScrollArea, Sense, TextEdit, Ui, vec2};
@@ -15,7 +17,8 @@ use crate::interview::budget::{Book, Model};
 use crate::interview::cards::{self, Card};
 use crate::interview::claude::KEY;
 use crate::interview::coach::{Ai, Shown};
-use crate::interview::{Consent, Interview, Lang, Log, Phase, Source};
+use crate::interview::import::{self, Organizer, Page};
+use crate::interview::{Consent, Interview, Lang, Log, Phase, Plan, Source};
 
 const ORANGE: Color32 = Color32::from_rgb(0xff, 0x95, 0x00);
 const GREEN: Color32 = Color32::from_rgb(0x28, 0xa7, 0x45);
@@ -47,6 +50,58 @@ pub struct State {
     key: String,
     key_problem: Option<String>,
     removing_key: bool,
+    /// What the job asks for.
+    job: String,
+    job_unsaved: bool,
+    import: Option<Importing>,
+}
+
+/// Where the text goes.
+#[derive(Clone, Copy, PartialEq)]
+enum Into {
+    Cards,
+    Job,
+}
+
+/// A resume, profile or job on its way in.
+struct Importing {
+    to: Into,
+    address: String,
+    text: String,
+    reading: Option<Receiver<anyhow::Result<Page>>>,
+    /// Things taken out of the text; Some once there is a text to look over.
+    masked: Option<usize>,
+    cut: bool,
+    problem: Option<String>,
+    /// Claude at work, and what the person did with each draft.
+    drafts: Option<Organizer>,
+    done: HashMap<usize, bool>,
+}
+
+impl Importing {
+    fn new(to: Into) -> Importing {
+        Importing { to, address: String::new(), text: String::new(), reading: None, masked: None, cut: false, problem: None, drafts: None, done: HashMap::new() }
+    }
+
+    /// Reading may take a while: not on the window's thread.
+    fn read(&mut self, how: impl FnOnce() -> anyhow::Result<Page> + Send + 'static) {
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(objc2::rc::autoreleasepool(|_| how()));
+            super::wake();
+        });
+        (self.reading, self.problem) = (Some(rx), None);
+    }
+
+    fn poll(&mut self) {
+        let Some(r) = self.reading.as_ref().and_then(|r| r.try_recv().ok()) else { return };
+        self.reading = None;
+        match r {
+            Ok(p) => (self.text, self.masked, self.cut) = (p.text, Some(p.masked), p.cut),
+            // The first words say what to do; the rest is for programmers.
+            Err(e) => self.problem = Some(e.to_string()),
+        }
+    }
 }
 
 impl State {
@@ -69,6 +124,9 @@ impl State {
             key: String::new(),
             key_problem: None,
             removing_key: false,
+            job: cards::load_job(&cards::job_path()).unwrap_or_default(),
+            job_unsaved: false,
+            import: None,
         }
     }
 
@@ -89,6 +147,12 @@ impl State {
                 Err(e) => self.problem = Some(format!("{e:#}")),
             }
         }
+        if self.job_unsaved && !self.locked {
+            match cards::save_job(&cards::job_path(), &self.job) {
+                Ok(()) => self.job_unsaved = false,
+                Err(e) => self.problem = Some(format!("{e:#}")),
+            }
+        }
     }
 
     pub fn start(&mut self, source: Source) {
@@ -97,7 +161,7 @@ impl State {
             return;
         }
         if let Some(agreed) = self.consent.agreed() {
-            self.live = Some(Interview::start(agreed, source, self.cards.clone(), self.lang, Arc::new(super::wake)));
+            self.live = Some(Interview::start(agreed, source, Plan { cards: self.cards.clone(), job: self.job.clone(), lang: self.lang }, Arc::new(super::wake)));
         }
     }
 
@@ -109,6 +173,7 @@ impl State {
             // It waits for the transcriber to end.
             std::thread::spawn(move || drop(l));
         }
+        self.import = None;
         self.again();
     }
 
@@ -142,6 +207,21 @@ impl State {
         self.locked = true;
         self.cards = cards;
     }
+
+    /// The import page with this file read; with Claude's stand-in, its drafts.
+    pub fn import_for_test(&mut self, file: std::path::PathBuf) {
+        let mut i = Importing::new(Into::Cards);
+        match import::read_file(&file) {
+            Ok(p) => {
+                if crate::interview::coach::stand_in().is_some() {
+                    i.drafts = Some(Organizer::start(p.text.clone(), Arc::new(super::wake)));
+                }
+                (i.text, i.masked, i.cut) = (p.text, Some(p.masked), p.cut);
+            }
+            Err(e) => i.problem = Some(e.to_string()),
+        }
+        self.import = Some(i);
+    }
 }
 
 pub fn window(ui: &mut Ui, st: &mut State) {
@@ -158,6 +238,12 @@ pub fn window(ui: &mut Ui, st: &mut State) {
                     status(ui, log);
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| match log.as_ref().map(|l| &l.phase) {
+                    None if st.import.is_some() => {
+                        if ui.button(t("Back")).clicked() {
+                            st.import = None;
+                            st.refresh();
+                        }
+                    }
                     None => {}
                     Some(Phase::Ended(_)) => {
                         if ui.button(t("New Interview")).on_hover_text(t("Clears this one's text. The next one needs its own consent.")).clicked() {
@@ -179,6 +265,7 @@ pub fn window(ui: &mut Ui, st: &mut State) {
         });
     match &log {
         Some(log) => running(ui, st, log),
+        None if st.import.is_some() => importing(ui, st),
         None => prepare(ui, st),
     }
 }
@@ -249,6 +336,7 @@ fn prepare(ui: &mut Ui, st: &mut State) {
             });
         });
     body(ui, "prepare", |ui| {
+        let mut editing = false;
         heading(ui, "What did they agree to this time?");
         w::card(ui, |ui| {
             let c = &mut st.consent;
@@ -273,6 +361,20 @@ fn prepare(ui: &mut Ui, st: &mut State) {
         });
         heading(ui, "Claude");
         claude(ui, st);
+        heading(ui, "This job");
+        ui.add_enabled_ui(!st.locked, |ui| {
+            w::card(ui, |ui| {
+                ScrollArea::vertical().id_salt("job").max_height(120.0).show(ui, |ui| {
+                    let r = ui.add(TextEdit::multiline(&mut st.job).hint_text(t("Paste the job description")).char_limit(cards::JOB_ROOM).desired_rows(3).margin(vec2(8.0, 4.0)).desired_width(ui.available_width()));
+                    st.job_unsaved |= r.changed();
+                    editing |= r.has_focus();
+                });
+                w::hint(ui, "Tells Claude which of your experience matters here. It is never taken for your own.");
+                if ui.button(t("From a File or Page…")).clicked() {
+                    st.import = Some(Importing::new(Into::Job));
+                }
+            });
+        });
         heading(ui, "My experience cards");
         w::hint(ui, "The card whose keywords come up shows its first three points. Use only what you really did.");
         ui.add_space(6.0);
@@ -281,7 +383,6 @@ fn prepare(ui: &mut Ui, st: &mut State) {
             ui.add_space(6.0);
         }
         let mut gone = None;
-        let mut editing = false;
         ui.add_enabled_ui(!st.locked, |ui| {
             for (i, c) in st.cards.iter_mut().enumerate() {
                 w::card(ui, |ui| {
@@ -308,12 +409,24 @@ fn prepare(ui: &mut Ui, st: &mut State) {
                     });
                     edit(ui, &mut c.keywords, "Keywords, separated by commas", 1);
                     edit(ui, &mut c.points, "Points, one a line", cards::POINTS);
+                    if !c.missing.is_empty() {
+                        missing(ui, &c.missing);
+                        if ui.button(t("I've Added These")).clicked() {
+                            c.missing.clear();
+                            st.unsaved = true;
+                        }
+                    }
                 });
                 ui.add_space(8.0);
             }
-            if ui.button(t("Add Card")).clicked() {
-                st.cards.push(Card::default());
-            }
+            ui.horizontal_wrapped(|ui| {
+                if ui.button(t("Add Card")).clicked() {
+                    st.cards.push(Card::default());
+                }
+                if ui.button(t("From a Resume or LinkedIn…")).clicked() {
+                    st.import = Some(Importing::new(Into::Cards));
+                }
+            });
         });
         if let Some(i) = gone {
             st.cards.remove(i);
@@ -325,6 +438,199 @@ fn prepare(ui: &mut Ui, st: &mut State) {
             st.save();
         }
     });
+}
+
+/// What would make a card stronger.
+fn missing(ui: &mut Ui, what: &[String]) {
+    ui.label(RichText::new(t("They may ask about this. Add it if you know:")).size(SECONDARY + 1.0).color(ORANGE));
+    for m in what {
+        ui.add(Label::new(RichText::new(format!("• {m}")).size(SECONDARY + 1.0)).wrap());
+    }
+}
+
+/// From a file, page or pasted text to cards, or to the job.
+fn importing(ui: &mut Ui, st: &mut State) {
+    let Some(mut i) = st.import.take() else { return };
+    i.poll();
+    let mut over = false;
+    let job = i.to == Into::Job;
+    body(ui, ("import", i.drafts.is_some()), |ui| {
+        let problem = |ui: &mut Ui, text: &str| {
+            ui.add_space(6.0);
+            ui.add(Label::new(RichText::new(text).size(SECONDARY + 1.0).color(ORANGE)).wrap());
+        };
+        if i.drafts.is_some() {
+            drafts(ui, st, &mut i, &mut over);
+            return;
+        }
+        heading(ui, if job { "Where is the job description?" } else { "Where is your experience?" });
+        w::card(ui, |ui| {
+            let busy = i.reading.is_some();
+            w::row(ui, "PDF, Word or text file", |ui| {
+                if ui.add_enabled(!busy, Button::new(t("Choose File…"))).clicked()
+                    && let Some(f) = rfd::FileDialog::new().add_filter("PDF, Word, TXT", &["pdf", "docx", "doc", "rtf", "odt", "txt", "md"]).pick_file()
+                {
+                    i.read(move || import::read_file(&f));
+                }
+            });
+            w::divider(ui);
+            let linkedin = import::is_linkedin(&i.address);
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let ok = !busy && !i.address.trim().is_empty();
+                    let text = if linkedin { "Open LinkedIn" } else { "Read Page" };
+                    if ui.add_enabled(ok, Button::new(t(text))).clicked() {
+                        let a = i.address.trim().to_string();
+                        if linkedin {
+                            super::macos::open_url(&if a.contains("://") { a } else { format!("https://{a}") });
+                        } else {
+                            i.read(move || import::read_url(&a));
+                        }
+                    }
+                    ui.add(TextEdit::singleline(&mut i.address).hint_text(t("Address of a public page, or your LinkedIn")).char_limit(1000).margin(vec2(8.0, 4.0)).desired_width(ui.available_width()));
+                });
+            });
+            if linkedin && job {
+                w::hint(ui, "LinkedIn doesn't let apps read its pages. Copy the job's text there and paste it below.");
+            } else if linkedin {
+                w::hint(ui, "LinkedIn doesn't let apps read profiles. On your profile choose Resources (or More), then Save to PDF, and choose that file here.");
+            }
+        });
+        if i.reading.is_some() {
+            ui.add_space(6.0);
+            w::hint(ui, "Reading…");
+        }
+        if let Some(e) = &i.problem {
+            problem(ui, t(e));
+        }
+        heading(ui, "The text");
+        w::card(ui, |ui| {
+            let room = if job { cards::JOB_ROOM } else { import::ROOM };
+            ScrollArea::vertical().id_salt("text").max_height(260.0).show(ui, |ui| {
+                ui.add(TextEdit::multiline(&mut i.text).hint_text(t("Or paste it here")).char_limit(room).desired_rows(8).margin(vec2(8.0, 4.0)).desired_width(ui.available_width()));
+            });
+            if let Some(n) = i.masked.filter(|n| *n > 0) {
+                w::hint(ui, &tf("Taken out: {} (e-mail, phone, birthday, ID number, address, LinkedIn link).", &[&n.to_string()]));
+            }
+            if i.cut || i.text.chars().count() > room {
+                problem(ui, &tf("Only the first {} letters are used.", &[&room.to_string()]));
+            }
+        });
+        ui.add_space(10.0);
+        let enough = i.text.chars().filter(|c| c.is_alphanumeric()).count() >= 20;
+        let main = |ui: &mut Ui, text: &str, on: bool| {
+            let text = RichText::new(t(text)).font(theme::semibold(BODY));
+            let b = if on { Button::new(text.color(Color32::WHITE)).fill(theme::accent()) } else { Button::new(text) };
+            ui.add_enabled(on, b.min_size(vec2(120.0, 32.0))).clicked()
+        };
+        if job {
+            if main(ui, "Use This Text", enough && !st.locked) {
+                st.job = i.text.trim().chars().take(cards::JOB_ROOM).collect();
+                st.job_unsaved = true;
+                st.save();
+                over = true;
+            }
+            return;
+        }
+        w::hint(ui, &tf("Look it over first: the text above goes to Claude, which makes drafts of cards from it. It costs at most US${}.", &[&format!("{:.2}", import::most(&i.text) + 0.005)]));
+        ui.add_space(6.0);
+        if !st.has_key {
+            problem(ui, t("Save a Claude API key first, or add the cards by hand."));
+            ui.add_space(6.0);
+        }
+        if main(ui, "Send to Claude", enough && st.has_key) {
+            // Pasted text wasn't looked through yet.
+            let (text, n) = import::mask(&i.text);
+            if n > 0 {
+                (i.text, i.masked) = (text, Some(n));
+                i.problem = Some("Private details were taken out just now. Look it over and send it again.".into());
+            } else {
+                (i.problem, i.done) = (None, HashMap::new());
+                i.drafts = Some(Organizer::start(i.text.clone(), Arc::new(super::wake)));
+            }
+        }
+    });
+    if !over {
+        st.import = Some(i);
+    } else {
+        st.refresh();
+    }
+}
+
+/// Claude's drafts, for the person to add or leave out one by one.
+fn drafts(ui: &mut Ui, st: &mut State, i: &mut Importing, over: &mut bool) {
+    let Some(f) = i.drafts.as_ref().map(Organizer::found) else { return };
+    let p = theme::pal(ui);
+    heading(ui, "Drafts of cards");
+    w::hint(ui, "Add only what is true. You can change a card after adding it.");
+    ui.add_space(8.0);
+    let mut open = 0;
+    for (n, d) in f.drafts.iter().enumerate() {
+        if let Some(added) = i.done.get(&n) {
+            let title = if d.card.title.is_empty() { t("No title") } else { &d.card.title };
+            let text = if *added { tf("Added: {}", &[&title]) } else { tf("Left out: {}", &[&title]) };
+            ui.add(Label::new(RichText::new(text).size(SECONDARY + 1.0).color(p.secondary)).truncate());
+            ui.add_space(6.0);
+            continue;
+        }
+        open += 1;
+        w::card(ui, |ui| {
+            let title = if d.card.title.is_empty() { t("No title") } else { &d.card.title };
+            ui.add(Label::new(RichText::new(title).font(theme::semibold(BODY + 1.0))).wrap());
+            if !d.card.keywords.is_empty() {
+                ui.add(Label::new(RichText::new(&d.card.keywords).size(SECONDARY).color(p.secondary)).wrap());
+            }
+            for (point, quote) in d.card.points.lines().zip(&d.quotes) {
+                bullet(ui, |ui| {
+                    ui.add(Label::new(RichText::new(point).size(BODY)).wrap());
+                    ui.add(Label::new(RichText::new(tf("In your text: {}", &[quote])).size(SECONDARY).color(p.secondary)).wrap());
+                });
+            }
+            if !d.card.missing.is_empty() {
+                missing(ui, &d.card.missing);
+            }
+            ui.horizontal(|ui| {
+                if ui.add_enabled(!st.locked, Button::new(t("Add This Card"))).clicked() {
+                    st.cards.push(d.card.clone());
+                    st.unsaved = true;
+                    st.save();
+                    i.done.insert(n, true);
+                }
+                if ui.button(t("Leave Out")).clicked() {
+                    i.done.insert(n, false);
+                }
+            });
+        });
+        ui.add_space(8.0);
+    }
+    if f.dropped > 0 {
+        w::hint(ui, &tf("{} points were left out: they aren't in your text.", &[&f.dropped.to_string()]));
+        ui.add_space(6.0);
+    }
+    let trouble = match &f.state {
+        import::State::Working => {
+            ui.label(RichText::new(t("Claude is reading your text…")).color(theme::accent()));
+            None
+        }
+        import::State::Done(true) if f.drafts.is_empty() => Some(t("Claude found no experience in this text.").to_string()),
+        import::State::Done(true) => None,
+        import::State::Done(false) => Some(t("The answer was too long, so some experience may be missing.").to_string()),
+        import::State::Failed(e) => Some(tf("Claude didn't answer: {}", &[&t(e)])),
+    };
+    if let Some(e) = trouble {
+        ui.add(Label::new(RichText::new(e).size(SECONDARY + 1.0).color(ORANGE)).wrap());
+    }
+    if f.state != import::State::Working {
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if ui.button(t("Back to the Text")).clicked() {
+                i.drafts = None;
+            }
+            if open == 0 && ui.button(t("Done")).clicked() {
+                *over = true;
+            }
+        });
+    }
 }
 
 fn running(ui: &mut Ui, st: &mut State, log: &Log) {
