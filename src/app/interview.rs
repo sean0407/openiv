@@ -537,9 +537,10 @@ fn practicing(ui: &mut Ui, st: &mut State) {
         _ => {}
     }
     let working = matches!(now, Some((_, import::State::Working)));
+    let cards = st.cards.iter().any(|c| !c.points.trim().is_empty());
+    let some = !st.job.trim().is_empty() || cards;
     w::card(ui, |ui| {
         w::row(ui, "A short interview for this job", |ui| {
-            let some = !st.job.trim().is_empty() || st.cards.iter().any(|c| !c.points.trim().is_empty());
             if working {
                 if ui.button(t("Cancel")).clicked() {
                     st.asking = None;
@@ -557,8 +558,18 @@ fn practicing(ui: &mut Ui, st: &mut State) {
             let cost = format!("{:.2}", practice::most(&st.cards, &st.job, st.lang) + 0.005);
             w::hint(ui, &tf("Claude thinks of {} questions, this Mac says them aloud, and you answer. The questions cost at most US${}; suggestions while you practice cost what they do in an interview.", &[&practice::QUESTIONS.to_string(), &cost]));
         }
-        if !st.has_key {
-            w::hint(ui, "Needs a Claude API key.");
+        // Why it can't start, or what will be missing.
+        let why = if !st.has_key {
+            "To start, save a Claude API key above."
+        } else if !some {
+            "To start, paste the job above or add an experience card below."
+        } else if !cards {
+            "Without experience cards there are questions and a review, but no suggestions."
+        } else {
+            ""
+        };
+        if !why.is_empty() {
+            ui.add(Label::new(RichText::new(t(why)).size(SECONDARY + 1.0).color(ORANGE)).wrap());
         }
         if let Some(e) = &problem {
             ui.add(Label::new(RichText::new(e).size(SECONDARY + 1.0).color(ORANGE)).wrap());
@@ -912,7 +923,6 @@ fn prepare(ui: &mut Ui, st: &mut State) {
         });
         heading(ui, "Claude");
         claude(ui, st);
-        practicing(ui, st);
         heading(ui, "This job");
         ui.add_enabled_ui(!st.locked, |ui| {
             w::card(ui, |ui| {
@@ -927,6 +937,7 @@ fn prepare(ui: &mut Ui, st: &mut State) {
                 }
             });
         });
+        practicing(ui, st);
         heading(ui, "My experience cards");
         w::hint(ui, "The card whose keywords come up shows its first three points. Use only what you really did.");
         ui.add_space(6.0);
