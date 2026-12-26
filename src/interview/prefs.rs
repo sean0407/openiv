@@ -12,6 +12,9 @@ pub struct Prefs {
     pub lang: Lang,
     /// Their own words too, from the microphone.
     pub mic: bool,
+    /// How much of the window's height the conversation takes, if they dragged
+    /// it.
+    pub talk: Option<f32>,
 }
 
 impl Prefs {

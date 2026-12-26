@@ -111,9 +111,10 @@ fn share(text: &str, what: &str) -> f32 {
     if want.len() < 2 { 0.0 } else { want.iter().filter(|w| have.contains(*w)).count() as f32 / want.len() as f32 }
 }
 
-/// Whether someone who said `text` has made this point.
+/// Whether someone who said `text` has made this point. Nobody says a whole
+/// sentence word for word.
 pub fn made(text: &str, point: &str) -> bool {
-    share(text, point) >= 0.5
+    share(text, point) >= if normal(point).chars().filter(|c| *c != ' ').count() > 25 { 0.35 } else { 0.5 }
 }
 
 /// Whether `text` is `other` heard once more.

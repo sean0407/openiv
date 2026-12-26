@@ -17,7 +17,7 @@ use crate::i18n::{t, tf};
 use crate::interview::budget::{Book, Model};
 use crate::interview::cards::{self, Card};
 use crate::interview::claude::KEY;
-use crate::interview::coach::{Ai, Shown};
+use crate::interview::coach::{Ai, Answer, Shown};
 use crate::interview::import::{self, Organizer, Page};
 use crate::interview::look::{self, Way};
 use crate::interview::coach::Setup;
@@ -1348,6 +1348,40 @@ fn marking(ui: &mut Ui, st: &mut State) {
     }
 }
 
+/// The conversation's part of `tall`: as they dragged it, and both parts stay
+/// readable.
+fn talk_height(tall: f32, share: Option<f32>) -> f32 {
+    let least = 110.0f32.min(tall / 2.0);
+    let h = share.filter(|s| s.is_finite()).map_or((tall * 0.34).max(110.0), |s| tall * s);
+    h.clamp(least, (tall - least).max(least))
+}
+
+/// Drag it to give the answer or the conversation more room; a double click
+/// puts it back. Returns whether to keep it.
+fn divider(ui: &mut Ui, share: &mut Option<f32>, room: egui::Rect, height: f32) -> bool {
+    let y = room.bottom() - height;
+    let area = egui::Rect::from_x_y_ranges(room.x_range(), y - 5.0..=y + 9.0);
+    // Above both parts, or they take the drag.
+    egui::Area::new(ui.id().with("interview-divider")).order(egui::Order::Foreground).fixed_pos(area.min).constrain(false).show(ui.ctx(), |ui| {
+        let (rect, r) = ui.allocate_exact_size(area.size(), Sense::click_and_drag());
+        let r = r.on_hover_cursor(egui::CursorIcon::ResizeVertical).on_hover_text(t("Drag to resize. Double-click to reset."));
+        let busy = r.hovered() || r.dragged();
+        let grip = egui::Rect::from_center_size(egui::pos2(rect.center().x, y + 5.0), vec2(36.0, 4.0));
+        ui.painter().rect_filled(grip, CornerRadius::same(2), if busy { theme::accent() } else { theme::pal(ui).secondary.gamma_multiply(0.5) });
+        if r.dragged()
+            && let Some(at) = r.interact_pointer_pos()
+        {
+            // The grip stays under the pointer.
+            *share = Some(talk_height(room.height(), Some((room.bottom() - at.y + 5.0) / room.height())) / room.height());
+        }
+        if r.double_clicked() {
+            *share = None;
+        }
+        r.drag_stopped() || r.double_clicked()
+    })
+    .inner
+}
+
 fn running(ui: &mut Ui, st: &mut State, log: &Log) {
     // The next interview starts in the one that works.
     st.lang = log.lang;
@@ -1358,9 +1392,14 @@ fn running(ui: &mut Ui, st: &mut State, log: &Log) {
     if log.look.on && log.phase == Phase::Listening {
         reader(ui, st, log);
     }
-    let tall = ui.available_height();
+    let (room, tall) = (ui.available_rect_before_wrap(), ui.available_height());
+    let height = talk_height(tall, st.prefs.talk);
+    if divider(ui, &mut st.prefs.talk, room, height) {
+        st.prefs.save(&Prefs::path());
+    }
     egui::Panel::bottom("interview-text")
-        .exact_size((tall * 0.34).max(110.0))
+        .resizable(false)
+        .exact_size(height)
         .frame(egui::Frame::NONE.fill(p.window).inner_margin(Margin::symmetric(16, 10)))
         .show(ui, |ui| {
             ui.allocate_ui_with_layout(vec2(ui.available_width(), 28.0), Layout::right_to_left(Align::Center), |ui| {
@@ -1391,7 +1430,8 @@ fn running(ui: &mut Ui, st: &mut State, log: &Log) {
             if let Some(e) = &log.mine.problem {
                 ui.add(Label::new(RichText::new(tf("Your microphone isn't heard: {}", &[&t(e)])).size(SECONDARY).color(ORANGE)).truncate()).on_hover_text(t(e));
             }
-            ScrollArea::vertical().auto_shrink(false).stick_to_bottom(true).show(ui, |ui| {
+            // However low it is, it stays inside the panel.
+            ScrollArea::vertical().auto_shrink(false).min_scrolled_height(0.0).stick_to_bottom(true).show(ui, |ui| {
                 let say = |ui: &mut Ui, who: Who, text: &str, settled: bool| {
                     let mut job = egui::text::LayoutJob::default();
                     let color = if settled { p.text } else { p.secondary };
@@ -1432,14 +1472,23 @@ fn running(ui: &mut Ui, st: &mut State, log: &Log) {
             reviewed(ui, st, log);
         }
         let c = &log.coach;
-        ai(ui, c);
+        ui.scope(|ui| {
+            // Too long a line is hard to read at a glance.
+            ui.set_max_width(ui.available_width().min(680.0));
+            ai(ui, c);
+        });
+        // One from an earlier question is only in the way of the answer.
+        let old = |s: &crate::interview::Shown| c.ai == Ai::Ready && c.answer.as_ref().is_some_and(|a| (c.thinking || !a.points.is_empty()) && a.from.is_some_and(|f| s.at.as_secs_f64() <= f));
         match &log.shown {
+            Some(s) if old(s) => {}
             Some(s) => {
                 if c.ai != Ai::Off {
                     label(ui, "My experience cards");
                 }
-                card(ui, &s.card);
+                // The question stays the largest.
+                card(ui, &s.card, c.ai == Ai::Off);
             }
+            None if c.answer.is_some() => {}
             None if st.consent.suggestions || log.practice.is_some() => w::hint(ui, "The card that fits the question appears here."),
             None => w::hint(ui, "Suggestions are off: they didn't agree to them."),
         }
@@ -1520,13 +1569,6 @@ fn ai(ui: &mut Ui, c: &Shown) {
     if c.ai == Ai::Off {
         return;
     }
-    ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new(t("Claude's points")).font(theme::semibold(SECONDARY)).color(p.secondary));
-        if c.thinking {
-            ui.label(RichText::new(t("Thinking…")).size(SECONDARY).color(theme::accent()));
-        }
-        ui.label(RichText::new(tf("US${} · month US${}", &[&format!("{:.3}", c.cost), &format!("{:.2}", c.month)])).size(SECONDARY).color(if c.warn { ORANGE } else { p.secondary }));
-    });
     if c.warn && c.ai != Ai::Limit {
         trouble(ui, t("This month's costs have reached the amount you set to be told.").into());
     }
@@ -1539,55 +1581,124 @@ fn ai(ui: &mut Ui, c: &Shown) {
         Ai::Failed(e) => trouble(ui, tf("Claude didn't answer: {}", &[e])),
         Ai::Stopped(e) => trouble(ui, tf("Claude is off: {}", &[e])),
     }
-    if let Some(a) = &c.answer {
-        if !a.question.is_empty() {
-            ui.add(Label::new(RichText::new(&a.question).font(theme::semibold(BODY)).color(p.text)).wrap());
-            ui.add_space(4.0);
+    let small = |text: String, color| Label::new(RichText::new(text).size(SECONDARY).color(color)).wrap();
+    ui.horizontal(|ui| {
+        label(ui, if c.answer.is_some() { "Their question" } else { "Suggested answer" });
+        if c.thinking {
+            ui.label(RichText::new(t("Thinking…")).size(SECONDARY).color(theme::accent()));
         }
-        for point in &a.points {
-            tick(ui, point.made, |ui| {
-                ui.add(Label::new(RichText::new(&point.text).size(17.0).color(if point.made { p.secondary } else { p.text })).wrap());
-                let from = |s: &str| if point.screen { t("On their screen: check it there").to_string() } else { tf("From: {}", &[&s]) };
-                ui.add(Label::new(RichText::new(from(&point.source)).size(SECONDARY).color(p.secondary)).truncate());
+    });
+    if let Some(a) = &c.answer {
+        // What they asked, what is behind it, what to say; where it is from
+        // comes last.
+        if !a.question.is_empty() {
+            ui.add(Label::new(RichText::new(&a.question).font(theme::semibold(22.0)).line_height(Some(30.0)).color(p.text)).wrap());
+            ui.add_space(6.0);
+        }
+        if !a.parts.is_empty() {
+            egui::Frame::NONE.fill(theme::accent().gamma_multiply(0.1)).corner_radius(8).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new(t("What they want to know")).font(theme::semibold(SECONDARY)).color(theme::accent()));
+                for part in a.parts.split('／').map(str::trim).filter(|s| !s.is_empty()) {
+                    ui.add(Label::new(RichText::new(part).size(15.0).line_height(Some(22.0)).color(p.text)).wrap());
+                }
+            });
+            ui.add_space(12.0);
+        }
+        if !a.points.is_empty() {
+            label(ui, "Suggested answer");
+        }
+        for (i, point) in a.points.iter().enumerate() {
+            step(ui, i + 1, point.made, |ui| {
+                let color = if point.made { p.secondary } else { p.text };
+                let mut job = egui::text::LayoutJob::default();
+                let kind = if point.idea { "Approach" } else if point.screen { "On their screen" } else { "" };
+                let line = |font_id, color| egui::TextFormat { font_id, color, line_height: Some(25.0), ..Default::default() };
+                if !kind.is_empty() {
+                    job.append(&format!("{}  ", t(kind)), 0.0, line(theme::semibold(SECONDARY), theme::accent()));
+                }
+                job.append(&point.text, 0.0, line(egui::FontId::proportional(17.0), color));
+                ui.add(Label::new(job).wrap());
             });
         }
-        if a.points.is_empty() {
+        if !a.gap.is_empty() {
+            ui.add(Label::new(RichText::new(tf("Add this yourself: {}", &[&a.gap])).size(SECONDARY + 2.0).color(ORANGE)).wrap());
+            ui.add_space(4.0);
+        }
+        if a.nothing || (a.points.is_empty() && a.dropped > 0 && !c.thinking) {
             let why = if a.nothing { "Your cards have nothing on this. Say so, and how you would go about it." } else { "Left out: the points didn't match your cards." };
             ui.add(Label::new(RichText::new(t(why)).color(p.text)).wrap());
         }
+        let from = sources(a);
+        if !from.is_empty() {
+            ui.add_space(8.0);
+            ui.separator();
+            for (n, title) in from {
+                ui.add(small(tf("From {}: {}", &[&n, &title]), p.secondary));
+            }
+        }
+        if a.points.iter().any(|p| p.idea) {
+            ui.add(small(t("Approaches are not your experience.").into(), p.secondary));
+        }
+        if a.points.iter().any(|p| p.screen) {
+            ui.add(small(t("On their screen: check it there").into(), p.secondary));
+        }
     }
+    ui.add_space(4.0);
+    ui.add(small(tf("US${} · month US${}", &[&format!("{:.3}", c.cost), &format!("{:.2}", c.month)]), if c.warn { ORANGE } else { p.secondary }));
     ui.add_space(14.0);
 }
 
-fn bullet(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
-    tick(ui, false, add);
+/// Each card that the answer uses, once, with the sentences it is behind.
+fn sources(a: &Answer) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = vec![];
+    for (i, p) in a.points.iter().enumerate().filter(|(_, p)| !p.source.is_empty()) {
+        match out.iter_mut().find(|(_, s)| *s == p.source) {
+            Some((n, _)) => *n += &format!("、{}", i + 1),
+            None => out.push(((i + 1).to_string(), p.source.clone())),
+        }
+    }
+    out
 }
 
-/// A bullet, or a tick once the point is made.
-fn tick(ui: &mut Ui, made: bool, add: impl FnOnce(&mut Ui)) {
+/// A sentence with its place in the answer, or a tick once it is said.
+fn step(ui: &mut Ui, n: usize, made: bool, add: impl FnOnce(&mut Ui)) {
+    ui.horizontal_top(|ui| {
+        let (r, _) = ui.allocate_exact_size(vec2(20.0, 25.0), Sense::hover());
+        if made {
+            ticked(ui, r.center());
+        } else {
+            ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, n, theme::semibold(15.0), theme::accent());
+        }
+        ui.vertical(add);
+    });
+    ui.add_space(8.0);
+}
+
+fn ticked(ui: &Ui, c: egui::Pos2) {
+    ui.painter().add(egui::Shape::line(vec![c + vec2(-5.0, 0.0), c + vec2(-1.5, 4.0), c + vec2(5.0, -4.5)], egui::Stroke::new(2.0, GREEN)));
+}
+
+fn bullet(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     ui.horizontal_top(|ui| {
         let (r, _) = ui.allocate_exact_size(vec2(14.0, 24.0), Sense::hover());
-        let c = r.center();
-        if made {
-            ui.painter().add(egui::Shape::line(vec![c + vec2(-5.0, 0.0), c + vec2(-1.5, 4.0), c + vec2(5.0, -4.5)], egui::Stroke::new(2.0, GREEN)));
-        } else {
-            ui.painter().rect_filled(egui::Rect::from_center_size(c, vec2(6.0, 6.0)), CornerRadius::same(3), theme::accent());
-        }
+        ui.painter().rect_filled(egui::Rect::from_center_size(r.center(), vec2(6.0, 6.0)), CornerRadius::same(3), theme::accent());
         ui.vertical(add);
     });
     ui.add_space(4.0);
 }
 
 /// A card to glance at while talking.
-fn card(ui: &mut Ui, c: &Card) {
+fn card(ui: &mut Ui, c: &Card, large: bool) {
     let p = theme::pal(ui);
+    let (title, text) = if large { (20.0, 17.0) } else { (16.0, 15.0) };
     if !c.title.trim().is_empty() {
-        ui.add(Label::new(RichText::new(c.title.trim()).font(theme::semibold(20.0)).color(p.text)).wrap());
+        ui.add(Label::new(RichText::new(c.title.trim()).font(theme::semibold(title)).color(p.text)).wrap());
         ui.add_space(8.0);
     }
     for point in c.shown_points() {
         bullet(ui, |ui| {
-            ui.add(Label::new(RichText::new(point).size(17.0).color(p.text)).wrap());
+            ui.add(Label::new(RichText::new(point).size(text).color(p.text)).wrap());
         });
     }
 }
@@ -1595,6 +1706,44 @@ fn card(ui: &mut Ui, c: &Card) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dragging_the_divider_moves_it_and_a_double_click_puts_it_back() {
+        let ctx = egui::Context::default();
+        let (mut share, mut keep, mut time) = (None, 0, 0.0);
+        let mut frame = |share: &mut Option<f32>, events: Vec<egui::Event>| {
+            time += 0.05;
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 1000.0));
+            let input = egui::RawInput { screen_rect: Some(screen), time: Some(time), events, ..Default::default() };
+            let _ = ctx.run_ui(input, |ui| keep += divider(ui, share, screen, talk_height(1000.0, *share)) as i32);
+        };
+        let to = |y: f32| egui::Event::PointerMoved(egui::pos2(200.0, y));
+        let button = |y: f32, pressed| egui::Event::PointerButton { pos: egui::pos2(200.0, y), button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        frame(&mut share, vec![]);
+        for e in [vec![to(665.0)], vec![button(665.0, true)], vec![to(500.0)], vec![to(405.0)], vec![button(405.0, false)], vec![]] {
+            frame(&mut share, e);
+        }
+        assert!((share.unwrap() - 0.6).abs() < 0.001, "{share:?}");
+        for _ in 0..2 {
+            frame(&mut share, vec![button(405.0, true)]);
+            frame(&mut share, vec![button(405.0, false)]);
+        }
+        frame(&mut share, vec![]);
+        assert_eq!(share, None);
+        assert_eq!(keep, 2, "kept once each");
+    }
+
+    #[test]
+    fn both_parts_stay_readable_wherever_it_is_dragged() {
+        assert_eq!(talk_height(1000.0, None), 340.0);
+        assert_eq!(talk_height(1000.0, Some(0.6)), 600.0);
+        for tall in [120.0, 300.0, 900.0] {
+            for share in [None, Some(-1.0), Some(0.0), Some(0.5), Some(9.0), Some(f32::NAN)] {
+                let h = talk_height(tall, share);
+                assert!(h >= 60.0 && tall - h >= 60.0, "{tall} {share:?}: {h}");
+            }
+        }
+    }
 
     #[test]
     fn closing_the_window_ends_it_and_forgets_the_consent() {

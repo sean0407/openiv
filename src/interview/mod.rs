@@ -1178,7 +1178,7 @@ mod tests {
         log.own(0, r#"{"type":"final","text":"談談你怎麼處理模型的換覺","start":0.2,"end":3.2}"#);
         assert_eq!(log.lines.len(), 1);
         log.coach.answer = Some(coach::Answer {
-            points: ["錯誤率由 12% 降到 3%", "離線評估集 500 題"].map(|t| coach::Point { text: t.into(), source: String::new(), made: false, screen: false }).into(),
+            points: ["錯誤率由 12% 降到 3%", "離線評估集 500 題"].map(|t| coach::Point { text: t.into(), source: String::new(), made: false, screen: false, idea: false }).into(),
             from: Some(5.0),
             ..coach::Answer::default()
         });
@@ -1441,7 +1441,7 @@ mod tests {
         let iv = with_coach(ASKS, ALL, setup);
         let s = until(&iv, |s| s.cost > 0.0);
         let a = s.answer.unwrap();
-        assert_eq!(a.points, [coach::Point { text: "準確率 92%".into(), source: "RAG 客服系統".into(), made: false, screen: false }]);
+        assert_eq!(a.points, [coach::Point { text: "準確率 92%".into(), source: "RAG 客服系統".into(), made: false, screen: false, idea: false }]);
         assert_eq!(a.dropped, 1, "99% is on no card");
         assert!((s.cost - 0.0008).abs() < 1e-9, "{}", s.cost);
         assert!((budget::Book::load(&book).unwrap().spent() - 0.0008).abs() < 1e-9);
@@ -1731,7 +1731,7 @@ mod tests {
         let (_sent, setup) = api(200.0, whole.split("event: message_delta").next().unwrap().into());
         let iv = with_coach(ASKS, ALL, setup);
         let s = until(&iv, |s| s.cost > 0.0);
-        assert!((s.cost - (0.0002 + 0.0001 + 0.015)).abs() < 1e-9, "{}", s.cost);
+        assert!((s.cost - (0.0002 + 0.0001 + 0.025)).abs() < 1e-9, "{}", s.cost);
         assert_eq!(s.answer.unwrap().points.len(), 1, "what is whole is shown");
     }
 
