@@ -203,7 +203,7 @@ fn after(s: &str, n: usize) -> &str {
 /// What a number counts.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Unit {
-    /// "%", "萬", "年": it makes the number another one.
+    /// "%", "倍", "年": it makes the number another one.
     Measure(char),
     /// "位", "篇".
     Counter(char),
@@ -228,9 +228,6 @@ impl Unit {
                 "minute" | "minutes" => Unit::Measure('分'),
                 "second" | "seconds" => Unit::Measure('秒'),
                 "x" | "times" | "fold" => Unit::Measure('倍'),
-                "k" | "thousand" => Unit::Measure('千'),
-                "m" | "million" => Unit::Measure('M'),
-                "b" | "billion" => Unit::Measure('B'),
                 _ => Unit::Plain,
             };
         }
@@ -238,7 +235,9 @@ impl Unit {
             '周' => Unit::Measure('週'),
             '日' => Unit::Measure('天'),
             '％' => Unit::Measure('%'),
-            c if "%萬億千百倍成年月週天小分秒元".contains(c) => Unit::Measure(c),
+            // "5 成員" are people.
+            '成' if s.chars().nth(1).is_some_and(|c| "員功立為長果本人熟交就績品效分型".contains(c)) => Unit::Plain,
+            c if "%倍成年月週天小分秒元".contains(c) => Unit::Measure(c),
             '位' | '名' => Unit::Counter('人'),
             c if "人次篇題個家套項間台臺款場組支條筆種層區季歲期輪版件份張部座門頁行隊".contains(c) => Unit::Counter(c),
             _ => Unit::Plain,
@@ -250,38 +249,64 @@ impl Unit {
     }
 }
 
-/// "十二" is 12; longer ones stay as they are written.
+/// "十二" is 12 and "三百五十" is 350; what isn't plain stays as it is written.
 fn hanzi_number(s: &str) -> String {
-    let digit = |c: char| "一二三四五六七八九".chars().position(|d| d == c).map(|p| p as u32 + 1).or((c == '兩').then_some(2));
-    let c: Vec<char> = s.chars().collect();
-    let n = match c[..] {
-        ['十'] => Some(10),
-        [a] => digit(a),
-        ['十', b] => digit(b).map(|b| 10 + b),
-        [a, '十'] => digit(a).map(|a| a * 10),
-        [a, '十', b] => digit(a).zip(digit(b)).map(|(a, b)| a * 10 + b),
-        _ => None,
-    };
-    n.map_or_else(|| s.into(), |n| n.to_string())
+    let (mut sum, mut digit, mut last) = (0, None, 1);
+    for (i, c) in s.chars().enumerate() {
+        let d = "一二三四五六七八九".chars().position(|d| d == c).map(|p| p as u32 + 1).or((c == '兩').then_some(2));
+        let by = match c {
+            '十' => 10,
+            '百' => 100,
+            _ => 1000,
+        };
+        match (d, digit) {
+            (Some(d), None) => digit = Some(d),
+            (None, Some(d)) => (sum, digit, last) = (sum + d * by, None, by),
+            (None, None) if c == '十' && i == 0 => (sum, last) = (10, 10),
+            _ => return s.into(),
+        }
+    }
+    match digit {
+        // "三百五" is 350, in talk.
+        Some(_) if last > 10 => s.into(),
+        d => (sum + d.unwrap_or(0)).to_string(),
+    }
+}
+
+/// How many times more what follows a number makes it, all of it ("千萬" is
+/// ten million), and the rest.
+fn times(mut s: &str) -> (f64, &str) {
+    let mut by = 1.0;
+    loop {
+        s = s.trim_start();
+        let word = s.find(|c: char| !c.is_ascii_alphabetic()).unwrap_or(s.len());
+        let (n, len) = match s.chars().next() {
+            Some('百') => (1e2, 3),
+            Some('千') => (1e3, 3),
+            Some('萬') => (1e4, 3),
+            Some('億') => (1e8, 3),
+            _ => match &s[..word] {
+                "k" | "thousand" => (1e3, word),
+                "m" | "million" => (1e6, word),
+                "b" | "billion" => (1e9, word),
+                "trillion" => (1e12, word),
+                _ => return (by, s),
+            },
+        };
+        by *= n;
+        s = &s[len..];
+    }
 }
 
 /// "四成" is 40%, and "3 萬" is 30,000: cards and points may be in different
 /// languages.
-fn plainly((n, unit): (String, Unit)) -> (String, Unit) {
-    let (by, to) = match unit {
-        Unit::Measure('成') => (10.0, Unit::Measure('%')),
-        Unit::Measure('百') => (1e2, Unit::Plain),
-        Unit::Measure('千') => (1e3, Unit::Plain),
-        Unit::Measure('萬') => (1e4, Unit::Plain),
-        Unit::Measure('M') => (1e6, Unit::Plain),
-        Unit::Measure('億') => (1e8, Unit::Plain),
-        Unit::Measure('B') => (1e9, Unit::Plain),
-        _ => (1.0, unit),
-    };
+fn plainly(n: String, by: f64, unit: Unit) -> (String, Unit) {
+    let (by, unit) = if unit == Unit::Measure('成') { (by * 10.0, Unit::Measure('%')) } else { (by, unit) };
     match n.parse::<f64>() {
         // Without what is only there from the arithmetic.
-        Ok(v) => (((v * by * 1e6).round() / 1e6).to_string(), to),
-        Err(_) => (n, unit),
+        Ok(v) => (((v * by * 1e6).round() / 1e6).to_string(), unit),
+        Err(_) if by == 1.0 => (n, unit),
+        Err(_) => (format!("{n} x {by}"), unit),
     }
 }
 
@@ -308,32 +333,36 @@ fn numbers(s: &str) -> Vec<(String, Unit)> {
         let (word, after) = rest.split_at(n);
         rest = after;
         // Also "500-question".
-        let unit = Unit::of(after.trim_start().trim_start_matches('-'));
+        let (by, after) = times(after.trim_start().trim_start_matches('-'));
+        let unit = Unit::of(after);
         if c.is_ascii_digit() {
-            out.push((word.replace(',', ""), unit));
+            out.push(plainly(word.replace(',', ""), by, unit));
         } else if hanzi(c) {
             // "一起", "千萬不要", "十分重要" count nothing.
             let counts = match word {
-                "一" => matches!(unit, Unit::Measure(u) if u != '天' && u != '分'),
+                "一" => by > 1.0 || matches!(unit, Unit::Measure(u) if u != '天' && u != '分'),
                 "十" if unit == Unit::Measure('分') => false,
-                "千" | "百" => false,
-                _ => unit != Unit::Plain || word.chars().count() > 1,
+                // "破百萬" does.
+                "百" => by > 1.0,
+                "千" => false,
+                _ => by > 1.0 || unit != Unit::Plain || word.chars().count() > 1,
             };
             if counts {
-                out.push((hanzi_number(word), unit));
+                let n = if word == "百" { "100".into() } else { hanzi_number(word) };
+                out.push(plainly(n, by, unit));
             }
         } else if let Some(i) = WORDS.iter().position(|w| *w == word) {
-            out.push(((i + 2).to_string(), unit));
+            out.push(plainly((i + 2).to_string(), by, unit));
         } else {
             match word {
                 "twice" | "double" | "doubled" => out.push(("2".into(), Unit::Measure('倍'))),
                 "triple" | "tripled" => out.push(("3".into(), Unit::Measure('倍'))),
-                "twenty" | "thirty" | "forty" | "fifty" | "sixty" | "seventy" | "eighty" | "ninety" | "hundred" | "hundreds" | "thousands" | "millions" | "dozen" | "dozens" => out.push((word.into(), unit)),
+                "twenty" | "thirty" | "forty" | "fifty" | "sixty" | "seventy" | "eighty" | "ninety" | "hundred" | "hundreds" | "thousands" | "millions" | "dozen" | "dozens" => out.push(plainly(word.into(), by, unit)),
                 _ => {}
             }
         }
     }
-    out.into_iter().map(plainly).collect()
+    out
 }
 
 /// Every number in `point` is on the card, counting the same thing.
@@ -657,6 +686,26 @@ mod tests {
         }
         for good in ["- [2] 1200 人使用", "- [1] 錯誤率 １２％ 降到 3%", "- [1] 一起檢視錯誤", "- [1] 千萬篇裡只錯 3%", "- [2] 1,200 users", "- [1] errors from 12 percent to 3%", "- [1] 十分重視品質", "- [2] monthly cost cut by 40%", "- [1] 30,000 documents", "- [1] 30k documents", "- [2] 費用下降 4 成"] {
             assert_eq!(read(good).answer.points.len(), 1, "{good}");
+        }
+    }
+
+    #[test]
+    fn a_number_is_the_same_only_if_it_is() {
+        let card = |points: &str| Card { points: points.into(), ..Card::default() };
+        for (on, bad) in [
+            ("3,000 documents", "3 千萬篇"),
+            ("300 人", "3 百萬人"),
+            ("30,000 users", "3 萬億"),
+            ("三百人", "三百萬人"),
+            ("30 thousand", "30 million"),
+            ("帶領 5 成員", "效率提升 50%"),
+            ("3 成功案例", "成長 30%"),
+            ("帶過團隊", "營收破百萬"),
+        ] {
+            assert!(!holds(bad, &card(on)), "{on}: {bad}");
+        }
+        for (on, good) in [("3 千萬", "30 million"), ("三百五十人", "350 people"), ("1.2 億", "120 million"), ("五成", "50%"), ("兩萬", "20,000"), ("一百萬", "破百萬")] {
+            assert!(holds(good, &card(on)), "{on}: {good}");
         }
     }
 

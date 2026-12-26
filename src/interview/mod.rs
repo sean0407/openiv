@@ -187,17 +187,18 @@ impl Log {
     }
 
     /// Transcriber `ear` takes over, `now` seconds in. Returns from when on it
-    /// should hear the sound: the last words once more, if they are recent.
+    /// should hear the sound: the last words once more, if they are recent,
+    /// or a moment, for words that weren't written down yet.
     /// What the other one made of them stays.
     fn hand_over(&mut self, ear: usize, now: f64) -> f64 {
         self.settle(now);
-        let from = self.said.filter(|s| now - s.1 < AGAIN).map_or(now, |s| (s.0 - 0.3).max(now - KEPT).max(0.0));
+        let from = self.said.filter(|s| now - s.1 < AGAIN).map_or(now - UNWRITTEN, |s| (s.0 - 0.3).max(now - KEPT)).max(0.0);
         if from < now {
             // Give it a moment to write down the words before they count as
             // a whole question.
             self.loud = Some(Instant::now());
         }
-        (self.ear, self.lang, self.base, self.said) = (ear, self.want, from, None);
+        (self.ear, self.lang, self.base, self.said) = (ear, self.want, from, Some((from, now)));
         (self.next, self.fetching, self.lang_problem) = (Next::Waiting, false, None);
         from
     }
@@ -283,6 +284,8 @@ impl Log {
 /// After a change of language, words said up to this many seconds ago are
 /// heard once more: they are why it was changed.
 const AGAIN: f64 = 10.0;
+/// Words show up at most this many seconds after they are said.
+const UNWRITTEN: f64 = 2.0;
 /// Seconds of sound that are kept for that, in memory only.
 const KEPT: f64 = 30.0;
 
@@ -562,8 +565,11 @@ fn change_language(ear: &mut Ear, next: &mut Option<Ear>, start: &dyn Fn(usize, 
         *next = None;
         log.lock().unwrap().stay(Some(why));
     } else if let Err(e) = n.check() {
+        // All it wrote has been read then; it may have said why.
         *next = None;
-        log.lock().unwrap().stay(Some(format!("{e:#}")));
+        let mut log = log.lock().unwrap();
+        let why = if let Next::Failed(why) = &log.next { why.clone() } else { format!("{e:#}") };
+        log.stay(Some(why));
     } else if state == Next::Ready {
         let from = log.lock().unwrap().hand_over(n.id, recent.secs());
         // The other one ends here.
@@ -820,9 +826,11 @@ mod tests {
         log.hear(1, r#"{"type":"final","text":"How do you","start":0.3,"end":2.3}"#, None);
         assert_eq!((log.lines.len(), log.lines[1].start), (2, 4.0));
         log.want = Lang::Chinese;
-        assert_eq!(log.hand_over(2, 60.0), 60.0, "long ago");
+        assert_eq!(log.hand_over(2, 60.0), 58.0, "long ago: only what may not be written down yet");
+        // Changed back before it wrote anything: nothing is skipped.
+        assert_eq!(log.hand_over(3, 63.0), 57.7);
         log.take(r#"{"type":"partial","text":"…","start":0,"end":59}"#, None);
-        assert_eq!(log.hand_over(3, 120.0), 90.0, "as far as it is kept");
+        assert_eq!(log.hand_over(4, 120.0), 90.0, "as far as it is kept");
     }
 
     /// Two languages, `en` being the script for English.
@@ -859,12 +867,12 @@ mod tests {
 
     #[test]
     fn without_the_other_language_it_goes_on() {
-        for en in [r#"echo '{"type":"downloading"}'; echo '{"type":"error","text":"offline"}'; exit 1"#, "exit 3"] {
+        for (en, why) in [(r#"echo '{"type":"downloading"}'; echo '{"type":"error","text":"offline"}'; exit 1"#, "offline"), ("exit 3", "the transcriber stopped (exit status: 3)")] {
             let iv = with_languages(en);
             iv.speak(Lang::English);
             let log = wait(&iv, |l| l.lang_problem.is_some());
             assert_eq!((log.lang, log.want, log.fetching, &log.phase), (Lang::Chinese, Lang::Chinese, false, &Phase::Listening));
-            assert_eq!(log.partial, "hao du yu");
+            assert_eq!((log.partial.as_str(), log.lang_problem.as_deref()), ("hao du yu", Some(why)));
         }
         // Still on its way: changed back, or stopped.
         let iv = with_languages(r#"echo '{"type":"downloading"}'; exec sleep 30"#);

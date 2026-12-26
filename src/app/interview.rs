@@ -328,6 +328,8 @@ fn prepare(ui: &mut Ui, st: &mut State) {
 }
 
 fn running(ui: &mut Ui, st: &mut State, log: &Log) {
+    // The next interview starts in the one that works.
+    st.lang = log.lang;
     let p = theme::pal(ui);
     let tall = ui.available_height();
     egui::Panel::bottom("interview-text")
@@ -342,7 +344,6 @@ fn running(ui: &mut Ui, st: &mut State, log: &Log) {
                             && let Some(l) = &st.live
                         {
                             l.speak(lang);
-                            st.lang = lang;
                         }
                     });
                 }
