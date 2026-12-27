@@ -1116,6 +1116,13 @@ mod tests {
         for text in ["npm run deploy", item] {
             assert_eq!(check(text, &from(code)), None, "{text}");
         }
+        // The next heading may be what takes it back, and has nothing itself.
+        for text in ["- 帶過海外團隊\n# 以上是同事的經歷", "# 工作\n帶過海外團隊。\n\n### 上述都還沒做過\n- 開過新店", "- 帶過海外團隊\n\n# All of the above: a colleague", "# 以上是同事的經歷\n- 帶過海外團隊", "- 開過新店\n## Above\n- 帶過海外團隊"] {
+            assert_eq!(check(item, &from(text)), None, "{text}");
+        }
+        for text in ["# 工作\n- 帶過海外團隊\n# 別的\n- 開過新店\n# 以上是同事的經歷", "- 開過新店\n# 以上是同事的經歷\n# 工作\n- 帶過海外團隊"] {
+            assert_eq!(check(item, &from(text)).expect(text).under, "工作", "{text}");
+        }
         // Only that part.
         assert_eq!(check("開過新店", &from(code)).expect("a part of its own").under, "還沒做過的事");
         for text in ["以上是小王的。\n# 工作\n- 帶過海外團隊", "# 工作\n- 帶過海外團隊\n# 別的\n- 開過新店\n- 以上是小王的"] {
@@ -1207,7 +1214,8 @@ mod tests {
                     0 => (Is::Blank, String::new(), String::new()),
                     1 => {
                         let level = 1 + below(3);
-                        (Is::Heading(level), format!("{} 標題{name}", "#".repeat(level)), format!("標題{name}"))
+                        let words = if below(6) == 0 { format!("以上標題{name}") } else { format!("標題{name}") };
+                        (Is::Heading(level), format!("{} {words}", "#".repeat(level)), words)
                     }
                     2 if item.is_some() => (Is::More, format!("{}續行{name}", " ".repeat(item.unwrap() + 2)), format!("續行{name}")),
                     k @ 3..=12 => {
@@ -1245,7 +1253,9 @@ mod tests {
                 parts.last_mut().unwrap().push(i);
             }
             let mut heads: Vec<(usize, usize)> = vec![];
-            for part in parts {
+            // A heading that takes back what is above it, and its own part.
+            let back: Vec<bool> = parts.iter().map(|p| p.first().is_some_and(|i| matches!(lines[*i].0, Is::Heading(_)) && lines[*i].1.contains("以上"))).collect();
+            for (nth, part) in parts.into_iter().enumerate() {
                 let mut part: Vec<usize> = part.into_iter().filter(|i| lines[*i].0 != Is::Blank).collect();
                 if let Some((&first, Is::Heading(level))) = part.first().map(|i| (i, lines[*i].0)) {
                     heads.retain(|h| h.0 < level);
@@ -1254,7 +1264,7 @@ mod tests {
                     assert_eq!(check(&lines[first].2, &from(&text)), None, "a heading is no answer:\n{text}");
                 }
                 let any = |f: &dyn Fn(usize) -> bool| part.iter().any(|i| f(*i));
-                let nothing = any(&|i| lines[i].0 == Is::Fence || lines[i].1.contains("以上"));
+                let nothing = back[nth] || back.get(nth + 1) == Some(&true) || any(&|i| lines[i].0 == Is::Fence || lines[i].1.contains("以上"));
                 let next = |i: usize| part.iter().filter(|j| **j > i).find_map(|j| if let Is::Item(n) = lines[*j].0 { Some(n) } else { None });
                 let leads = |i: usize| matches!(lines[i].0, Is::Item(n) if lines[i].1.ends_with('：') && next(i).is_none_or(|m| m <= n));
                 let only_list = !any(&|i| !matches!(lines[i].0, Is::Item(_) | Is::More) || lines[i].1.contains("以下") || leads(i));
