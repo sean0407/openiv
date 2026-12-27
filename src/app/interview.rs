@@ -1565,9 +1565,7 @@ fn review_items(ui: &mut Ui, r: &Review) {
         w::card(ui, |ui| {
             ui.label(RichText::new(t("Practice next")).font(theme::semibold(BODY + 1.0)));
             for n in &r.next {
-                bullet(ui, 24.0, |ui| {
-                    ui.add(Label::new(RichText::new(n).size(BODY)).wrap());
-                });
+                bullet(ui, 24.0, RichText::new(n).size(BODY), |_| {});
             }
         });
         ui.add_space(8.0);
@@ -1839,9 +1837,7 @@ fn only_you(ui: &mut Ui, st: &mut State) -> bool {
                 ui.scope(|ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     for text in all {
-                        bullet(ui, 20.0, |ui| {
-                            ui.add(Label::new(RichText::new(t(text)).size(BODY).line_height(Some(20.0))).wrap());
-                        });
+                        bullet(ui, 20.0, RichText::new(t(text)).size(BODY).line_height(Some(20.0)), |_| {});
                     }
                 });
             }
@@ -2656,8 +2652,7 @@ fn drafts(ui: &mut Ui, st: &mut State, i: &mut Importing, over: &mut bool) {
                 ui.add(Label::new(RichText::new(tf("From AI memory: {}", &[&card.from])).size(SECONDARY).color(theme::accent())).wrap());
             }
             for (point, quote) in d.card.points.lines().zip(&d.quotes) {
-                bullet(ui, 24.0, |ui| {
-                    ui.add(Label::new(RichText::new(point).size(BODY)).wrap());
+                bullet(ui, 24.0, RichText::new(point).size(BODY), |ui| {
                     ui.add(Label::new(RichText::new(tf("In your text: {}", &[quote])).size(SECONDARY).color(p.secondary)).wrap());
                 });
             }
@@ -3587,12 +3582,21 @@ fn ticked(ui: &Ui, c: egui::Pos2) {
     ui.painter().add(egui::Shape::line(vec![c + vec2(-5.0, 0.0), c + vec2(-1.5, 4.0), c + vec2(5.0, -4.5)], egui::Stroke::new(2.0, GREEN)));
 }
 
-/// `line`: how high its first line is.
-fn bullet(ui: &mut Ui, line: f32, add: impl FnOnce(&mut Ui)) {
+/// Text with a dot in front, and what belongs below it. At least `line` high.
+fn bullet(ui: &mut Ui, line: f32, text: RichText, below: impl FnOnce(&mut Ui)) {
     ui.horizontal_top(|ui| {
         let (r, _) = ui.allocate_exact_size(vec2(14.0, line), Sense::hover());
-        ui.painter().rect_filled(egui::Rect::from_center_size(r.center(), vec2(6.0, 6.0)), CornerRadius::same(3), theme::accent());
-        ui.vertical(add);
+        let middle = ui.vertical(|ui| {
+            let text = egui::WidgetText::from(text).into_galley(ui, Some(egui::TextWrapMode::Wrap), ui.available_width(), egui::TextStyle::Body);
+            // Where the letters of its first line are drawn: each font puts
+            // them somewhere else in the line.
+            let drawn = text.rows.first().map(|l| l.pos.y + l.visuals.mesh_bounds.center().y).filter(|y| y.is_finite());
+            let top = ui.add(Label::new(text)).rect.top();
+            below(ui);
+            top + drawn.unwrap_or(line / 2.0)
+        });
+        let dot = egui::pos2(r.center().x, (middle.inner * 2.0).round() / 2.0);
+        ui.painter().rect_filled(egui::Rect::from_center_size(dot, vec2(6.0, 6.0)), CornerRadius::same(3), theme::accent());
     });
     ui.add_space(4.0);
 }
@@ -3606,9 +3610,7 @@ fn card(ui: &mut Ui, c: &Card, large: bool) {
         ui.add_space(8.0);
     }
     for point in c.shown_points() {
-        bullet(ui, 24.0, |ui| {
-            ui.add(Label::new(RichText::new(point).size(text).color(p.text)).wrap());
-        });
+        bullet(ui, 24.0, RichText::new(point).size(text).color(p.text), |_| {});
     }
 }
 
@@ -5809,32 +5811,37 @@ mod tests {
         let mut st = chosen(&s, MINE);
         *st.yours.field(Ask::Failure, &[]) = "排錯過班".into();
         st.yours.at = Ask::Failure;
-        let ctx = egui::Context::default();
-        theme::apply(&ctx);
-        let (mut found, mut behind) = (vec![], vec![]);
-        for _ in 0..3 {
-            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(360.0, 3000.0))), ..Default::default() };
-            let out = ctx.run_ui(input, |ui| body(ui, "middle", |ui| page(ui, &mut st)));
-            (found, behind) = (vec![], vec![]);
-            for s in &out.shapes {
-                texts(&s.shape, &mut found);
-                boxes(&s.shape, &mut behind);
+        for heiti in [false, true] {
+            let ctx = egui::Context::default();
+            theme::apply(&ctx);
+            if heiti {
+                theme::tests::without_pingfang(&ctx);
             }
+            let (mut found, mut behind) = (vec![], vec![]);
+            for _ in 0..3 {
+                let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(360.0, 3000.0))), ..Default::default() };
+                let out = ctx.run_ui(input, |ui| body(ui, "middle", |ui| page(ui, &mut st)));
+                (found, behind) = (vec![], vec![]);
+                for s in &out.shapes {
+                    texts(&s.shape, &mut found);
+                    boxes(&s.shape, &mut behind);
+                }
+            }
+            let ink = |text: &str| found.iter().find(|(_, g)| g.text() == text).unwrap_or_else(|| panic!("no {text}")).0;
+            for text in [AGAIN, YES] {
+                let at = ink(text).center();
+                let (b, _) = behind.iter().filter(|(r, _)| r.contains(at) && r.height() < 40.0).min_by(|a, b| a.0.area().total_cmp(&b.0.area())).unwrap_or_else(|| panic!("no button around {text}"));
+                assert!(b.width() >= 120.0 && (b.height() - 32.0).abs() <= 2.0, "{text}: {b:?}");
+                assert!((b.center().x - at.x).abs() <= 1.5 && (b.center().y - at.y).abs() <= 2.0, "{text}: {b:?} {at:?}");
+            }
+            let dots: Vec<_> = behind.iter().map(|b| b.0).filter(|r| r.size() == vec2(6.0, 6.0)).collect();
+            assert_eq!(dots.len(), Ask::Failure.hints().len());
+            for (dot, hint) in dots.iter().zip(Ask::Failure.hints()) {
+                let words = ink(t(hint));
+                assert!(words.height() > 25.0 || (dot.center().y - words.center().y).abs() <= 2.0, "{dot:?} {words:?}, Heiti: {heiti}");
+            }
+            assert!(dots.windows(2).all(|d| d[1].top() - d[0].top() <= 45.0), "close together: {dots:?}");
         }
-        let ink = |text: &str| found.iter().find(|(_, g)| g.text() == text).unwrap_or_else(|| panic!("no {text}")).0;
-        for text in [AGAIN, YES] {
-            let at = ink(text).center();
-            let (b, _) = behind.iter().filter(|(r, _)| r.contains(at) && r.height() < 40.0).min_by(|a, b| a.0.area().total_cmp(&b.0.area())).unwrap_or_else(|| panic!("no button around {text}"));
-            assert!(b.width() >= 120.0 && (b.height() - 32.0).abs() <= 2.0, "{text}: {b:?}");
-            assert!((b.center().x - at.x).abs() <= 1.5 && (b.center().y - at.y).abs() <= 2.0, "{text}: {b:?} {at:?}");
-        }
-        let dots: Vec<_> = behind.iter().map(|b| b.0).filter(|r| r.size() == vec2(6.0, 6.0)).collect();
-        assert_eq!(dots.len(), Ask::Failure.hints().len());
-        for (dot, hint) in dots.iter().zip(Ask::Failure.hints()) {
-            let words = ink(t(hint));
-            assert!(words.height() > 25.0 || (dot.center().y - words.center().y).abs() <= 2.0, "{dot:?} {words:?}");
-        }
-        assert!(dots.windows(2).all(|d| d[1].top() - d[0].top() <= 45.0), "close together: {dots:?}");
         clean_up(st);
     }
 

@@ -875,6 +875,7 @@ pub(crate) mod stand {
         book: PathBuf,
         asked: Arc<Mutex<Vec<Value>>>,
         over: Arc<AtomicUsize>,
+        met: Arc<AtomicUsize>,
         go: Sender<()>,
     }
 
@@ -906,13 +907,15 @@ pub(crate) mod stand {
             let url = format!("http://{}/", s.local_addr().unwrap());
             let (asked, over) = (Arc::<Mutex<Vec<Value>>>::default(), Arc::<AtomicUsize>::default());
             let (go, gone) = channel::<()>();
-            let mut gone = Some(gone).filter(|_| waits);
-            let (a, o) = (asked.clone(), over.clone());
+            let gone = Arc::new(Mutex::new(Some(gone).filter(|_| waits)));
+            let answers = Arc::new(answers);
+            let met = Arc::<AtomicUsize>::default();
+            let (a, o, m) = (asked.clone(), over.clone(), met.clone());
             std::thread::spawn(move || {
-                for (n, c) in s.incoming().enumerate() {
+                for c in s.incoming() {
                     let Ok(c) = c else { break };
-                    let (now, later) = answers[n.min(answers.len() - 1)].clone();
-                    let (a, o, wait) = (a.clone(), o.clone(), gone.take());
+                    m.fetch_add(1, Ordering::SeqCst);
+                    let (answers, a, o, gone) = (answers.clone(), a.clone(), o.clone(), gone.clone());
                     std::thread::spawn(move || {
                         let mut r = BufReader::new(c);
                         let mut len = 0;
@@ -925,9 +928,20 @@ pub(crate) mod stand {
                                 len = n.trim().parse().unwrap();
                             }
                         }
+                        // One that was cancelled before all of it was here
+                        // asked nothing.
                         let mut body = vec![0; len];
-                        r.read_exact(&mut body).unwrap();
-                        a.lock().unwrap().push(serde_json::from_slice(&body).unwrap());
+                        if len == 0 || r.read_exact(&mut body).is_err() {
+                            return;
+                        }
+                        let body = serde_json::from_slice(&body).expect("what is asked is JSON");
+                        let n = {
+                            let mut a = a.lock().unwrap();
+                            a.push(body);
+                            a.len() - 1
+                        };
+                        let (now, later) = answers[n.min(answers.len() - 1)].clone();
+                        let wait = if n == 0 { gone.lock().unwrap().take() } else { None };
                         let mut c = r.into_inner();
                         let ev = |v: Value| format!("data: {v}\n\n");
                         let text = |t: &str| ev(json!({"type": "content_block_delta", "delta": {"type": "text_delta", "text": t}}));
@@ -944,7 +958,7 @@ pub(crate) mod stand {
                     });
                 }
             });
-            Stand { url, book, asked, over, go }
+            Stand { url, book, asked, over, met, go }
         }
 
         /// The key is made up.
@@ -964,6 +978,15 @@ pub(crate) mod stand {
         /// Calls that were answered to the end.
         pub fn over(&self) -> usize {
             self.over.load(Ordering::SeqCst)
+        }
+
+        /// Connections, also those that asked nothing.
+        pub fn met(&self) -> usize {
+            self.met.load(Ordering::SeqCst)
+        }
+
+        pub fn address(&self) -> &str {
+            self.url.trim_start_matches("http://").trim_end_matches('/')
         }
     }
 
@@ -1778,6 +1801,39 @@ mod tests {
                 assert!(others + among > 0 || matches!(d.offer(Ask::Leaving), Offer::Directions(_)), "{how}");
             }
         }
+    }
+
+    /// A call that is cancelled may hang up before all of it was sent. That is
+    /// no question, and takes no answer from the ones that are; and each of
+    /// those is one connection, so nothing goes out twice.
+    #[test]
+    fn who_hangs_up_has_asked_nothing() {
+        use std::io::Write;
+        let s = Stand::new(&[GOOD, "- [1] 我沒有管理過海外團隊。"]);
+        for sent in ["", "POST / HTTP/1.1\r\ncontent-", "POST / HTTP/1.1\r\ncontent-length: 90\r\n\r\n", "POST / HTTP/1.1\r\ncontent-length: 90\r\n\r\n{\"model\": "] {
+            std::net::TcpStream::connect(s.address()).unwrap().write_all(sent.as_bytes()).unwrap();
+        }
+        until("they came", || s.met() == 4);
+        let mut d = desk(&s);
+        for (n, first) in ["我想帶更大的團隊", "我沒有管理過海外團隊。"].into_iter().enumerate() {
+            assert!(d.make(wake()));
+            finish(&mut d);
+            assert_eq!(choices(&d, Ask::Leaving)[0].text(), first);
+            until("it is over", || s.over() == n + 1);
+            assert_eq!((s.asked().len(), s.met()), (n + 1, 4 + n + 1));
+        }
+        // Cancelled at any moment: at most the one connection, and the next one
+        // is heard.
+        for wait in 0..20 {
+            assert!(d.make(wake()));
+            std::thread::sleep(std::time::Duration::from_millis(wait));
+            d.cancel();
+        }
+        let asked = s.asked().len();
+        assert!(d.make(wake()));
+        finish(&mut d);
+        assert!(d.problem().is_none() && s.asked().len() > asked, "{:?}", d.problem());
+        assert!(s.asked().len() <= 23 && s.met() <= 4 + 23, "{} of {}", s.asked().len(), s.met());
     }
 
     /// They took the sentence out of what they sent: it isn't saved by
