@@ -157,6 +157,8 @@ const ZH: &[(&str, &str)] = &[
     ("What they want to know", "拆解問題"),
     ("Approach", "思路"),
     ("Only a guess. Say it if it is true", "推測，確認是真的才能說"),
+    ("Your card doesn't say this. Say it if it is true", "原文沒有這一點，確認是真的才能說"),
+    ("Your card: {}", "你的經歷卡：{}"),
     ("On their screen", "畫面"),
     ("From {}: {}", "出處 {}：{}"),
     ("Approaches are not your experience.", "「思路」是處理方式，不是你的經歷。"),

@@ -1472,6 +1472,20 @@ mod tests {
     }
 
     #[test]
+    fn a_point_never_comes_before_its_quote_or_its_mark() {
+        let raw = "Q: 怎麼省錢\n- [2] 費用下降四成\n- [2] 費用下降一半\n- [思路] 我還沒有做過\n";
+        let whole = read(raw).answer;
+        assert_eq!((whole.points.len(), whole.quotes.len()), (3, 2));
+        let mut r = Reading::default();
+        for c in raw.chars() {
+            r.add(&c.to_string(), &cards());
+            let n = r.answer.points.len();
+            assert_eq!(r.answer.points[..], whole.points[..n]);
+            assert_eq!(r.answer.quotes, whole.quotes.iter().filter(|q| q.point < n).cloned().collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
     fn the_other_lines_say_nothing_about_them_either() {
         let a = |s: &str| read(&format!("Q: 題目\n{s}")).answer;
         assert_eq!((a("W: 我有 PMP 證照").parts, a("? 我帶過團隊").gap, a("? I won an award").gap), (String::new(), String::new(), String::new()));
@@ -1711,9 +1725,9 @@ mod tests {
         }
         for (i, p) in a.points.iter().enumerate() {
             let said = a.quotes.iter().find(|q| q.point == i);
-            let from = if p.guess { t("Only a guess. Say it if it is true").into() } else if p.idea { t("Approach").into() } else if p.screen { t("On their screen").into() } else { t("From {}: {}").replacen("{}", &(i + 1).to_string(), 1).replacen("{}", &p.source, 1) };
+            let from = if said.is_some_and(|q| q.missing) { t("Your card doesn't say this. Say it if it is true").into() } else if p.guess { t("Only a guess. Say it if it is true").into() } else if p.idea { t("Approach").into() } else if p.screen { t("On their screen").into() } else { t("From {}: {}").replacen("{}", &(i + 1).to_string(), 1).replacen("{}", &p.source, 1) };
             out.push(format!("{}. {}［{from}］", i + 1, p.text));
-            out.extend(said.map(|q| format!("   經歷卡 {}{}：{}", q.card, if q.missing { "（原文沒有這一點）" } else { "" }, q.text.replace('\n', "／"))));
+            out.extend(said.map(|q| format!("   {}", t("Your card: {}").replace("{}", &q.text.replace('\n', "／")))));
         }
         if a.dropped > 0 && !a.points.is_empty() {
             out.push(t("Left out: {} that didn't match your cards. The answer may have a gap.").replace("{}", &a.dropped.to_string()));
@@ -1752,9 +1766,9 @@ mod tests {
     #[test]
     fn a_dry_run_shows_what_the_app_would() {
         let (r, lost) = dry("Q: 怎麼省錢\nW: 做法\n- [2] 費用下降四成\n- [思路] 我會讓費用下降五成\n- [思路] 我會先看帳單\n? 怎麼算的", &cards());
-        assert_eq!(as_shown(&r), "怎麼省錢\n拆解問題：做法\n建議回答：\n1. 費用下降四成［出處 1：成本］\n   經歷卡 2：費用下降四成\n2. 我會先看帳單［思路］\n有 1 句和經歷卡對不上，沒有顯示；回答可能不連貫。\n請自己補上：怎麼算的\n「思路」是處理方式，不是你的經歷。\n");
+        assert_eq!(as_shown(&r), "怎麼省錢\n拆解問題：做法\n建議回答：\n1. 費用下降四成［出處 1：成本］\n   你的經歷卡：費用下降四成\n2. 我會先看帳單［思路］\n有 1 句和經歷卡對不上，沒有顯示；回答可能不連貫。\n請自己補上：怎麼算的\n「思路」是處理方式，不是你的經歷。\n");
         assert_eq!(lost, ["沒通過檢查：- [思路] 我會讓費用下降五成"]);
-        assert!(as_shown(&dry("Q: 省錢\n- [2] 費用下降一半", &cards()).0).contains("1. 費用下降一半［推測，確認是真的才能說］\n   經歷卡 2（原文沒有這一點）：費用下降四成"));
+        assert!(as_shown(&dry("Q: 省錢\n- [2] 費用下降一半", &cards()).0).contains("1. 費用下降一半［原文沒有這一點，確認是真的才能說］\n   你的經歷卡：費用下降四成"));
         assert!(as_shown(&dry("Q: 省錢\nNOCARD", &cards()).0).contains("經歷卡沒有相關內容"));
         let long = format!("Q: 省錢\n- [思路] 我會{}", ["先看帳單"; 20].join("，"));
         assert!(dry(&long, &cards()).1[0].starts_with("太長"));

@@ -3081,13 +3081,25 @@ fn ai(ui: &mut Ui, c: &Shown) {
             step(ui, i + 1, point.made, |ui| {
                 let color = if point.made { p.secondary } else { p.text };
                 let mut job = egui::text::LayoutJob::default();
-                let kind = if point.guess { "Only a guess. Say it if it is true" } else if point.idea { "Approach" } else if point.screen { "On their screen" } else { "" };
+                let quote = a.quotes.iter().find(|q| q.point == i);
+                let mark = if quote.is_some_and(|q| q.missing) { "Your card doesn't say this. Say it if it is true" } else if point.guess { "Only a guess. Say it if it is true" } else { "" };
+                let kind = if point.idea { "Approach" } else if point.screen { "On their screen" } else { "" };
                 let line = |font_id, color| egui::TextFormat { font_id, color, line_height: Some(25.0), ..Default::default() };
-                if !kind.is_empty() {
-                    job.append(&format!("{}  ", t(kind)), 0.0, line(theme::semibold(SECONDARY), if point.guess { ORANGE } else { theme::accent() }));
+                if !mark.is_empty() {
+                    // On a line of its own, but one text with the sentence:
+                    // neither is there without the other.
+                    let (color, background) = warning_colors(ui.visuals().dark_mode);
+                    let font_id = theme::semibold(SECONDARY + 1.0);
+                    job.append(&format!(" {} ", t(mark)), 0.0, egui::TextFormat { font_id, color, background, line_height: Some(25.0), ..Default::default() });
+                    job.append("\n", 0.0, line(theme::semibold(SECONDARY), color));
+                } else if !kind.is_empty() {
+                    job.append(&format!("{}  ", t(kind)), 0.0, line(theme::semibold(SECONDARY), theme::accent()));
                 }
                 job.append(&point.text, 0.0, line(egui::FontId::proportional(17.0), color));
                 ui.add(Label::new(job).wrap());
+                if let Some(q) = quote {
+                    card_says(ui, (&a.question, i), &q.text);
+                }
             });
         }
         if a.dropped > 0 && !a.points.is_empty() && !c.thinking {
@@ -3116,6 +3128,21 @@ fn ai(ui: &mut Ui, c: &Shown) {
     ui.add_space(4.0);
     ui.add(small(tf("US${} · month US${}", &[&format!("{:.3}", c.cost), &format!("{:.2}", c.month)]), if c.warn { ORANGE } else { p.secondary }));
     ui.add_space(14.0);
+}
+
+/// What their card says, to hold a sentence against: one line of it, and the
+/// rest with a click.
+fn card_says(ui: &mut Ui, of: (&str, usize), text: &str) {
+    let id = egui::Id::new(("card says", of, text));
+    let open = ui.data(|d| d.get_temp::<bool>(id).unwrap_or(false));
+    let line = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join("／");
+    // Quieter than the sentence, and still easy to read.
+    let color = theme::pal(ui).text.lerp_to_gamma(ui.visuals().panel_fill, 0.25);
+    let label = Label::new(RichText::new(tf("Your card: {}", &[&line])).size(SECONDARY + 1.0).color(color)).sense(Sense::click());
+    let r = ui.add(if open { label.wrap() } else { label.truncate() });
+    if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+        ui.data_mut(|d| d.insert_temp(id, !open));
+    }
 }
 
 /// Each card that the answer uses, once, with the sentences it is behind.
@@ -3782,8 +3809,113 @@ mod tests {
         assert!(goes_of(&mut st).looking.is_none() && goes_of(&mut st).agreed.is_none() && shown.contains("已取消。內容沒有送出"), "{shown}");
     }
 
+    const FROM_CARD: &str = "我把盤點分成每週一區，帳料不符從 4% 降到 1.2%。";
+    const ON_CARD: &str = "我把一年一次的大盤點改成每週盤一區，每區排固定的兩個人\n帳料不符從 4% 降到 1.2%，之後三季都沒有再超過 1.5%";
+    const NOT_THERE: &str = "原文沒有這一點，確認是真的才能說";
+    const GUESS: &str = "推測，確認是真的才能說";
+
+    /// One of each, the first `n`.
+    fn mixed(n: usize) -> Shown {
+        use crate::interview::coach::{Point, Quote};
+        let point = |text: &str, source: &str, idea, guess| Point { text: text.into(), source: source.into(), made: false, screen: false, idea, guess };
+        let mut points = vec![point(FROM_CARD, "盤點改成分區", false, false), point("我做這件事時，人力也少了一半。", "盤點改成分區", false, true), point("我會先看最近三個月的帳，再決定從哪一區開始。", "", true, false), point("冷藏倉我還沒有做過。", "", false, true)];
+        let mut quotes = vec![Quote { point: 0, card: 1, text: ON_CARD.into(), missing: false }, Quote { point: 1, card: 1, text: "每區排固定的兩個人".into(), missing: true }];
+        points.truncate(n);
+        quotes.retain(|q| q.point < n);
+        Shown { ai: Ai::Ready, answer: Some(Answer { question: "你怎麼處理庫存誤差？".into(), points, quotes, ..Answer::default() }), ..Shown::default() }
+    }
+
+    /// What is written, and where.
+    fn written(width: f32, dark: bool, c: &Shown) -> Vec<(egui::Rect, Arc<egui::Galley>)> {
+        crate::i18n::CHINESE_HERE.set(true);
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        ctx.set_visuals(if dark { egui::Visuals::dark() } else { egui::Visuals::light() });
+        let mut found = vec![];
+        for _ in 0..3 {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 3000.0))), ..Default::default() };
+            let out = ctx.run_ui(input, |ui| ai(ui, c));
+            found.clear();
+            out.shapes.iter().for_each(|s| texts(&s.shape, &mut found));
+        }
+        found
+    }
+
     #[test]
-    fn the_warning_is_easy_to_read_in_light_and_dark() {
+    fn a_sentence_has_its_cards_words_under_it_and_one_mark() {
+        for width in [360.0, 460.0] {
+            let all = written(width, false, &mixed(4));
+            let find = |text: &str| all.iter().find(|(_, g)| g.text().contains(text)).unwrap_or_else(|| panic!("no {text}"));
+            let (said, quote) = (find(FROM_CARD), find("你的經歷卡：我把一年一次"));
+            assert!(quote.0.top() >= said.0.bottom() - 1.0 && quote.0.bottom() < find("人力也少了一半").0.top(), "right under it");
+            assert!(quote.1.rows.len() == 1 && quote.1.elided && quote.0.right() <= width, "one line: {:?}", quote.0);
+            let size = |g: &egui::Galley| g.job.sections.iter().map(|s| s.format.font_id.size).fold(0.0, f32::max);
+            assert!(size(&quote.1) + 4.0 <= size(&said.1), "the sentence is what stands out");
+            for (text, marks) in [(FROM_CARD, ""), ("人力也少了一半", NOT_THERE), ("我會先看最近", ""), ("冷藏倉我還沒有做過", GUESS)] {
+                let shown = find(text).1.text();
+                assert_eq!(shown.split(text).next().unwrap().trim_end().trim_end_matches("我做這件事時，").trim(), if text.starts_with("我會") { "思路" } else { marks }, "{shown}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_cards_words_open_with_a_click() {
+        let long = "你的經歷卡：我把一年一次的大盤點改成每週盤一區，每區排固定的兩個人／帳料不符從 4% 降到 1.2%，之後三季都沒有再超過 1.5%";
+        let c = mixed(4);
+        for width in [360.0, 460.0] {
+            crate::i18n::CHINESE_HERE.set(true);
+            let ctx = egui::Context::default();
+            theme::install_fonts(&ctx);
+            let mut found: Vec<(egui::Rect, Arc<egui::Galley>)> = vec![];
+            let mut rows = vec![];
+            for n in 0..14 {
+                let mut events = vec![];
+                // A click, and later another one.
+                if let 3..=5 | 9..=11 = n {
+                    let pos = found.iter().find(|(_, g)| g.text() == long).unwrap().0.left_center() + vec2(20.0, 0.0);
+                    events.push(if n % 6 == 3 { egui::Event::PointerMoved(pos) } else { egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: n % 6 == 4, modifiers: Default::default() } });
+                }
+                let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 3000.0))), time: Some(n as f64 * 0.3), events, ..Default::default() };
+                let out = ctx.run_ui(input, |ui| ai(ui, &c));
+                found.clear();
+                out.shapes.iter().for_each(|s| texts(&s.shape, &mut found));
+                let (rect, g) = found.iter().find(|(_, g)| g.text() == long).unwrap();
+                assert!(rect.right() <= width);
+                rows.push((g.rows.len(), g.elided));
+            }
+            assert!(rows[2] == (1, true) && rows[8].0 > 1 && !rows[8].1 && rows[13] == (1, true), "{rows:?}");
+        }
+    }
+
+    #[test]
+    fn what_is_there_stays_where_it_is_as_more_comes() {
+        let place = |c: &Shown| written(360.0, false, c).iter().map(|(r, g)| (g.text().to_string(), *r)).collect::<Vec<_>>();
+        let all = place(&mixed(4));
+        for n in 1..4 {
+            let some = place(&mixed(n));
+            // The sentences, their marks and what the cards say.
+            let own = |t: &str| t.contains("你的經歷卡") || t.contains("庫存誤差") || mixed(n).answer.unwrap().points.iter().any(|p| t.contains(&p.text));
+            assert_eq!(some.iter().filter(|(t, _)| own(t)).count(), 1 + n + n.min(2));
+            assert!(some.iter().filter(|(t, _)| own(t)).all(|s| all.contains(s)), "{n}");
+        }
+    }
+
+    #[test]
+    fn the_marks_are_easy_to_read_in_light_and_dark() {
+        for dark in [false, true] {
+            let all = written(360.0, dark, &mixed(4));
+            for mark in [NOT_THERE, GUESS] {
+                let g = &all.iter().find(|(_, g)| g.text().contains(mark)).unwrap().1;
+                let s = g.job.sections.iter().find(|s| g.text()[s.byte_range.start.0..s.byte_range.end.0].contains(mark)).unwrap();
+                assert_eq!((s.format.color, s.format.background), warning_colors(dark));
+                assert!(contrast(s.format.color, s.format.background) >= 4.5);
+            }
+            let quote = &all.iter().find(|(_, g)| g.text().starts_with("你的經歷卡")).unwrap().1;
+            assert!(quote.job.sections.iter().all(|s| contrast(s.format.color, theme::palette(dark).window) >= 4.5), "{dark}");
+        }
+    }
+
+    fn contrast(a: Color32, b: Color32) -> f64 {
         let light = |c: Color32| {
             let part = |v: u8| {
                 let v = v as f64 / 255.0;
@@ -3791,7 +3923,11 @@ mod tests {
             };
             0.2126 * part(c.r()) + 0.7152 * part(c.g()) + 0.0722 * part(c.b()) + 0.05
         };
-        let contrast = |a: Color32, b: Color32| (light(a) / light(b)).max(light(b) / light(a));
+        (light(a) / light(b)).max(light(b) / light(a))
+    }
+
+    #[test]
+    fn the_warning_is_easy_to_read_in_light_and_dark() {
         for dark in [false, true] {
             let (text, fill) = warning_colors(dark);
             assert!(contrast(text, fill) >= 4.5, "{dark}: {}", contrast(text, fill));
