@@ -3,7 +3,7 @@
 //! Nothing is ever written, and nothing else in those folders is looked at:
 //! not their keys, settings, conversations or databases.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Read as _;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -14,7 +14,7 @@ use anyhow::{Context, Result, ensure};
 use super::cards::Card;
 use super::coach::letters;
 use super::import::{self, Draft};
-use super::secrets::{self, GONE};
+use super::secrets::{self, GONE, ROW};
 
 /// A bigger one isn't notes.
 pub const BYTES: u64 = 200_000;
@@ -261,6 +261,37 @@ fn marks(text: &str) -> Vec<(usize, usize, Option<usize>)> {
     }).collect()
 }
 
+/// As it is written in what goes: the text can't end its own frame.
+pub fn framed(s: &str) -> String {
+    s.replace('<', "＜").replace('>', "＞")
+}
+
+/// Every place in what goes that stands for something taken out: from where to
+/// where, a single one or a row.
+fn gaps(text: &str) -> Vec<(usize, usize)> {
+    let rows = text.match_indices(ROW[0]).filter_map(|(at, head)| {
+        let inside = &text[at + head.len()..];
+        let n = inside.find(|c: char| !c.is_ascii_digit())?;
+        (n > 0 && inside[n..].starts_with(ROW[1])).then(|| (at, at + head.len() + n + ROW[1].len()))
+    });
+    let mut all: Vec<(usize, usize)> = marks(text).into_iter().map(|m| (m.0, m.1)).chain(rows).collect();
+    all.sort();
+    all
+}
+
+/// What tells each of the gaps from the others: its line, the ones above and
+/// below, and which it is on that line. None for those that look the same.
+fn signs(text: &str) -> Vec<Option<String>> {
+    let lines: Vec<&str> = text.split('\n').collect();
+    let line = |n: Option<usize>| n.and_then(|n| lines.get(n)).copied().unwrap_or("\r");
+    let all: Vec<String> = lines.iter().enumerate().flat_map(|(n, l)| {
+        (0..gaps(l).len()).map(move |nth| (n, nth))
+    }).map(|(n, nth)| format!("{}\n{}\n{}\n{nth}", line(n.checked_sub(1)), line(Some(n)), line(Some(n + 1)))).collect();
+    let mut count: HashMap<&str, usize> = HashMap::new();
+    all.iter().for_each(|s| *count.entry(s).or_default() += 1);
+    all.iter().map(|s| (count[s.as_str()] == 1).then(|| s.clone())).collect()
+}
+
 /// The text with something else for each mark.
 fn remark(text: &str, mut with: impl FnMut(&str, Option<usize>) -> String) -> String {
     let (mut out, mut i) = (String::with_capacity(text.len()), 0);
@@ -341,6 +372,9 @@ impl Notes {
         });
         let mut n = 0;
         for round in 0.. {
+            if secrets::stopped() {
+                return n;
+            }
             let sure = secrets::sure(&p.text);
             // What still changes then goes by whole lines, and all at last.
             let mut now = if round < 3 { self.dig(p, &sure, true) } else { self.dig(p, &secrets::on_lines(&p.text, &sure), true) };
@@ -440,9 +474,76 @@ impl Notes {
     /// call that one.
     pub fn parts(&self, pasted: &str) -> Vec<(String, String)> {
         let label = |p: &Piece| if p.file.is_some() { p.label.clone() } else { pasted.to_string() };
-        self.files.iter().chain([&self.pasted]).filter(|p| letters(&p.text) > 0).map(|p| {
-            (label(p), remark(p.text.trim(), |_, _| GONE.into()))
-        }).collect()
+        self.going().map(|p| (label(p), self.sent(p).0)).collect()
+    }
+
+    fn going(&self) -> impl Iterator<Item = &Piece> {
+        self.files.iter().chain([&self.pasted]).filter(|p| letters(&p.text) > 0)
+    }
+
+    /// Which text each of the parts is.
+    pub fn keys(&self) -> Vec<u64> {
+        self.going().map(|p| p.key).collect()
+    }
+
+    /// The text as it goes, and for each gap in it which places it stands for.
+    /// Lines in a row that were taken out are one: nobody reads thirty lines
+    /// that are the same, nor what is between them. Only OpenIV's own count;
+    /// what looks like one and was typed stays as it is.
+    fn sent(&self, p: &Piece) -> (String, Vec<Vec<usize>>) {
+        fn end(row: &mut Vec<(usize, usize)>, out: &mut Vec<String>, of: &mut Vec<Vec<usize>>) {
+            let n: usize = row.iter().map(|r| r.1).sum();
+            if n > 0 {
+                out.push(if n == 1 { GONE.into() } else { format!("{}{n}{}", ROW[0], ROW[1]) });
+                of.push(row.drain(..).map(|r| r.0).collect());
+            }
+        }
+        let own = |id: Option<usize>| id.and_then(|id| self.hole(id)).filter(|h| h.of == p.key);
+        let (mut out, mut of, mut row) = (vec![], vec![], vec![]);
+        for line in p.text.trim().split('\n') {
+            let ids: HashMap<usize, usize> = marks(line).into_iter().filter_map(|m| own(m.2).map(|h| (m.0, h.id))).collect();
+            let all = gaps(line);
+            if let ([(from, to)], Some(h)) = (&all[..], all.first().and_then(|g| ids.get(&g.0)).and_then(|id| self.hole(*id)))
+                && line[..*from].trim().is_empty()
+                && line[*to..].trim().is_empty()
+            {
+                row.push((h.id, h.was.split('\n').filter(|l| !l.trim().is_empty()).count().max(1)));
+                continue;
+            }
+            end(&mut row, &mut out, &mut of);
+            of.extend(all.iter().map(|g| ids.get(&g.0).copied().into_iter().collect::<Vec<_>>()));
+            out.push(remark(line, |_, _| GONE.into()));
+        }
+        end(&mut row, &mut out, &mut of);
+        (out.join("\n"), of)
+    }
+
+    /// The person changed this text on the last page: so it is from now on.
+    /// A gap keeps what can be put back only if the lines around it say which
+    /// one it is. Otherwise it stays a gap: what was there never comes back by
+    /// itself, nor in another place.
+    pub fn rewrite(&mut self, key: u64, now: &str) {
+        let Some(p) = self.files.iter().chain([&self.pasted]).find(|p| p.key == key) else { return };
+        let (old, of) = self.sent(p);
+        let known: HashMap<String, Vec<usize>> = signs(&framed(&old)).into_iter().zip(of).filter_map(|(s, ids)| Some((s?, ids))).collect();
+        let (mut text, mut i) = (String::with_capacity(now.len()), 0);
+        for ((from, to), sign) in gaps(now).into_iter().zip(signs(now)) {
+            text += &now[i..from];
+            match sign.and_then(|s| known.get(&s)).filter(|ids| !ids.is_empty()) {
+                Some(ids) => text += &ids.iter().map(|id| mark(*id)).collect::<Vec<_>>().join("\n"),
+                None => text += &now[from..to],
+            }
+            i = to;
+        }
+        text += &now[i..];
+        let Some(p) = self.files.iter_mut().chain([&mut self.pasted]).find(|p| p.key == key) else { return };
+        for (_, was) in &mut p.allowed {
+            *was = framed(was);
+        }
+        (p.text, p.id) = (text, fresh());
+        // Nothing keeps what they deleted.
+        let left: HashSet<usize> = marks(&p.text).into_iter().filter_map(|m| m.2).collect();
+        self.holes.retain(|h| h.of != key || left.contains(&h.id));
     }
 }
 
@@ -461,7 +562,7 @@ pub fn again(before: &str, now: &str) -> (String, usize) {
     n.pasted.allowed = secrets::lines(&text).iter().map(|f| (f.from, c[f.from..f.to].iter().collect::<String>())).filter(|(_, was)| known.contains(&format!("\n{was}\n"))).collect();
     n.pasted.text = text;
     let gone = n.clean();
-    (remark(&n.pasted.text, |_, _| GONE.into()), gone)
+    (if gone > 0 { n.sent(&n.pasted).0 } else { remark(&n.pasted.text, |_, _| GONE.into()) }, gone)
 }
 
 /// Neither private details nor keys.
@@ -865,6 +966,56 @@ mod tests {
         let missed = still(&[("保險箱喔，先轉左 36 再右 12 再左 71", "36"), ("行李箱的號碼鎖是 3 7 9", "3 7 9"), ("Safe combination: 12 right, 34 left", "34"), ("padlock 8 then 21 then 3", "21")]);
         assert!(missed.is_empty(), "{}", missed.join("\n"));
         all_stay(&["分行保險箱汰換，2024 到 2025 年完成 35 處", "電子鎖產品線負責人，營收成長 20%，3 國上市"]);
+    }
+
+    #[test]
+    fn gaps_in_a_row_are_one_line_and_each_can_be_put_back() {
+        let mut n = Notes::default();
+        n.pasted.text = "開頭\n密碼：Zx81kQ1p\n密碼：Ab77kQ1p\n密碼：Cd55kQ1p\n中間\n［已移除］\n［已移除］\n密碼：Ef33kQ1p\n結尾".into();
+        n.clean();
+        let sent = |n: &Notes| n.parts("a")[0].1.clone();
+        // What they typed themselves counts as nothing and joins nothing.
+        assert_eq!(sent(&n), "開頭\n［已移除，連續 3 行］\n中間\n［已移除］\n［已移除］\n［已移除］\n結尾");
+        let places = n.places();
+        assert_eq!(places.iter().map(|p| (p.line, p.was.clone().unwrap())).collect::<Vec<_>>(), [(2, "密碼：Zx81kQ1p".to_string()), (3, "密碼：Ab77kQ1p".into()), (4, "密碼：Cd55kQ1p".into()), (8, "密碼：Ef33kQ1p".into())]);
+        n.restore(places[1].id);
+        assert_eq!(sent(&n), "開頭\n［已移除］\n密碼：Ab77kQ1p\n［已移除］\n中間\n［已移除］\n［已移除］\n［已移除］\n結尾");
+        assert_eq!(n.clean(), 0, "it stays");
+    }
+
+    /// Four times as much means four times as many letters to look at: counted,
+    /// as seconds depend on what else the Mac does.
+    #[test]
+    fn a_name_over_and_over_is_not_looked_at_over_and_over() {
+        let looked = |unit: &str, letters: usize| {
+            let text = unit.repeat(letters / unit.len());
+            let before = secrets::LOOKED_AT.get();
+            secrets::lines(&text);
+            secrets::LOOKED_AT.get() - before
+        };
+        for unit in ["key=", "pwd=", "token=", "password=", "secret:", "api_key=x&"] {
+            let (short, long) = (looked(unit, 10_000), looked(unit, 40_000));
+            assert!(short > 0 && long < short * 5, "{unit}: {short} {long}");
+        }
+    }
+
+    #[test]
+    fn nothing_unseen_splits_a_secret_and_no_language_loses_a_letter() {
+        // Default_Ignorable_Code_Point and Cf of Unicode 15.1, and the empty
+        // Braille pattern.
+        let unseen = [
+            (0xad, 0xad), (0x34f, 0x34f), (0x61c, 0x61c), (0x115f, 0x1160), (0x17b4, 0x17b5), (0x180b, 0x180f), (0x200b, 0x200f), (0x202a, 0x202e), (0x2060, 0x206f), (0x2800, 0x2800), (0x3164, 0x3164), (0xfe00, 0xfe0f), (0xfeff, 0xfeff), (0xffa0, 0xffa0), (0xfff0, 0xfffc),
+            (0x13430, 0x1343f), (0x1bca0, 0x1bca3), (0x1d173, 0x1d17a), (0xe0000, 0xe0fff),
+        ];
+        let left: Vec<String> = unseen.iter().flat_map(|(a, b)| *a..=*b).filter_map(char::from_u32).filter(|c| secrets::plain(&format!("Zx81{c}kQ1p")) != "Zx81kQ1p").map(|c| format!("{:x}", c as u32)).collect();
+        assert!(left.is_empty(), "{}", left.join(" "));
+        assert!(still(&[("密碼：Zx81\u{200d}kQ\u{fe0f}1p\u{e0101}", "Zx81"), ("密\u{2800}碼：Zx81kQ1p", "Zx81kQ1p"), ("密\u{e0101}碼：Zx81kQ1p", "Zx81kQ1p"), ("密\u{200d}碼：Zx81kQ1p", "Zx81kQ1p")]).is_empty());
+        // Signs of the format that are seen are letters of their languages:
+        // the Arabic year and number signs, the end of a verse, the Syriac
+        // abbreviation, Kaithi numbers.
+        for text in ["السلام عليكم، خبرة ٥ سنوات في المبيعات", "\u{600}١٢ \u{601}٢٠٢٤ \u{602} \u{603} \u{604} \u{605} \u{6dd}٧", "\u{70f}ܐܒ", "\u{8e2}", "\u{890}\u{891}", "\u{110bd}\u{110cd}", "שלום, ניהלתי צוות", "สวัสดีครับ", "नमस्ते", "안녕하세요", "Tiếng Việt", "e\u{301}cole"] {
+            assert_eq!(secrets::plain(text), text);
+        }
     }
 
     #[test]

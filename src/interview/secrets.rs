@@ -9,8 +9,14 @@
 
 mod person;
 
+use std::cell::RefCell;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 /// What stands where something was taken out, with or without its number.
 pub const GONE: &str = "［已移除］";
+/// For lines in a row, around how many they are.
+pub const ROW: [&str; 2] = ["［已移除，連續 ", " 行］"];
 /// Stands for it (and for private details taken out) while looking.
 const HOLE: char = '\u{e000}';
 
@@ -21,12 +27,42 @@ pub struct Found {
     pub to: usize,
 }
 
+thread_local! {
+    /// Set once nobody waits for what this thread looks for any more.
+    static STOP: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+}
+
+/// Does the work, or gives it up soon after `stop` is set: then None.
+pub fn until<R>(stop: Arc<AtomicBool>, work: impl FnOnce() -> R) -> Option<R> {
+    STOP.set(Some(stop));
+    let out = work();
+    let over = stopped();
+    STOP.set(None);
+    (!over).then_some(out)
+}
+
+/// Whether to give up. What was found so far counts for nothing then.
+pub fn stopped() -> bool {
+    STOP.with_borrow(|s| s.as_ref().is_some_and(|s| s.load(Ordering::Relaxed)))
+}
+
+/// Letters that can't be seen and may split a word: Unicode's
+/// Default_Ignorable_Code_Point and Cf, and the empty Braille pattern. Not the
+/// few of Cf that are seen (Prepended_Concatenation_Mark, the Syriac
+/// abbreviation): Arabic years and verses are written with them. Some emoji
+/// look different without, and Persian and Indic letters join differently.
+fn unseen(c: char) -> bool {
+    matches!(c,
+        '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{fff0}'..='\u{fffc}'
+        | '\u{13430}'..='\u{1343f}' | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}')
+}
+
 /// The text with plain spaces and line ends and nothing invisible: the rules
 /// and the person see the same.
 pub fn plain(text: &str) -> String {
     text.replace("\r\n", "\n")
         .chars()
-        .filter(|c| !matches!(c, '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180e}' | '\u{200b}' | '\u{200c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{feff}' | '\u{ffa0}' | '\u{fff9}'..='\u{fffc}' | '\u{e0000}'..='\u{e007f}'))
+        .filter(|c| !unseen(*c))
         .map(|c| match c {
             '\n' | '\r' | '\u{b}' | '\u{c}' | '\u{85}' | '\u{2028}' | '\u{2029}' => '\n',
             HOLE => ' ',
@@ -113,7 +149,7 @@ pub fn lines(text: &str) -> Vec<Found> {
     // Private details that were taken out of the middle of a word: the rest of
     // it may be a part of a key.
     let cut = |c: &[char]| c.windows(4).any(|w| w[1] == HOLE && w[2] == HOLE && w[0].is_ascii_alphanumeric() && w[3].is_ascii_alphanumeric());
-    let mut hit: Vec<bool> = each.iter().map(|(a, b)| is_private(&c[*a..*b], false) || cut(&c[*a..*b])).collect();
+    let mut hit: Vec<bool> = each.iter().map(|(a, b)| !stopped() && (is_private(&c[*a..*b], false) || cut(&c[*a..*b]))).collect();
     for (a, b) in [random(c), commands(c), tables(c), labels(&v)].concat() {
         // Not what was taken out before.
         if !c[a..b].iter().any(|c| c.is_alphanumeric()) {
@@ -824,7 +860,12 @@ impl View {
         let mut v = View { c: vec![], real: vec![], at: vec![] };
         let all: Vec<char> = text.chars().collect();
         let hole = |i: usize| {
-            let end = [&['［', '已', '移', '除'][..], &['［', '已', '遮']].iter().find(|w| all[i..].starts_with(w)).map(|w| i + w.len())?;
+            let row: Vec<char> = ROW[0].chars().collect();
+            if all[i..].starts_with(&row) {
+                let end = run_most(&all, i + row.len(), 9, |c| c.is_ascii_digit());
+                return (end > i + row.len() && at(&all, end, ROW[1])).then(|| end + ROW[1].chars().count());
+            }
+            let end =[&['［', '已', '移', '除'][..], &['［', '已', '遮']].iter().find(|w| all[i..].starts_with(w)).map(|w| i + w.len())?;
             let end = run(&all, end, |c| c == ' ' || c.is_ascii_digit());
             (all.get(end) == Some(&'］')).then_some(end + 1)
         };
@@ -900,7 +941,20 @@ fn at_any(c: &[char], i: usize, word: &str) -> bool {
 
 /// Where the run of characters that are `ok` ends.
 fn run(c: &[char], from: usize, ok: impl Fn(char) -> bool) -> usize {
-    (from..c.len()).find(|i| !ok(c[*i])).unwrap_or(c.len())
+    (from..c.len()).find(|i| tick() && !ok(c[*i])).unwrap_or(c.len())
+}
+
+/// Counts the letters that rules look at, for tests: seconds depend on what
+/// else the Mac does. Always true.
+fn tick() -> bool {
+    #[cfg(test)]
+    LOOKED_AT.set(LOOKED_AT.get() + 1);
+    true
+}
+
+#[cfg(test)]
+thread_local! {
+    pub static LOOKED_AT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// The same, but not further than `most`.
@@ -1456,6 +1510,9 @@ fn labels(v: &View) -> Vec<Range> {
     let c = &v.c[..];
     let mut out = vec![];
     for l in names(c) {
+        if stopped() {
+            break;
+        }
         if let Some((i, how)) = follows(c, &l) {
             value(v, &l, i, how, &mut out);
         }
@@ -1540,7 +1597,8 @@ fn value(v: &View, l: &Label, mut i: usize, how: How, out: &mut Vec<Range>) {
         }
         i = first;
     }
-    let end = (i..c.len()).find(|j| !v.real[*j].is_ascii_graphic() && !v.real[*j].is_alphanumeric() || !c[*j].is_ascii_graphic() || "\"'`|".contains(c[*j]) || at(c, *j, "</")).unwrap_or(c.len());
+    let far = c.len().min(i + FAR);
+    let end = (i..far).find(|j| tick() && (!v.real[*j].is_ascii_graphic() && !v.real[*j].is_alphanumeric() || !c[*j].is_ascii_graphic() || "\"'`|".contains(c[*j]) || at(c, *j, "</"))).unwrap_or(far);
     // "Password=My Pass 1;Database=x"
     if how == How::Assigned && kind == Kind::Password {
         let semi = near(c, i, |c| c.is_ascii_graphic() && c != ';' && c != '=' || c == ' ');

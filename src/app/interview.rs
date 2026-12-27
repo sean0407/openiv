@@ -5,6 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
@@ -21,13 +22,14 @@ use crate::interview::claude::KEY;
 use crate::interview::coach::{Ai, Answer, Shown};
 use crate::interview::import::{self, Organizer, Page};
 use crate::interview::look::{self, Way};
-use crate::interview::memory::{self, Notes};
+use crate::interview::memory::{self, Notes, framed};
 use crate::interview::coach::Setup;
 use crate::interview::once::Running;
 use crate::interview::past::{self, Past};
 use crate::interview::practice;
 use crate::interview::prefs::Prefs;
 use crate::interview::review::{self, Review};
+use crate::interview::secrets;
 use crate::interview::vet::{self, Basic, Done, Finding, Vet};
 use crate::interview::voice::{self, Pace, Tone, Trial, Voice};
 use crate::interview::{Agreed, Consent, Interview, Lang, Line, Log, Phase, Plan, Source, Who};
@@ -217,13 +219,21 @@ struct Goes {
     parts: Vec<Part>,
     /// The parts as they were looked through, one by one.
     known: Vec<String>,
+    /// Which texts of the notes they are, and how they were at first.
+    first: Vec<(u64, String)>,
+    /// Since when the button is there, by the window's clock, and whether it
+    /// may be pressed: the second click of two was meant for another one.
+    since: Option<f64>,
+    armed: bool,
     /// What they said yes to, while it is looked through once more.
     agreed: Option<String>,
-    looking: Option<Receiver<Vec<(String, usize)>>>,
+    looking: Option<(Receiver<Vec<(String, usize)>>, Halt)>,
     /// The whole text and its cost, until something changes.
     whole: Option<(Rc<str>, f64)>,
-    changed: bool,
 }
+
+/// So long the button that sends is there before it takes a click, in seconds.
+const CALM: f64 = 0.5;
 
 /// One of the texts, with its name, which goes too.
 struct Part {
@@ -257,11 +267,6 @@ fn chunks(text: &str) -> Vec<Chunk> {
     }
 }
 
-/// As it is written in what goes: the text can't end its own frame.
-fn framed(s: &str) -> String {
-    s.replace('<', "＜").replace('>', "＞")
-}
-
 impl Part {
     fn new(label: &str, text: &str) -> Part {
         Part { label: framed(label), chunks: chunks(&framed(text)) }
@@ -277,9 +282,10 @@ impl Part {
 }
 
 impl Goes {
-    fn new(parts: &[(String, String)]) -> Goes {
+    fn new(keys: &[u64], parts: &[(String, String)]) -> Goes {
         let parts: Vec<Part> = parts.iter().map(|(l, t)| Part::new(l, t)).collect();
-        Goes { known: parts.iter().map(Part::text).collect(), parts, agreed: None, looking: None, whole: None, changed: false }
+        let known: Vec<String> = parts.iter().map(Part::text).collect();
+        Goes { first: keys.iter().copied().zip(known.iter().cloned()).collect(), known, parts, since: None, armed: false, agreed: None, looking: None, whole: None }
     }
 
     /// Those that have something left.
@@ -298,7 +304,7 @@ impl Goes {
 
     /// They changed something: what they said yes to is another text.
     fn touched(&mut self) {
-        (self.whole, self.agreed, self.changed) = (None, None, true);
+        (self.whole, self.agreed) = (None, None);
     }
 
     /// "I've looked it over": as it is now. What was changed here is looked
@@ -307,21 +313,38 @@ impl Goes {
         self.agreed = Some(self.whole().0.to_string());
         let (tx, rx) = channel();
         let work: Vec<(String, String)> = self.known.iter().cloned().zip(self.parts.iter().map(Part::text)).collect();
+        let halt = Halt::default();
+        let stop = halt.0.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(work.iter().map(|(known, now)| if known == now { (now.clone(), 0) } else { memory::again(known, now) }).collect());
+            let look = || work.iter().map(|(known, now)| if known == now { (now.clone(), 0) } else { memory::again(known, now) }).collect();
+            if let Some(got) = secrets::until(stop, look) {
+                let _ = tx.send(got);
+            }
             drop(tx);
             super::wake();
         });
-        self.looking = Some(rx);
+        self.looking = Some((rx, halt));
+    }
+
+    /// The button is there anew: a click counts once it was there for a moment
+    /// and the mouse was let go since.
+    fn calm(&mut self) {
+        (self.since, self.armed) = (None, false);
+    }
+
+    /// The texts they changed here.
+    fn changes(&self) -> Vec<(u64, String)> {
+        self.first.iter().zip(&self.parts).map(|((key, was), p)| (key, was, p.text())).filter(|(_, was, now)| *was != now).map(|(key, _, now)| (*key, now)).collect()
     }
 
     /// Whether it may go now, or why not.
     fn looked(&mut self) -> Option<Result<(), &'static str>> {
-        let got = self.looking.as_ref()?.try_recv();
+        let got = self.looking.as_ref()?.0.try_recv();
         if matches!(got, Err(TryRecvError::Empty)) {
             return None;
         }
         self.looking = None;
+        self.calm();
         let agreed = self.agreed.take();
         let Ok(got) = got else { return Some(Err("Looking through the text failed. Nothing was sent. Try again.")) };
         if agreed.as_deref() != Some(&*self.whole().0) {
@@ -329,8 +352,12 @@ impl Goes {
         }
         let mut same = true;
         for ((p, known), (text, _)) in self.parts.iter_mut().zip(&mut self.known).zip(got) {
+            // Another kind of space, or something unseen, is nothing they have
+            // to look at again. What goes is what was looked through.
+            let text = framed(&text);
             if p.text() != text {
-                (p.chunks, same) = (chunks(&framed(&text)), false);
+                same &= secrets::plain(&p.text()) == text;
+                p.chunks = chunks(&text);
             }
             *known = p.text();
         }
@@ -347,26 +374,42 @@ struct Scan {
     read: Option<memory::Read>,
     /// The notes without what was taken out, and how much that was.
     done: Receiver<(Notes, usize)>,
+    _halt: Halt,
+}
+
+/// Dropped when nobody waits for it any more, as when it is cancelled or the
+/// window closes: then the work in the background ends, too.
+#[derive(Default)]
+struct Halt(Arc<AtomicBool>);
+
+impl Drop for Halt {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
 }
 
 impl Scan {
     fn start(m: &Memory, read: Option<memory::Read>) -> Scan {
         let (tx, done) = channel();
         let (mut notes, new) = (m.notes.clone(), read.clone());
+        let halt = Halt::default();
+        let stop = halt.0.clone();
         std::thread::spawn(move || {
-            let n = match new {
+            let n = secrets::until(stop, || match new {
                 Some(r) => {
                     notes.add(r);
                     0
                 }
                 None => notes.clean(),
-            };
-            let _ = tx.send((notes, n));
+            });
+            if let Some(n) = n {
+                let _ = tx.send((notes, n));
+            }
             // Also when it failed: then the window has to say so.
             drop(tx);
             super::wake();
         });
-        Scan { version: m.version, read, done }
+        Scan { version: m.version, read, done, _halt: halt }
     }
 }
 
@@ -487,7 +530,7 @@ impl Importing {
                 *m.change() = notes;
                 match (scan.read, n) {
                     (Some(_), _) => {}
-                    (None, 0) => m.goes = Some(Goes::new(&m.all())),
+                    (None, 0) => m.goes = Some(Goes::new(&m.notes.keys(), &m.all())),
                     _ => self.problem = Some("Something was taken out just now. Look over what it was, below the text, and press again.".into()),
                 }
             }
@@ -517,6 +560,27 @@ impl Importing {
         }
     }
 
+    /// They don't want to wait: nothing is sent or added.
+    fn cancel(&mut self) {
+        let Some(m) = &mut self.memory else { return };
+        m.scan = None;
+        if let Some(g) = &mut m.goes {
+            (g.looking, g.agreed) = (None, None);
+            g.calm();
+        }
+        self.problem = Some("Stopped. Nothing was sent, and no file was added.".into());
+    }
+
+    /// Back from the last page, with what they changed there.
+    fn back(&mut self) {
+        self.problem = None;
+        let Some(m) = &mut self.memory else { return };
+        let Some(g) = m.goes.take() else { return };
+        for (key, now) in g.changes() {
+            m.change().rewrite(key, &now);
+        }
+    }
+
     /// Waits for it, in tests.
     fn settle(&mut self) {
         while self.memory.as_ref().is_some_and(Memory::busy) {
@@ -534,6 +598,7 @@ impl Importing {
             Some(m) => {
                 let Some(g) = &mut m.goes else { return };
                 m.parts = g.parts();
+                g.calm();
                 g.whole().0.to_string()
             }
             None => self.text.clone(),
@@ -940,7 +1005,7 @@ impl State {
         if let Some(m) = i.memory.as_mut().filter(|_| how == "busy") {
             let (tx, done) = channel();
             std::mem::forget(tx);
-            m.scan = Some(Scan { version: m.version, read: None, done });
+            m.scan = Some(Scan { version: m.version, read: None, done, _halt: Halt::default() });
         }
         if ["last", "send"].contains(&how) && crate::interview::coach::stand_in().is_some() {
             i.send();
@@ -1726,15 +1791,18 @@ fn whereabouts(ui: &mut Ui, i: &mut Importing) {
     });
 }
 
-/// From a file, page or pasted text to cards, or to the job.
-/// Beside the files and beside the button: where they look.
-fn busy(ui: &mut Ui) {
+/// Beside the files and beside the button: where they look. True: they don't
+/// want to wait.
+fn busy(ui: &mut Ui) -> bool {
     ui.horizontal(|ui| {
         ui.add(egui::Spinner::new().size(14.0));
         ui.add(Label::new(RichText::new(t("Looking for what may be secret or private. You can send it once that is done.")).size(SECONDARY + 1.0)).wrap());
     });
+    ui.add_space(4.0);
+    ui.button(t("Cancel")).clicked()
 }
 
+/// From a file, page or pasted text to cards, or to the job.
 fn importing(ui: &mut Ui, st: &mut State) {
     let Some(mut i) = st.import.take() else { return };
     i.poll();
@@ -1754,6 +1822,7 @@ fn importing(ui: &mut Ui, st: &mut State) {
             goes(ui, st.has_key, &mut i);
             return;
         }
+        let mut cancel = false;
         if let Some(m) = &mut i.memory {
             remembered(ui, m);
         } else {
@@ -1761,7 +1830,7 @@ fn importing(ui: &mut Ui, st: &mut State) {
         }
         if i.memory.as_ref().is_some_and(|m| m.scan.is_some()) {
             ui.add_space(6.0);
-            busy(ui);
+            cancel = busy(ui);
         }
         if i.reading.is_some() || i.memory.as_ref().is_some_and(|m| m.reading.is_some()) {
             ui.add_space(6.0);
@@ -1824,8 +1893,11 @@ fn importing(ui: &mut Ui, st: &mut State) {
         }
         let waits = i.memory.as_ref().is_some_and(Memory::busy);
         if i.memory.as_ref().is_some_and(|m| m.scan.is_some()) {
-            busy(ui);
+            cancel |= busy(ui);
             ui.add_space(6.0);
+        }
+        if cancel {
+            i.cancel();
         }
         if main(ui, if i.memory.is_some() { "See All That Would Go" } else { "Send to Claude" }, enough && st.has_key && !waits) {
             i.send();
@@ -1856,13 +1928,13 @@ fn goes(ui: &mut Ui, has_key: bool, i: &mut Importing) {
         ui.add_space(6.0);
         ui.add(Label::new(RichText::new(text).size(SECONDARY + 1.0).color(ORANGE)).wrap());
     };
-    let warn = "OpenIV's own check misses things, most of all names, illnesses and family details in ordinary sentences. Please read it yourself.";
+    let warn = "OpenIV's own check misses things, most of all names and illnesses in ordinary sentences, and details of family, colleagues, customers or patients. Please read it yourself.";
     let (whole, most) = g.whole();
     let long = whole.chars().count();
     let all: usize = g.parts.iter().filter(|p| !p.empty()).map(|p| p.chunks.len()).sum();
     heading(ui, "All that would go to Claude");
     w::hint(ui, &tf("{} letters in {} sections, nothing left out. Read down to the end. You can delete and change anything right here.", &[&long.to_string(), &all.to_string()]));
-    problem(ui, t(warn));
+    warning(ui, t(warn));
     let (mut n, mut touched) = (0, false);
     for part in &mut g.parts {
         // What is empty doesn't go, and neither does its name.
@@ -1891,7 +1963,7 @@ fn goes(ui: &mut Ui, has_key: bool, i: &mut Importing) {
     }
     ui.add_space(12.0);
     w::hint(ui, &tf("This is the end of the text. It costs at most US${}.", &[&format!("{:.2}", most + 0.005)]));
-    problem(ui, t(warn));
+    warning(ui, t(warn));
     if long > import::ROOM {
         problem(ui, &tf("It is {} letters long, and {} fit. Shorten it or take a file away before you send it: OpenIV doesn't cut anything off.", &[&long.to_string(), &import::ROOM.to_string()]));
     }
@@ -1899,22 +1971,54 @@ fn goes(ui: &mut Ui, has_key: bool, i: &mut Importing) {
         problem(ui, t(e));
     }
     let looking = g.looking.is_some();
+    let mut cancel = false;
     if looking {
         ui.add_space(6.0);
-        busy(ui);
+        cancel = busy(ui);
     }
     ui.add_space(8.0);
-    let on = has_key && !looking && !touched && long <= import::ROOM && enough(&whole);
+    let (now, down) = ui.input(|i| (i.time, i.pointer.any_down()));
+    // Never later than now, by whichever clock.
+    let since = g.since.map_or(now, |s| s.min(now));
+    g.since = Some(since);
+    let on = has_key && g.armed && !looking && !touched && long <= import::ROOM && enough(&whole);
     let text = RichText::new(t("I've Looked It Over, Send")).font(theme::semibold(BODY));
     let b = if on { Button::new(text.color(Color32::WHITE)).fill(theme::accent()) } else { Button::new(text) };
     if ui.add_enabled(on, b.min_size(vec2(120.0, 32.0))).clicked() {
         i.problem = None;
         g.agree();
     }
-    ui.add_space(6.0);
-    if ui.add_enabled(!looking, Button::new(t(if g.changed { "Back, Without What I Changed Here" } else { "Back to the Files and Texts" }))).clicked() {
-        (m.goes, i.problem) = (None, None);
+    // From the next frame on: the end of a click that began too early is none.
+    if !g.armed && !looking {
+        g.armed = now - since >= CALM && !down;
+        ui.ctx().request_repaint_after(Duration::from_secs_f64((since + CALM - now).clamp(0.02, CALM)));
     }
+    ui.add_space(6.0);
+    let back = ui.add_enabled(!looking, Button::new(t("Back to the Files and Texts"))).clicked();
+    if cancel {
+        i.cancel();
+    } else if back {
+        i.back();
+    }
+}
+
+/// What a warning is written with, and on what: it has to be easy to read.
+fn warning_colors(dark: bool) -> (Color32, Color32) {
+    let fill = if dark { Color32::from_rgb(0x46, 0x36, 0x1c) } else { Color32::from_rgb(0xff, 0xf0, 0xd9) };
+    (theme::palette(dark).text, fill)
+}
+
+/// The one sentence nobody should miss.
+fn warning(ui: &mut Ui, text: &str) {
+    let (color, fill) = warning_colors(ui.visuals().dark_mode);
+    ui.add_space(6.0);
+    let r = egui::Frame::new().fill(fill).corner_radius(CornerRadius::same(6)).inner_margin(Margin { left: 14, right: 10, top: 8, bottom: 8 }).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.add(Label::new(RichText::new(text).font(theme::semibold(SECONDARY + 2.0)).color(color)).wrap());
+    });
+    let mut bar = r.response.rect;
+    bar.max.x = bar.min.x + 4.0;
+    ui.painter().rect_filled(bar, CornerRadius { nw: 6, sw: 6, ne: 0, se: 0 }, ORANGE);
 }
 
 /// The texts from AI memory, each to look over and change, and what was taken
@@ -1992,7 +2096,7 @@ fn noted(ui: &mut Ui, m: &mut Memory) {
     }
     heading(ui, "Taken out as secret or private");
     w::card(ui, |ui| {
-        w::hint(ui, &tf("{} places. Wherever there may be a password, a key or something private, OpenIV takes out the whole line first, and you can put it back. Real keys by their form and addresses with a password stay out.", &[&places.len().to_string()]));
+        w::hint(ui, &tf("{} places. OpenIV takes out whole lines that look like a password, a key or private details. It misses some, so please read the text yourself. What is no secret can be put back, except real keys by their form and addresses with a password.", &[&places.len().to_string()]));
         if places.iter().any(|p| p.was.is_some()) && ui.button(t(if m.reveal { "Hide What It Was" } else { "Show What It Was" })).clicked() {
             m.reveal = !m.reveal;
         }
@@ -3133,19 +3237,20 @@ mod tests {
         pressed(width, "", add)
     }
 
+    fn texts(s: &egui::Shape, out: &mut Vec<(egui::Rect, Arc<egui::Galley>)>) {
+        match s {
+            egui::Shape::Text(t) => out.push((t.visual_bounding_rect(), t.galley.clone())),
+            egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, out)),
+            _ => {}
+        }
+    }
+
     /// The same after a click on this text, if any.
     fn pressed(width: f32, press: &str, mut add: impl FnMut(&mut Ui)) -> String {
         crate::i18n::CHINESE_HERE.set(true);
         let ctx = egui::Context::default();
         theme::install_fonts(&ctx);
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 6000.0));
-        fn texts(s: &egui::Shape, out: &mut Vec<(egui::Rect, Arc<egui::Galley>)>) {
-            match s {
-                egui::Shape::Text(t) => out.push((t.visual_bounding_rect(), t.galley.clone())),
-                egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, out)),
-                _ => {}
-            }
-        }
         let mut found = vec![];
         for n in 0..9 {
             let mut events = vec![];
@@ -3153,7 +3258,7 @@ mod tests {
                 let pos = found.iter().find(|(_, g): &&(egui::Rect, Arc<egui::Galley>)| g.text() == press).unwrap_or_else(|| panic!("no {press}")).0.center();
                 events.push(if n == 3 { egui::Event::PointerMoved(pos) } else { egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: n == 4, modifiers: Default::default() } });
             }
-            let input = egui::RawInput { screen_rect: Some(screen), time: Some(n as f64 * 0.05), events, ..Default::default() };
+            let input = egui::RawInput { screen_rect: Some(screen), time: Some(n as f64 * 0.3), events, ..Default::default() };
             let mut out = ctx.run_ui(input, |ui| body(ui, "drawn", &mut add));
             out.textures_delta.clear();
             found.clear();
@@ -3249,7 +3354,7 @@ mod tests {
         let sent = at(&mut st).sent();
         assert!(sent.contains("第 0 個") && sent.contains("第 1 個") && sent.matches("【Claude Code · a-file").count() == 2 && sent.contains("銷售報表") && !sent.contains("ghp_") && !sent.contains("a-project"), "{sent}");
         let shown = drawn(360.0, |ui| importing(ui, &mut st));
-        for text in ["共 2 處", "先整行拿掉", "可以放回", "不能放回", "第 1 行", "公司機密", "現在還不會送出", "看要送出的全文", "已讀入", "只給你看，不會送出"] {
+        for text in ["共 2 處", "看起來像密碼、金鑰或個資的行，OpenIV 會先整行拿掉。它會漏，請自己看過", "可以放回", "不能放回", "第 1 行", "公司機密", "現在還不會送出", "看要送出的全文", "已讀入", "只給你看，不會送出"] {
             assert!(shown.contains(text), "{text}\n{shown}");
         }
         assert!(!shown.contains("審查素材"), "no check for an AI's rules");
@@ -3309,7 +3414,7 @@ mod tests {
         for text in [&format!("全文共 {} 字，分成 {} 段", whole.chars().count(), fields.len()), "第 1 段，共", "第 159 件事", "全文到這裡結束", SEND] {
             assert!(shown.contains(text), "{text}\n{shown}");
         }
-        assert_eq!(shown.matches("自動檢查會漏，尤其是一般句子裡的人名、病情和家人資料，請自己看過").count(), 2, "above it and at the button");
+        assert_eq!(shown.matches("自動檢查會漏，尤其是一般句子裡的人名、病情，以及家人、同事、客戶或病人的資料，請自己看過").count(), 2, "above it and at the button");
         assert!(shown.find("第 159 件事") < shown.find(SEND), "the button is below the end");
         pressed(360.0, SEND, |ui| importing(ui, &mut st));
         let i = st.import.as_mut().unwrap();
@@ -3328,7 +3433,7 @@ mod tests {
         g.touched();
         st.import.as_mut().unwrap().settle();
         let shown = drawn(360.0, |ui| importing(ui, &mut st));
-        assert!(st.import.as_ref().unwrap().drafts.is_none() && shown.contains("按下之後內容又改了") && shown.contains("不保留這裡的修改"), "{shown}");
+        assert!(st.import.as_ref().unwrap().drafts.is_none() && shown.contains("按下之後內容又改了"), "{shown}");
         // Said again, it goes as it is now. Back from the drafts, once more.
         for _ in 0..2 {
             pressed(360.0, SEND, |ui| importing(ui, &mut st));
@@ -3358,7 +3463,7 @@ mod tests {
             });
         }
         let whole = goes_of(&mut st).whole().0;
-        assert!(whole.ends_with("我寫過 ＜12＞ 份銷售報表，都準時交出，主管很滿意。") && !whole.contains("25 人") && goes_of(&mut st).changed, "{whole}");
+        assert!(whole.ends_with("我寫過 ＜12＞ 份銷售報表，都準時交出，主管很滿意。") && !whole.contains("25 人") && goes_of(&mut st).changes().len() == 1, "{whole}");
     }
 
     #[test]
@@ -3409,7 +3514,105 @@ mod tests {
         g.whole = Some((whole, 0.1));
         pressed(360.0, SEND, |ui| importing(ui, &mut st));
         assert!(goes_of(&mut st).looking.is_none() && st.import.as_ref().unwrap().drafts.is_none());
-        assert!(pressed(360.0, "回上一頁，不保留這裡的修改", |ui| importing(ui, &mut st)).contains("看要送出的全文"));
+        assert!(pressed(360.0, "回上一頁", |ui| importing(ui, &mut st)).contains("看要送出的全文"));
+    }
+
+    /// Two quick clicks on the page before: the second one lands on the button
+    /// that sends, which wasn't there when they began.
+    #[test]
+    fn the_second_of_two_clicks_sends_nothing() {
+        let mut st = last_page(LONG);
+        // It may have been drawn already, by another clock.
+        goes_of(&mut st).calm();
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let frame =|st: &mut State, time: f64,events: Vec<egui::Event>| {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(360.0, 1500.0))), time: Some(time), events, ..Default::default() };
+            let out = ctx.run_ui(input, |ui| importing(ui, st));
+            let mut found = vec![];
+            out.shapes.iter().for_each(|s| texts(&s.shape, &mut found));
+            found.iter().find(|(_, g)| g.text() == SEND).map(|f| f.0.center())
+        };
+        frame(&mut st, 10.0, vec![]);
+        let pos = frame(&mut st, 10.02, vec![]).expect(SEND);
+        let mouse = |pressed| vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }];
+        // At once; and pressed too early but let go later.
+        for (down, up) in [(10.05, 10.1), (10.15, 10.2), (10.4, 10.7)] {
+            frame(&mut st, down, mouse(true));
+            frame(&mut st, (down + up) / 2.0, vec![]);
+            frame(&mut st, up, mouse(false));
+            assert!(goes_of(&mut st).looking.is_none() && goes_of(&mut st).agreed.is_none(), "{down} to {up}");
+        }
+        for (n, time) in [10.8, 10.85, 10.9].into_iter().enumerate() {
+            frame(&mut st, time, if n == 0 { vec![] } else { mouse(n == 1) });
+        }
+        assert!(goes_of(&mut st).looking.is_some(), "a click of its own does");
+    }
+
+    /// Looked through twice: the first time, something is taken out.
+    fn second_look(text: &str) -> State {
+        let mut st = last_page(text);
+        assert!(st.import.as_ref().unwrap().memory.as_ref().unwrap().goes.is_none());
+        pressed(360.0, "看要送出的全文", |ui| importing(ui, &mut st));
+        st.import.as_mut().unwrap().settle();
+        st
+    }
+
+    #[test]
+    fn what_they_changed_on_the_last_page_is_still_so_on_the_page_before() {
+        let mut st = second_look(&format!("{LONG}\n密碼：Zx81kQ1p\n我帶過三個實習生\n女朋友很支持我\n結尾"));
+        let g = goes_of(&mut st);
+        let c = &mut g.parts[0].chunks[0];
+        c.text = c.text.replace("女朋友很支持我\n", "").replace("結尾", "新的結尾");
+        g.touched();
+        assert!(pressed(360.0, "回上一頁", |ui| importing(ui, &mut st)).contains("看要送出的全文"));
+        let i = st.import.as_mut().unwrap();
+        let m = i.memory.as_ref().unwrap();
+        assert!(m.goes.is_none() && !m.notes.pasted.text.contains("女朋友") && !m.notes.pasted.text.contains("Zx81kQ1p") && m.notes.pasted.text.contains("新的結尾"), "{}", m.notes.pasted.text);
+        // What was taken out can still be put back, where it was.
+        let places = m.notes.places();
+        assert!(places.len() == 1 && places[0].was.as_deref() == Some("密碼：Zx81kQ1p"), "{places:?}");
+        pressed(360.0, "看要送出的全文", |ui| importing(ui, &mut st));
+        st.import.as_mut().unwrap().settle();
+        let whole = goes_of(&mut st).whole().0;
+        assert!(whole.contains("三個實習生\n新的結尾") && !whole.contains("女朋友") && !whole.contains("Zx81kQ1p"), "{whole}");
+    }
+
+    #[test]
+    fn another_kind_of_space_is_nothing_that_was_taken_out() {
+        let mut st = last_page(LONG);
+        let g = goes_of(&mut st);
+        g.parts[0].chunks[0].text += "\n我也\t帶過\u{a0}三個\u{200b}新人";
+        g.touched();
+        pressed(360.0, SEND, |ui| importing(ui, &mut st));
+        let i = st.import.as_mut().unwrap();
+        i.settle();
+        let sent = memory::whole(&i.memory.as_ref().unwrap().parts);
+        assert!(i.drafts.is_some() && i.problem.is_none() && sent.ends_with("我也 帶過 三個新人"), "{:?} {sent}", i.problem);
+    }
+
+    #[test]
+    fn a_row_of_gaps_is_one_line_and_what_is_shown_is_what_goes() {
+        let secrets: String = (0..30).map(|n| format!("密碼：Zx{n}81kQ1p\n")).collect();
+        let mut st = second_look(&format!("{LONG}\n{secrets}我帶過三個實習生\n［已移除，連續 9 行］\n密碼：Ab77kQ1p\n結尾"));
+        let whole = goes_of(&mut st).whole().0;
+        let label = goes_of(&mut st).parts[0].label.clone();
+        assert_eq!(&*whole, format!("【{label}】\n{LONG}\n［已移除，連續 30 行］\n我帶過三個實習生\n［已移除，連續 9 行］\n［已移除］\n結尾"));
+        let shown = drawn(360.0, |ui| importing(ui, &mut st));
+        for text in [whole.split_once('\n').unwrap().1, &format!("全文共 {} 字，分成 1 段", whole.chars().count()), &format!("這段 {} 字", whole.chars().count() - label.chars().count() - 3)] {
+            assert!(shown.contains(text), "{text}\n{shown}");
+        }
+        // Changed elsewhere, a row is still one that can be put back.
+        let g = goes_of(&mut st);
+        g.parts[0].chunks[0].text = g.parts[0].chunks[0].text.replace("結尾", "新的結尾");
+        g.touched();
+        pressed(360.0, SEND, |ui| importing(ui, &mut st));
+        let i = st.import.as_mut().unwrap();
+        i.settle();
+        assert!(i.drafts.take().is_some(), "{:?}", i.problem);
+        assert!(memory::whole(&i.memory.as_ref().unwrap().parts).contains("［已移除，連續 30 行］"));
+        pressed(360.0, "回上一頁", |ui| importing(ui, &mut st));
+        assert_eq!(st.import.as_ref().unwrap().memory.as_ref().unwrap().notes.places().len(), 30);
     }
 
     /// A page with this pasted, and the scan in the test's hands.
@@ -3420,7 +3623,7 @@ mod tests {
         let m = i.memory.as_mut().unwrap();
         m.change().pasted.text = text.into();
         let (tx, done) = channel();
-        m.scan = Some(Scan { version: m.version, read: None, done });
+        m.scan = Some(Scan { version: m.version, read: None, done, _halt: Halt::default() });
         (st.has_key, st.import) = (true, Some(i));
         (st, tx)
     }
@@ -3439,6 +3642,95 @@ mod tests {
         let i = st.import.as_ref().unwrap();
         assert!(shown.contains("沒有送出") && !shown.contains("正在找") && i.drafts.is_none() && i.memory.as_ref().unwrap().scan.is_none(), "{shown}");
         assert!(!shown.contains("已移除所有"), "never promised");
+    }
+
+    /// The thread in the background holds the other end of the flag.
+    fn ends(halt: Arc<AtomicBool>) -> Duration {
+        let at = Instant::now();
+        while Arc::strong_count(&halt) > 1 && at.elapsed() < Duration::from_secs(60) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        at.elapsed()
+    }
+
+    #[test]
+    fn a_scan_can_be_cancelled_and_ends_with_the_window() {
+        let long = "我帶過 25 人的門市團隊，負責 a1 b2 c3 的盤點 key=。\n".repeat(3_000);
+        let start = |st: &mut State| {
+            let i = st.import.as_mut().unwrap();
+            i.send();
+            i.memory.as_ref().unwrap().scan.as_ref().unwrap()._halt.0.clone()
+        };
+        let page = |text: &str| {
+            let mut st = State::new();
+            st.for_test(vec![]);
+            let mut i = Importing { memory: Some(Memory::new(vec![])), ..Importing::new(Into::Cards) };
+            i.memory.as_mut().unwrap().change().pasted.text = text.into();
+            (st.has_key, st.import) = (true, Some(i));
+            st
+        };
+        // How long it takes when nobody stops it.
+        let mut st = page(&long);
+        let at = Instant::now();
+        start(&mut st);
+        st.import.as_mut().unwrap().settle();
+        let whole = at.elapsed();
+        // Cancelled: said, and the text is as it was.
+        let mut st = page(&long);
+        let halt = start(&mut st);
+        st.import.as_mut().unwrap().cancel();
+        let took = ends(halt);
+        assert!(took * 3 < whole, "{took:?} of {whole:?}");
+        let i = st.import.as_ref().unwrap();
+        assert!(i.memory.as_ref().unwrap().scan.is_none() && i.memory.as_ref().unwrap().notes.pasted.text == long && i.problem.as_deref().is_some_and(|p| p.starts_with("Stopped")));
+        // The window closes.
+        let halt = start(&mut st);
+        st.closed();
+        assert!(st.import.is_none());
+        let took = ends(halt);
+        assert!(took * 3 < whole, "{took:?} of {whole:?}");
+        // The button, on either page.
+        let (mut st, _tx) = scanning(LONG);
+        let shown = pressed(360.0, "取消", |ui| importing(ui, &mut st));
+        assert!(st.import.as_ref().unwrap().memory.as_ref().unwrap().scan.is_none() && shown.contains("已取消。內容沒有送出") && !shown.contains("正在找"), "{shown}");
+        let mut st = last_page(LONG);
+        let g = goes_of(&mut st);
+        let (_tx, rx) = channel();
+        (g.looking, g.agreed) = (Some((rx, Halt::default())), Some("x".into()));
+        let shown = pressed(360.0, "取消", |ui| importing(ui, &mut st));
+        assert!(goes_of(&mut st).looking.is_none() && goes_of(&mut st).agreed.is_none() && shown.contains("已取消。內容沒有送出"), "{shown}");
+    }
+
+    #[test]
+    fn the_warning_is_easy_to_read_in_light_and_dark() {
+        let light = |c: Color32| {
+            let part = |v: u8| {
+                let v = v as f64 / 255.0;
+                if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * part(c.r()) + 0.7152 * part(c.g()) + 0.0722 * part(c.b()) + 0.05
+        };
+        let contrast = |a: Color32, b: Color32| (light(a) / light(b)).max(light(b) / light(a));
+        for dark in [false, true] {
+            let (text, fill) = warning_colors(dark);
+            assert!(contrast(text, fill) >= 4.5, "{dark}: {}", contrast(text, fill));
+        }
+        // As it was.
+        assert!(contrast(ORANGE, theme::palette(false).window) < 4.5);
+        // Neither of the two is written in orange any more.
+        let mut st = last_page(LONG);
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let mut found = vec![];
+        for _ in 0..3 {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(360.0, 1500.0))), ..Default::default() };
+            let out = ctx.run_ui(input, |ui| importing(ui, &mut st));
+            found.clear();
+            out.shapes.iter().for_each(|s| texts(&s.shape, &mut found));
+        }
+        let warnings: Vec<_> = found.iter().filter(|(_, g)| g.text().starts_with("自動檢查會漏")).collect();
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings.iter().all(|(_, g)| g.job.sections.iter().all(|s| s.format.color != ORANGE)));
     }
 
     #[test]
