@@ -307,7 +307,7 @@ impl Unit {
     }
 
     fn fits(self, card: Unit) -> bool {
-        self == card || matches!((self, card), (Unit::Plain, Unit::Counter(_)) | (Unit::Counter(_), Unit::Plain))
+        self == card || matches!((self, card), (Unit::Counter('個'), Unit::Counter(_)) | (Unit::Plain, Unit::Counter(_)) | (Unit::Counter(_), Unit::Plain))
     }
 }
 
@@ -372,6 +372,57 @@ fn plainly(n: String, by: f64, unit: Unit) -> (String, Unit) {
     }
 }
 
+/// "thirty-seven" and "four hundred twenty" in digits, and "兩成二" as 22%.
+/// One word up to twelve, or a vague one ("hundreds"), stays as it is.
+fn spelled(s: &str) -> String {
+    const TEENS: [&str; 7] = ["thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen"];
+    const TENS: [&str; 8] = ["twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"];
+    let at = |all: &[&str], w: &str| all.iter().position(|x| *x == w);
+    let value = |w: &str| (w == "one").then_some(1).or(at(&WORDS, w).map(|i| i + 2)).or(at(&TEENS, w).map(|i| i + 13)).or(at(&TENS, w).map(|i| i * 10 + 20));
+    let mut s = s.to_string();
+    if s.contains('成') {
+        let digits = [('一', 1), ('二', 2), ('兩', 2), ('三', 3), ('四', 4), ('五', 5), ('六', 6), ('七', 7), ('八', 8), ('九', 9)];
+        for (a, n) in digits {
+            for (b, m) in digits {
+                s = s.replace(&format!("{a}成{b}"), &format!("{n}{m}%"));
+            }
+        }
+    }
+    let mut out = String::new();
+    // What the words so far come to, the last of them, and how they were written.
+    let mut run: Option<(usize, usize, String)> = None;
+    let end = |run: &mut Option<(usize, usize, String)>, out: &mut String| {
+        if let Some((sum, _, raw)) = run.take() {
+            let words = raw.trim_end_matches(|c: char| !c.is_ascii_alphabetic());
+            *out += &if sum > 12 { format!("{sum}{}", &raw[words.len()..]) } else { raw };
+        }
+    };
+    for piece in s.split_inclusive(|c: char| !c.is_ascii_alphabetic()) {
+        let word = piece.trim_end_matches(|c: char| !c.is_ascii_alphabetic());
+        let v = value(word);
+        match run.as_mut().filter(|(_, _, raw)| raw.ends_with([' ', '-'])) {
+            Some((_, 100, raw)) if word == "and" => *raw += piece,
+            Some((sum, last, raw)) if v.is_some_and(|v| (*last == 100 && v < 100) || (*last >= 20 && *last < 100 && v < 10)) => {
+                (*sum, *last) = (*sum + v.unwrap_or(0), v.unwrap_or(0));
+                *raw += piece;
+            }
+            Some((sum, last, raw)) if word == "hundred" && *last < 20 => {
+                (*sum, *last) = (*sum * 100, 100);
+                *raw += piece;
+            }
+            _ => {
+                end(&mut run, &mut out);
+                match v {
+                    Some(v) => run = Some((v, v, piece.into())),
+                    None => out += piece,
+                }
+            }
+        }
+    }
+    end(&mut run, &mut out);
+    out
+}
+
 /// From 2 on.
 const WORDS: [&str; 11] = ["two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve"];
 
@@ -379,6 +430,7 @@ const WORDS: [&str; 11] = ["two", "three", "four", "five", "six", "seven", "eigh
 fn numbers(s: &str) -> Vec<(String, Unit)> {
     let s: String = s.to_lowercase().chars().map(|c| if ('\u{ff01}'..='\u{ff5e}').contains(&c) { char::from_u32(c as u32 - 0xfee0).unwrap_or(c) } else { c }).collect();
     let hanzi = |c: char| "一二兩三四五六七八九十百千".contains(c);
+    let s = spelled(&s);
     let mut out = vec![];
     let mut rest = s.as_str();
     while let Some(c) = rest.chars().next() {
@@ -432,7 +484,10 @@ fn numbers(s: &str) -> Vec<(String, Unit)> {
 /// Every number in `point` is on the card, counting the same thing.
 pub(super) fn holds(point: &str, card: &Card) -> bool {
     let known = numbers(&format!("{}\n{}\n{}", card.title, card.keywords, card.points));
-    numbers(point).iter().all(|(n, unit)| known.iter().any(|(k, u)| k == n && unit.fits(*u)))
+    let said = numbers(point);
+    // "from 26 minutes to 9" are minutes too.
+    let same = |unit: Unit, u: Unit| unit == Unit::Plain && said.iter().any(|(_, other)| *other == u);
+    said.iter().all(|(n, unit)| known.iter().any(|(k, u)| k == n && (unit.fits(*u) || same(*unit, *u))))
 }
 
 /// A few of something to list ("兩個方向", "three steps") is no claim.
@@ -483,7 +538,7 @@ fn clauses(s: &str) -> Vec<String> {
 const FEATS: [(&[&str], &[&str]); 3] = [
     (&["冠軍", "得獎", "獲獎", "得過", "拿過", "獎項", "店長獎", "員工獎", "第一名", "金牌", "獲選", "表揚", " won ", " award ", " awards ", " prize ", " champion ", " medal ", " top seller "], &["獎", "冠軍", "第一", "選", "表揚", "won", "award", "prize", "champion", "medal", "top", "best"]),
     (&["帶過", "帶領過", "領導過", "管理過", "管過", "帶領了", "帶出", " led a team", " led teams", " led the team", " managed a team", " managed teams", " supervised ", " team of "], &["帶", "領", "管", "團隊", "主管", "店長", "經理", "組長", "lead", "led", "manag", "supervis", "team", "head"]),
-    (&["業績成長了", "業績翻", "營收翻", "翻倍", "翻了一倍", "業績第一", "銷售第一", "賣到第一", " grew ", " doubled ", " tripled ", " exceeded ", " outsold ", " record sales "], &["業績", "營收", "成長", "提升", "增", "倍", "sales", "revenue", "grew", "grow", "increas", "doubl", "record"]),
+    (&["業績成長了", "業績翻", "營收翻", "翻倍", "翻了一倍", "砍半", "減半", "腰斬", " by half ", " in half ", "業績第一", "銷售第一", "賣到第一", " grew ", " doubled ", " tripled ", " exceeded ", " outsold ", " record sales "], &["業績", "營收", "成長", "提升", "增", "倍", "sales", "revenue", "grew", "grow", "increas", "doubl", "record", "half", "半", "50%"]),
 ];
 
 /// The same, of what they would do as well ("我會帶領團隊"): only a feat when
@@ -522,12 +577,12 @@ fn denies(c: &str) -> bool {
 /// "如果客人不滿意", "once the paint has dried": nothing in it has happened.
 fn supposes(c: &str) -> bool {
     let s = c.trim();
-    starts(s, &["如果", "若", "要是", "萬一", "假如", "假設", "一旦", "只要", "除非", "即使", "就算", "直到", "遇到", "碰到", "等", "當", "看到", "發現"]) && !starts(s, &["當過", "當上", "當年", "遇到過", "碰到過", "看到過"]) || has(s, &["遇到", "碰到"]) && !s.contains('過') || ["時", "時候", "的話"].iter().any(|w| s.ends_with(w)) || starts(c, &[" if ", " when ", " whenever ", " once ", " until ", " unless ", " as soon as ", " as long as ", " should ", " even if ", " while "])
+    starts(s, &["如果", "若", "要是", "萬一", "假如", "假設", "一旦", "只要", "除非", "即使", "就算", "直到", "遇到", "碰到", "等", "當", "看到", "發現"]) && !starts(s, &["當過", "當上", "當年", "遇到過", "碰到過", "看到過"]) || has(s, &["遇到", "碰到"]) && !s.contains('過') || ["時", "時候", "的話"].iter().any(|w| s.ends_with(w)) || starts(c, &[" if ", " when ", " whenever ", " once ", " until ", " unless ", " as soon as ", " as long as ", " should ", " even if ", " while ", " given ", " suppose "])
 }
 
 /// Says what they would do: "我會", "我想先", "I'd".
 fn would(c: &str) -> bool {
-    has(c, &["我會", "我也會", "我都會", "我就會", "我還會", "我一定會", "我想", "我希望", " i would ", " i'd ", " i'll ", " i will "])
+    has(c, &["我會", "我打算", "我也會", "我都會", "我就會", "我還會", "我一定會", "我想", "我希望", " i would ", " i'd ", " i'll ", " i will "])
 }
 
 /// Results that aren't on `card` (or, without one, anywhere in `known`).
@@ -540,13 +595,13 @@ fn made_up(s: &str, card: Option<&Card>, known: &Card) -> bool {
     let mut later = false;
     clauses(s).iter().any(|c| {
         later |= would(c);
-        if supposes(c) || denies(c) {
+        if supposes(c) || denies(c) || starts(c, &[" by day ", " by week ", " by month "]) {
             return false;
         }
         // Not of those they would ask: "請帶過團隊的同事".
         let own = !["人", "同事", "前輩", "主管", "師傅"].iter().any(|w| c.contains(&format!("過的{w}")) || c.contains(&format!("過團隊的{w}")));
         let feat = FEATS.iter().any(|(words, proof)| has(c, words) && !has(&on_card, proof)) || (!later && has(c, &LED) && !has(c, &["應該", "需要", "通常"]) && !has(&on_card, FEATS[1].1) && !has(&on_card, FEATS[2].1));
-        let result = has(c, &["成長", "提升", "提高", "增加", "降", "減", "省", "翻", "瘦", "賺", "縮短", "達", "突破", "下滑", " grow", " increas", " cut ", " cuts ", " cutting ", " reduc", " sav", " doubl", " tripl", " rais", " boost", " improv", " lift", " drop", " lower", " hit ", " sell "]);
+        let result = has(c, &["成長", "提升", "提高", "增加", "降", "減", "省", "翻", "瘦", "賺", "縮短", "達", "突破", "下滑", " grow", " increas", " cut ", " cuts ", " cutting ", " reduc", " sav", " doubl", " tripl", " rais", " boost", " improv", " lift", " drop", " lower", " hit ", " sell ", " brought in "]);
         let number = !holds(c, known)
             && numbers(c).iter().any(|(n, unit)| {
                 let n = n.parse::<f64>().unwrap_or(f64::MAX);
@@ -599,7 +654,7 @@ fn zh_not_about_them(c: &str, later: bool) -> bool {
     let supposed = supposes(&c);
     let me = c.contains('我');
     // "確認過", "超過"; and "做過" only of those they would ask.
-    let done = c.char_indices().filter(|(_, c)| *c == '過').any(|(i, _)| !c[..i].ends_with(|b| "看認問試查論談量對聽測經透超通不太難走".contains(b)) && !starts(&c[i + 3..], &["程", "濾", "去", "期", "渡", "多", "的人", "的同事", "的前輩", "的主管", "的師傅"]));
+    let done = c.char_indices().filter(|(_, c)| *c == '過').any(|(i, _)| !c[..i].ends_with(|b| "看認問試查論談量對聽測經透超通不太難走掃期".contains(b)) && !starts(&c[i + 3..], &["程", "濾", "去", "期", "渡", "多", "的人", "的同事", "的前輩", "的主管", "的師傅"]));
     if supposed && !me && !has(&c, &["當年", "當初", "那時", "去年", "年前", "曾"]) {
         return true;
     }
@@ -608,7 +663,7 @@ fn zh_not_about_them(c: &str, later: bool) -> bool {
     }
     let mine = c.match_indices('我').all(|(i, w)| {
         let (before, rest) = (&c[..i], c[i + w.len()..].trim_start_matches('們').trim_start());
-        if let Some(rest) = rest.strip_prefix('會').or(starts(rest, &["也會", "都會", "就會", "還會", "一定會"]).then_some(rest)) {
+        if let Some(rest) = rest.strip_prefix('會').or(rest.strip_prefix("打算")).or(starts(rest, &["也會", "都會", "就會", "還會", "一定會"]).then_some(rest)) {
             return acts(rest);
         }
         // What they want is a motive, unless it is the next thing to do.
@@ -627,20 +682,20 @@ fn zh_not_about_them(c: &str, later: bool) -> bool {
     // Without a subject it may well be them: "是護理師", "有執照".
     let selves: &[&str] = if later { &["作為", "是", "也會", "也能", "也有", "也是", "很"] } else { &["作為", "是", "有", "能", "會", "可以", "也", "還", "當", "很", "沒", "未"] };
     let bare = starts(&c, selves) && !has(&c, &["就", "再", "先"]);
-    if bare || c.ends_with('了') && !(later && has(&c, &["先", "再", "就"])) {
+    if bare || c.ends_with('了') && !c.contains("不代表") && !(later && has(&c, &["先", "再", "就"])) {
         return false;
     }
     let years = numbers(&c).iter().any(|(_, u)| *u == Unit::Measure('年')) && !starts(&c, &["第"]) && !c.ends_with("年後");
     let when = letters(&c) <= 14 && (c.ends_with(|c| "前後時中內週天月期裡上下間候始段班".contains(c)) || starts(&c, &["第", "到職", "一開始", "為", "針對", "對", "關於", "至於", "在"]));
     let view = has(&c, &["通常", "往往", "多半", "應該", "要", "最", "比", "是", "會", "能", "可以", "需", "不", "重要", "關鍵", "常", "才", "就", "都", "容易", "怕", "代表", "取決", "看"]);
-    !years && (later || when || view)
+    !years && (later || when || view || starts(&c, &["先", "再"]))
 }
 
 fn en_not_about_them(c: &str, later: bool, asks: bool) -> bool {
     let c = ["customer experience", "user experience", "their experience", "guest experience", "patient experience"].iter().fold(c.to_string(), |c, w| c.replace(w, "service"));
     let words: Vec<&str> = c.split_whitespace().skip_while(|w| ["and", "but", "so", "because", "then", "or", "since"].contains(w)).collect();
     let supposed = supposes(&format!(" {} ", words.join(" ")));
-    if has(&c, &MINE) || has(&c, &[" as a former ", " years as ", " years running "]) || (has(&c, &[" myself ", " to me "]) && !would(&c)) {
+    if has(&c, &MINE) || has(&c, &[" as a former ", " years as ", " years running "]) || ((c.contains(" me ") && !later && !supposed || c.contains(" myself ")) && !c.contains(" would ") && !would(&c)) {
         return false;
     }
     let is_past = |w: &str| (w.len() > 3 && w.ends_with("ed") && !w.ends_with("eed")) || ["won", "led", "done", "ran", "made", "built", "had", "did", "been", "grew", "took", "sold", "taught", "ran", "wrote", "held", "got", "went"].contains(&w);
@@ -656,7 +711,7 @@ fn en_not_about_them(c: &str, later: bool, asks: bool) -> bool {
             }
             "we" if ["are", "have", "agreed"].contains(&next) => true,
             "i" | "we" if i > 0 && ["before", "until", "unless"].contains(&words[i - 1]) => !is_past(next) && !["have", "am", "was"].contains(&next),
-            "i" | "we" => ["think", "believe", "can", "could", "need", "see", "find", "hear", "get", "should", "go", "decide", "understand", "reach", "leave", "finish", "notice", "don't", "can't", "cannot", "agree", "learn", "arrive", "join", "touch", "commit", "promise", "would", "will", "know", "use"].contains(&next) || (supposed && (["was", "were"].contains(&next) && c.contains(" in charge ") || next == "have" && !is_past(after().nth(1).unwrap_or_default()))),
+            "i" | "we" => ["think", "believe", "can", "could", "need", "see", "find", "hear", "get", "should", "go", "decide", "understand", "reach", "leave", "finish", "notice", "don't", "can't", "cannot", "agree", "learn", "arrive", "join", "touch", "commit", "promise", "would", "will", "know", "use"].contains(&next) || (supposed && (["was", "were"].contains(&next) && c.contains(" in charge ") || ["haven't", "don't"].contains(&next) || next == "have" && !is_past(after().nth(1).unwrap_or_default()))),
             "i've" => supposed && !["led", "won", "run", "managed", "worked", "done", "sold", "built", "taught"].contains(&next),
             "i'm" | "mine" | "we've" => false,
             "my" => words.get(i + 1).is_some_and(|w| ["manager", "supervisor", "notes", "plan", "first", "update", "name", "number", "suggestion", "reasoning", "progress", "findings", "questions", "lead", "work", "view", "thinking", "shift", "day", "colleagues", "team", "side", "part", "estimate"].contains(w)),
@@ -672,11 +727,15 @@ fn en_not_about_them(c: &str, later: bool, asks: bool) -> bool {
     if ["having", "being", "backed", "drawing", "trained", "with", "given"].contains(&first) && !["with", "given"].contains(&first) || first == "as" && ["a", "an", "someone"].contains(&second) || first == "with" && !later || ["after", "before"].contains(&first) && ["running", "leading", "managing", "working", "teaching", "selling", "building", "growing", "winning", "years"].contains(&second) {
         return false;
     }
+    // "like the ones that brought in more".
+    if words.windows(2).any(|w| ["that", "which"].contains(&w[0]) && (is_past(w[1]) || ["brought", "gave", "kept", "already"].contains(&w[1]))) {
+        return false;
+    }
     if supposed || would(&c) || later || (asks && ["what", "how", "who", "which", "where", "why", "is", "are", "do", "does", "can", "could", "would", "will"].contains(&first)) {
         return supposed || !(is_past(first) || (has(&c, &[" was ", " were ", " had ", " did "]) && !has(&c, &[" what ", " who ", " how ", " why ", " where ", " whether ", " if "])));
     }
     let lead = ["in", "on", "at", "within", "during", "by", "for", "from", "before", "after", "over", "under", "through", "first", "to", "until"].contains(&first) && words.len() <= 10;
-    let states = words.iter().any(|w| ["is", "are", "isn't", "aren't", "can", "should", "needs", "need", "must", "matters", "matter", "comes", "come", "starts", "start", "usually", "often", "tends", "tend", "means", "takes", "take", "depends", "helps", "help", "makes", "make", "works", "work", "beats", "costs", "want", "wants", "most", "always", "never", "think", "believe"].contains(w));
+    let states = words.iter().any(|w| ["is", "are", "isn't", "aren't", "can", "should", "needs", "need", "must", "matters", "matter", "comes", "come", "starts", "start", "usually", "often", "tends", "tend", "means", "takes", "take", "depends", "helps", "help", "makes", "make", "works", "work", "beats", "costs", "want", "wants", "most", "always", "never", "would", "think", "believe"].contains(w));
     let past = !has(&c, &[" is ", " are ", " be ", " get ", " gets "]) && words.iter().any(|w| is_past(w)) || has(&c, &[" was ", " were ", " had ", " did "]);
     (lead || states) && !past
 }
@@ -706,7 +765,7 @@ fn kind(s: &str, card: Option<&Card>, known: &Card) -> Option<Kind> {
     let mut later = false;
     let idea = all.iter().all(|c| {
         let fine = not_about_them(c, later, asks);
-        later |= would(c);
+        later |= would(c) || c.starts_with(" 先");
         fine
     });
     Some(if idea { Kind::Idea } else { Kind::Guess })
@@ -1264,7 +1323,7 @@ mod tests {
         }
         all.extend(["我會想問：第一年成功的標準是什麼？", "第一年成功的標準是什麼？", "客人通常在意的是多久能修好，我會先講時間。", "我認為安全比進度重要。", "前兩週我會先熟悉流程。", "What does success look like in the first year?", "Most delays start with unclear requests, so I would write them down first.", "I think safety comes before speed."].map(String::from));
         all.extend(["我會先問清楚兩件事各自的截止時間和延誤後果，再排先後。", "如果兩件趕不完，我會把時間衝突同時告訴兩位主管，請他們決定順序。", "另外兩位我會回覆大概順序，能用備用機或遠端先頂著的就先頂著，若是帳號或網路大範圍異常就立刻通報主管。"].map(String::from));
-        all.extend(["我會請資深同事先看過我的草稿，再送出去。", "如果市場上很少這種人，我會拿數據和主管討論放寬哪一項。", "為了這個目標，我會先把時間放在大綱上，寧可少接幾篇臨時稿。", "民眾抱怨的往往不是規定，而是沒有人告訴他要等多久。", "I'd rather tell a client early that we are late than surprise them.", "In my first week, I would sit in on every handover.", "Until the results are confirmed, I would tell the family only what we know."].map(String::from));
+        all.extend(["我會請資深同事先看過我的草稿，再送出去。", "如果市場上很少這種人，我會拿數據和主管討論放寬哪一項。", "為了這個目標，我會先把時間放在大綱上，寧可少接幾篇臨時稿。", "民眾抱怨的往往不是規定，而是沒有人告訴他要等多久。", "I'd rather tell a client early that we are late than surprise them.", "In my first week, I would sit in on every handover.", "Until the results are confirmed, I would tell the family only what we know.", "如果兩張急件撞在一起，我會先確認誰的交期過了就無法補救。", "我打算三天內讀完現有的測試案例。", "課本上完了不代表學生學會了，我認為要看他們能不能自己用出來。", "出貨前掃過一次條碼還不夠，高單價品項最好由第二個人再對一次。", "換到沒碰過的控制器時，先空跑兩次、確認原點，再放料也不遲。", "Given a controller I haven't used, I'd finish the manual before touching the feed override.", "By day ninety, the goal would be to run a Friday close with nobody backing me up.", "Suppose half the backlog is duplicates; clearing those first would be the obvious move."].map(String::from));
         assert_eq!(missorted(&all, &["idea"]), [""; 0]);
     }
 
@@ -1286,7 +1345,7 @@ mod tests {
             all.push(format!("{me}, so I would start with the team."));
             all.push(format!("I would start with the team, as {}.", me.to_lowercase().replace("i ", "I ")));
         }
-        all.extend(["我會照我以前的方法做", "我會說日文", "我會操作堆高機", "我會寫程式", "我會是最適合的人選", "我會用十年經驗帶新人", "我會先學，也已經考到證照了", "I would bring my ten years of sales", "I would be the best choice", "I'd won two awards", "我會照之前帶團的方式安排。", "在科技業打滾多年，我會先談規格。", "當年業績翻倍時，我會先謝謝團隊。", "等我接手，營收就翻倍，我會繼續。", "到了現場我就搞定，我會繼續這樣做。", "靠著一級技術士的底子，我會先檢查線路。", "Numbers come easily to me, so I would check the budget first.", "As someone who trained nurses, I'd begin with the basics.", "I would run it the way I ran my cafe.", "I would lean on my nursing background."].map(String::from));
+        all.extend(["我會照我以前的方法做", "我會說日文", "我會操作堆高機", "我會寫程式", "我會是最適合的人選", "我會用十年經驗帶新人", "我會先學，也已經考到證照了", "I would bring my ten years of sales", "I would be the best choice", "I'd won two awards", "我會照之前帶團的方式安排。", "在科技業打滾多年，我會先談規格。", "當年業績翻倍時，我會先謝謝團隊。", "等我接手，營收就翻倍，我會繼續。", "到了現場我就搞定，我會繼續這樣做。", "靠著一級技術士的底子，我會先檢查線路。", "Numbers come easily to me, so I would check the budget first.", "As someone who trained nurses, I'd begin with the basics.", "I would run it the way I ran my cafe.", "I would lean on my nursing background.", "碰到艙位吃緊，我會靠過去把延誤率砍半的那張追蹤表先盯住截關日。", "SAP is new territory for me, though I'd happily drill on it after hours.", "What pulls me toward dispatch work is that untangling a messy route is genuinely fun.", "I'd organize volunteers first, then draft grants like the ones that brought in $250,000 for us."].map(String::from));
         assert_eq!(missorted(&all, &["guess", "out"]), [""; 0]);
     }
 
@@ -1330,6 +1389,19 @@ mod tests {
         ] {
             assert_eq!(sorted(on, &format!("- [1] {line}")), want, "{line}");
         }
+    }
+
+    #[test]
+    fn numbers_may_be_said_in_words() {
+        for (on, line) in [
+            ("37 trucks, 2 depots", "I was juggling thirty-seven trucks spread across two depots."), ("3 levels, 54 learners", "I taught fifty-four learners split over three levels."), ("Build time 26 min to 9 min", "A twenty-six min build dropped to nine."), ("Build time 26 minutes to 9 minutes", "A twenty-six minute build dropped to nine."),
+            ("Events up to 420 covers", "Some events ran as high as four hundred twenty covers."), ("Events up to 420 covers", "Some events ran as high as four hundred and twenty covers."), ("30 meters, finished in 6 weeks", "The mural ran thirty meters, finished within six weeks."), ("任教 4 班，共 128 人", "我一共教四個班，加起來一百二十八個學生。"), ("用水減少 22%", "改了灌溉方式之後，用水少了兩成二。"),
+        ] {
+            assert_eq!(sorted(on, &format!("- [1] {line}")), "card", "{line}");
+            assert_eq!(sorted("0", &format!("- [1] {line}")), "out", "{line}");
+        }
+        assert_eq!(spelled("thirty-seven, twelve or two, hundreds, a hundred"), "37, twelve or two, hundreds, a hundred");
+        assert_eq!(sorted("Manages appointment calendar", "- [1] I would apply the rules I used to cut patient wait times by half."), "out");
     }
 
     #[test]
