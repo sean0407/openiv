@@ -146,6 +146,7 @@ const ZH: &[(&str, &str)] = &[
     ("Their question", "面試官的問題"),
     ("What they want to know", "拆解問題"),
     ("Approach", "思路"),
+    ("Only a guess. Say it if it is true", "推測，確認是真的才能說"),
     ("On their screen", "畫面"),
     ("From {}: {}", "出處 {}：{}"),
     ("Approaches are not your experience.", "「思路」是處理方式，不是你的經歷。"),

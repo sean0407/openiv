@@ -2075,10 +2075,10 @@ fn ai(ui: &mut Ui, c: &Shown) {
             step(ui, i + 1, point.made, |ui| {
                 let color = if point.made { p.secondary } else { p.text };
                 let mut job = egui::text::LayoutJob::default();
-                let kind = if point.idea { "Approach" } else if point.screen { "On their screen" } else { "" };
+                let kind = if point.guess { "Only a guess. Say it if it is true" } else if point.idea { "Approach" } else if point.screen { "On their screen" } else { "" };
                 let line = |font_id, color| egui::TextFormat { font_id, color, line_height: Some(25.0), ..Default::default() };
                 if !kind.is_empty() {
-                    job.append(&format!("{}  ", t(kind)), 0.0, line(theme::semibold(SECONDARY), theme::accent()));
+                    job.append(&format!("{}  ", t(kind)), 0.0, line(theme::semibold(SECONDARY), if point.guess { ORANGE } else { theme::accent() }));
                 }
                 job.append(&point.text, 0.0, line(egui::FontId::proportional(17.0), color));
                 ui.add(Label::new(job).wrap());
@@ -2182,7 +2182,7 @@ mod tests {
 
     #[test]
     fn a_card_from_before_makes_room_for_the_answer() {
-        let point = crate::interview::coach::Point { text: "一句".into(), source: "卡".into(), made: false, screen: false, idea: false };
+        let point = crate::interview::coach::Point { text: "一句".into(), source: "卡".into(), made: false, screen: false, idea: false, guess: false };
         let shown = |ai, thinking, points: usize| Shown { ai, thinking, answer: Some(Answer { from: Some(10.0), points: vec![point.clone(); points], ..Answer::default() }), ..Shown::default() };
         assert!(in_the_way(&shown(Ai::Ready, false, 1), 5.0) && in_the_way(&shown(Ai::Failed(String::new()), true, 0), 5.0));
         assert!(!in_the_way(&shown(Ai::Ready, false, 1), 12.0), "a newer one");
