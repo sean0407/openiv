@@ -1082,9 +1082,44 @@ mod tests {
             let field = d.field(Ask::WhyYou, &[]).clone();
             assert!(field.lines().any(|l| in_order(l).is_some_and(|at| l[at..].contains(item))), "{text}: {field:?}");
         }
-        // The item before such a line is whole.
-        let c = check(item, &from("- 帶過海外團隊\n還沒做過的事：\n- 開過新店")).expect("an item of its own");
-        assert_eq!(c.under, "");
+    }
+
+    /// Words right below an item may go on in it and turn it around, with a
+    /// colon or without; a blank line, another item or a heading ends it.
+    #[test]
+    fn an_item_with_words_right_below_it_isnt_shown() {
+        let (zh, en) = ("帶過海外團隊", "Led the overseas team");
+        for (item, text) in [
+            (zh, "- 帶過海外團隊\n的人是：\n- 小王"),
+            (zh, "- 帶過海外團隊\n還沒做過的事：\n- 開過新店"),
+            (zh, "- 帶過海外團隊\n的人是小王"),
+            (zh, "- 帶過海外團隊\n**的人是小王**\n- 開過新店"),
+            (zh, "1. 帶過海外團隊\n的人是：\n2. 小王"),
+            (zh, "- 開過新店\n  - 帶過海外團隊\n的人是：\n- 小王"),
+            (zh, "# 工作\n- 帶過海外團隊。\n這是小王做的。\n\n# 別的\n- 開過新店"),
+            (zh, "- 帶過海外團隊\n| 小王 | 做的 |"),
+            (zh, "- 帶過海外團隊\r\n的人是：\r\n- 小王"),
+            // Its own further line first.
+            ("帶過海外團隊 三年", "- 帶過海外團隊\n  三年\n的人是：\n- 小王"),
+            (en, "- Led the overseas team\nwas done by:\n- Amy"),
+            (en, "- Led the overseas team\nwas what Amy did."),
+            (en, "* Led the overseas team\n**Not done yet:**\n* Opened a store"),
+        ] {
+            assert_eq!(check(item, &from(text)), None, "{text}");
+        }
+        for (item, text) in [
+            (zh, "- 帶過海外團隊\n\n還沒做過的事：\n- 開過新店"),
+            (zh, "- 帶過海外團隊\n\n我喜歡門市。"),
+            (zh, "- 帶過海外團隊\n- 開過新店"),
+            (zh, "- 帶過海外團隊\n  - 開過新店\n我喜歡門市。"),
+            (zh, "- 帶過海外團隊\n# 還沒做過的事\n- 開過新店"),
+            (zh, "- 帶過海外團隊"),
+            ("帶過海外團隊 三年", "- 帶過海外團隊\n  三年\n\n我喜歡門市。"),
+            (en, "- Led the overseas team\n\nNot done yet:\n- Opened a store"),
+            (en, "- Led the overseas team\n## Not done yet\n- Opened a store"),
+        ] {
+            assert_eq!(check(item, &from(text)).unwrap_or_else(|| panic!("it ends there: {text}")).under, "", "{text}");
+        }
     }
 
     /// What comes after it may take it back: then nothing there is shown.
@@ -1275,6 +1310,9 @@ mod tests {
                         continue;
                     };
                     assert!(!nothing && lines[i].0 != Is::Table, "{case}");
+                    // Words right below an item may go on in it.
+                    let right_below = lines[i + 1..].iter().map(|l| l.0).find(|l| *l != Is::More);
+                    assert!(!matches!((lines[i].0, right_below), (Is::Item(_), Some(Is::Plain | Is::Table))), "{case}");
                     let before = &part[..at];
                     let mut must: Vec<usize> = heads.iter().map(|h| h.1).collect();
                     let mut may = vec![];
