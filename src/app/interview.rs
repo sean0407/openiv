@@ -4767,7 +4767,7 @@ mod tests {
     const NOT_YOURS: &str = "不是從你的資料來的";
     const GOES: &str = "填了的內容，面試和練習時會送給 Claude";
     const FROM: &str = "來源：Claude Code · a.md";
-    const MINE: &str = "- 我想帶更大的團隊\n\n我在門市帶過 25 人的團隊，想帶更大的團隊。\n三年後想負責整個北區的門市營運。\n我想離家近一點，也想固定休週末。";
+    const MINE: &str = "- 我想帶更大的團隊\n\n# 工作\n我在門市帶過 25 人的團隊，想帶更大的團隊。\n三年後想負責整個北區的門市營運。\n我想離家近一點，也想固定休週末。";
     const ANSWER: &str = "- [1] 我想帶更大的團隊\n- [1] 我想離家近一點，也想固定休週末。\n- [5] 三年後想負責整個北區的門市營運。";
     /// All six in one line, the button that opens it, and the one that closes it.
     const DONE: &str = "6 題都填好了";
