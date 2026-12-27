@@ -42,7 +42,7 @@ impl Card {
 
 /// Lower case, one way to write each character, and single spaces for
 /// everything that isn't a letter or digit.
-pub(super) fn normal(s: &str) -> String {
+fn normal(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         let c = match c {
@@ -72,7 +72,7 @@ fn latin(c: char) -> bool {
 }
 
 /// The text as Latin words and single other characters.
-pub(super) fn pieces(normal: &str) -> Vec<String> {
+fn pieces(normal: &str) -> Vec<String> {
     let mut out: Vec<String> = vec![];
     let mut open = false;
     for c in normal.chars() {

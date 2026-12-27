@@ -171,10 +171,10 @@ impl Material {
         self.cards.iter().find(|c| has(&c.1, &q)).map(|c| Some(c.0.clone())).or_else(|| has(&self.resume, &q).then_some(None))
     }
 
-    /// These words prove something: a weakness or a failure doesn't.
+    /// These words prove something: a weakness, a failure or a disagreement doesn't.
     fn proves(&self, quote: &str) -> bool {
         let q = key(quote);
-        q.chars().count() > 1 && self.cards.iter().filter(|c| !Ask::titled(&c.0).is_some_and(Ask::no_merit)).map(|c| &c.1).chain([&self.resume]).any(|t| has(t, &q))
+        q.chars().count() > 1 && self.cards.iter().filter(|c| !Ask::titled(&c.0).is_some_and(Ask::happened)).map(|c| &c.1).chain([&self.resume]).any(|t| has(t, &q))
     }
 
     /// It names nothing about the person that has no place here, and no
@@ -188,7 +188,7 @@ impl Material {
 }
 
 /// Letters to compare, where "1.5" isn't "15" and "12%" isn't "12".
-pub(super) fn key(s: &str) -> String {
+fn key(s: &str) -> String {
     let c: Vec<char> = s.chars().collect();
     let digit = |i: usize| c.get(i).is_some_and(|c| c.is_ascii_digit());
     let kept: String = (0..c.len())
@@ -202,7 +202,7 @@ pub(super) fn key(s: &str) -> String {
 }
 
 /// `q` is in `text`, and not as a part of a longer number.
-pub(super) fn has(text: &str, q: &str) -> bool {
+fn has(text: &str, q: &str) -> bool {
     let number = |c: Option<char>| c.is_some_and(|c| c.is_ascii_digit() || c == '點');
     !q.is_empty()
         && text.match_indices(q).any(|(i, _)| {
@@ -228,7 +228,7 @@ fn short(s: &str) -> String {
 }
 
 /// Quotation marks that Claude may put around a quote.
-pub(super) fn unquoted(s: &str) -> &str {
+fn unquoted(s: &str) -> &str {
     s.trim().trim_matches(['「', '」', '"', '“', '”', '『', '』'])
 }
 

@@ -839,7 +839,6 @@ const ZH: &[(&str, &str)] = &[
     ("Six questions only you can answer", "只有你知道的 6 題"),
     ("What you fill in here goes to Claude when you practice and in the interview.", "填了的內容，面試和練習時會送給 Claude。"),
     ("Question {} of {}", "第 {} 題，共 {} 題"),
-    ("In your own text: {}", "根據你的資料：{}"),
     ("Not from what you gave: a direction only", "不是從你的資料來的，只是方向"),
     ("Add a sentence about your own situation.", "請補一句你自己的情況。"),
     ("Only you know this one. Things to think about:", "這題只有你知道，可以想想："),
@@ -858,7 +857,9 @@ const ZH: &[(&str, &str)] = &[
     ("There are no new choices: {}", "沒有新的選項：{}"),
     ("It found nothing in your text that answers these questions.", "在你的資料裡找不到能回答這些題目的句子。"),
     ("To pick from sentences of your own, use “From an AI's Memory…” below first. OpenIV forgets what you sent when it quits: after that, import it again.", "想從自己說過的話裡挑選，請先用下方的「導入 AI 記憶…」。你送出的內容不會存檔，重開 OpenIV 後要重新導入。"),
-    ("All six are filled in. You can come back and change them any time.", "6 題都填好了，隨時可以回來改。"),
+    ("All six are filled in", "6 題都填好了"),
+    ("Open to Change", "展開修改"),
+    ("There is another card with this title. What shows here is the first one under “My experience cards”.", "還有一張同標題的卡片。這裡顯示的是「我的經歷卡」裡的第一張。"),
     ("Why do you want to change jobs, or why did you leave the last one?", "你為什麼想換工作，或離開上一份工作？"),
     ("What is a real weakness of yours, and what do you do about it now?", "你真正的缺點是什麼？現在怎麼改？"),
     ("When did something fail or a decision turn out wrong, and what did you change afterwards?", "說一次失敗或做錯決定的經過。之後你改了什麼？"),
@@ -1015,7 +1016,7 @@ mod tests {
     /// egui's own widgets don't translate: their text must come through t.
     #[test]
     fn no_text_goes_to_egui_untranslated() {
-        let ui = [include_str!("app/ui.rs"), include_str!("app/interview.rs")].map(|s| s.split("#[cfg(test)]").next().unwrap()).concat();
+        let ui = [include_str!("app/mod.rs"), include_str!("app/ui.rs"), include_str!("app/widgets.rs"), include_str!("app/preview.rs"), include_str!("app/interview.rs")].map(code).concat();
         for call in ["ui.label(\"", ".button(\"", "Button::new(\"", "RichText::new(\"", "on_hover_text(\"", "hint_text(\""] {
             for (i, _) in ui.match_indices(call) {
                 let text = ui[i + call.len()..].split('"').next().unwrap();

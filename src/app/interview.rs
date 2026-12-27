@@ -56,6 +56,10 @@ pub struct State {
     cards_file: std::path::PathBuf,
     /// The questions that only they can answer.
     yours: Desk,
+    /// They are all filled in, and shown nevertheless.
+    unfolded: bool,
+    /// An answer was deleted, and another card has the same title.
+    another: bool,
     /// A self-test: scrolled to them, and this much further.
     jump: Option<f32>,
     /// The cards on disk differ.
@@ -706,6 +710,8 @@ impl State {
             cards,
             cards_file: cards::path(),
             yours: Desk::default(),
+            unfolded: false,
+            another: false,
             jump: None,
             unsaved: false,
             locked: problem.is_some(),
@@ -1003,6 +1009,7 @@ impl State {
         (self.locked, self.unsaved, self.jump) = (false, false, Some(down));
         self.cards_file = std::env::temp_dir().join(format!("openiv-yours-{}", std::process::id())).join("cards.json");
         self.yours.for_test(how, &mut self.cards);
+        self.unfolded = how == "unfolded";
     }
 
     /// The import page with this file read; with Claude's stand-in, its drafts.
@@ -1550,7 +1557,7 @@ fn review_items(ui: &mut Ui, r: &Review) {
         w::card(ui, |ui| {
             ui.label(RichText::new(t("Practice next")).font(theme::semibold(BODY + 1.0)));
             for n in &r.next {
-                bullet(ui, |ui| {
+                bullet(ui, 24.0, |ui| {
                     ui.add(Label::new(RichText::new(n).size(BODY)).wrap());
                 });
             }
@@ -1757,6 +1764,18 @@ fn only_you(ui: &mut Ui, st: &mut State) -> bool {
         ui.scroll_to_rect(egui::Rect::from_min_size(ui.cursor().min + vec2(0.0, y), vec2(1.0, 1.0)), Some(Align::Min));
     }
     heading(ui, "Six questions only you can answer");
+    if yours::open(&st.cards).is_empty() {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(t("All six are filled in")).size(SECONDARY + 1.0));
+            st.unfolded ^= ui.button(t(if st.unfolded { "Less" } else { "Open to Change" })).clicked();
+        });
+        if !st.unfolded {
+            return false;
+        }
+        ui.add_space(6.0);
+    } else {
+        st.unfolded = false;
+    }
     warning(ui, t("What you fill in here goes to Claude when you practice and in the interview."));
     ui.add_space(8.0);
     making(ui, st);
@@ -1767,40 +1786,54 @@ fn only_you(ui: &mut Ui, st: &mut State) -> bool {
     let answered = yours::answer(ask, &st.cards).map(|c| c.points.trim().to_string());
     let mut typing = false;
     w::card(ui, |ui| {
-        ui.label(RichText::new(tf("Question {} of {}", &[&(n + 1).to_string(), &Ask::ALL.len().to_string()])).font(theme::semibold(SECONDARY + 1.0)).color(p.secondary));
+        let mut to = None;
+        // Over the question, where nothing moves them: whoever clicks on and
+        // on hits nothing else.
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(tf("Question {} of {}", &[&(n + 1).to_string(), &Ask::ALL.len().to_string()])).font(theme::semibold(SECONDARY + 1.0)).color(p.secondary));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let mut go = |there: bool, text: &str| ui.add_visible(there, Button::new(t(text)).min_size(vec2(68.0, 0.0))).clicked();
+                if go(n + 1 < Ask::ALL.len(), if answered.is_some() { "Next" } else { "Skip" }) {
+                    to = Some(n + 1);
+                }
+                if go(n > 0, "Previous") {
+                    to = Some(n - 1);
+                }
+            });
+        });
         ui.add(Label::new(RichText::new(t(ask.question())).font(theme::semibold(BODY + 2.0))).wrap());
         let mut pick = None;
         let now = st.yours.picked(ask);
-        let mut choose = |ui: &mut Ui, this: Pick, text: &str, more: &dyn Fn(&mut Ui)| {
-            if option(ui, (n, this), now == Some(this), text, more) {
+        let mut choose = |ui: &mut Ui, this: Pick, text: &str, under: &str, from: &str| {
+            if option(ui, (n, this), now == Some(this), text, under, from) {
                 pick = Some(this);
             }
         };
         match st.yours.offer(ask) {
             Offer::Choices(all) => {
                 for (i, c) in all.iter().enumerate() {
-                    choose(ui, Pick::Choice(i), &c.text, &|ui| {
-                        ui.add(Label::new(RichText::new(tf("In your own text: {}", &[&c.text])).size(SECONDARY + 1.0).color(p.text)).selectable(false).wrap());
-                        ui.add(Label::new(RichText::new(tf("From: {}", &[&c.from])).size(SECONDARY).color(p.secondary)).selectable(false).truncate());
-                    });
+                    choose(ui, Pick::Choice(i), &c.text, &c.under, &c.from);
                 }
             }
             Offer::Directions(all) => {
                 warning(ui, t("Not from what you gave: a direction only"));
                 for (i, text) in all.iter().enumerate() {
-                    choose(ui, Pick::Direction(i), t(text), &|_| {});
+                    choose(ui, Pick::Direction(i), t(text), "", "");
                 }
             }
             Offer::Hints(all) => {
                 ui.label(RichText::new(t("Only you know this one. Things to think about:")).size(SECONDARY + 1.0));
-                for text in all {
-                    bullet(ui, |ui| {
-                        ui.add(Label::new(RichText::new(t(text)).size(BODY)).wrap());
-                    });
-                }
+                ui.scope(|ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    for text in all {
+                        bullet(ui, 20.0, |ui| {
+                            ui.add(Label::new(RichText::new(t(text)).size(BODY).line_height(Some(20.0))).wrap());
+                        });
+                    }
+                });
             }
         }
-        choose(ui, Pick::Own, t("Write It Myself"), &|_| {});
+        choose(ui, Pick::Own, t("Write It Myself"), "", "");
         let id = egui::Id::new(("yours", n));
         if let Some(pick) = pick {
             st.yours.pick(ask, pick);
@@ -1818,31 +1851,21 @@ fn only_you(ui: &mut Ui, st: &mut State) -> bool {
         if saved {
             ui.label(RichText::new(t("Saved as an experience card")).font(theme::semibold(SECONDARY + 1.0)));
         }
-        let on = some && !st.locked;
-        let yes = RichText::new(t("This Is True, Save It")).font(theme::semibold(BODY));
-        let yes = if on && !saved { Button::new(yes.color(Color32::WHITE)).fill(theme::accent()) } else { Button::new(yes) };
-        let mut changed = ui.add_enabled(on, yes.min_size(vec2(120.0, 32.0))).clicked() && st.yours.save(ask, &mut st.cards);
-        let mut to = None;
-        ui.horizontal_wrapped(|ui| {
-            if n > 0 && ui.button(t("Previous")).clicked() {
-                to = Some(n - 1);
-            }
-            if n + 1 < Ask::ALL.len() && ui.button(t(if answered.is_some() { "Next" } else { "Skip" })).clicked() {
-                to = Some(n + 1);
-            }
-            if answered.is_some() && !st.locked && delete_button(ui, &mut st.deleting, "Delete This Answer", "Really Delete It?") {
-                changed |= st.yours.remove(ask, &mut st.cards);
-            }
-        });
+        if st.another || st.cards.iter().filter(|c| Ask::of(c) == Some(ask)).count() > 1 {
+            ui.add(Label::new(RichText::new(t("There is another card with this title. What shows here is the first one under “My experience cards”.")).size(SECONDARY + 1.0).color(p.text)).wrap());
+        }
+        let mut changed = large(ui, some && !saved && !st.locked, true, "This Is True, Save It") && st.yours.save(ask, &mut st.cards);
+        if changed {
+            st.another = false;
+        }
+        if answered.is_some() && !st.locked && delete_button(ui, &mut st.deleting, "Delete This Answer", "Really Delete It?") && st.yours.remove(ask, &mut st.cards) {
+            (changed, st.another) = (true, yours::answer(ask, &st.cards).is_some());
+        }
         if let Some(to) = to {
-            (st.yours.at, st.deleting) = (Ask::ALL[to], false);
+            (st.yours.at, st.deleting, st.another) = (Ask::ALL[to], false, false);
         }
         if changed {
             (st.unsaved, st.removing, typing) = (true, None, false);
-        }
-        if yours::open(&st.cards).is_empty() {
-            w::divider(ui);
-            ui.add(Label::new(RichText::new(t("All six are filled in. You can come back and change them any time.")).size(SECONDARY + 1.0)).wrap());
         }
     });
     typing
@@ -1865,7 +1888,7 @@ fn making(ui: &mut Ui, st: &mut State) {
         let again = Ask::ALL.iter().any(|a| matches!(st.yours.offer(*a), Offer::Choices(_)));
         // One question to Claude at a time.
         let ready = st.has_key && st.asking.is_none();
-        if ui.add_enabled(ready, Button::new(t(if again { "Make New Choices" } else { "Make Choices" })).min_size(vec2(120.0, 32.0))).clicked() {
+        if large(ui, ready, false, if again { "Make New Choices" } else { "Make Choices" }) {
             st.yours.make(Arc::new(super::wake));
         }
         w::hint(ui, &tf("The text you looked over and sent goes to Claude once more. It costs at most US${}.", &[&format!("{:.2}", most + 0.005)]));
@@ -1876,18 +1899,33 @@ fn making(ui: &mut Ui, st: &mut State) {
     });
 }
 
-/// A large card to pick, with the mouse or the keyboard. True when it is.
-fn option(ui: &mut Ui, id: (usize, Pick), on: bool, text: &str, more: &dyn Fn(&mut Ui)) -> bool {
+/// A large button; `main` is what to do next. True when clicked.
+fn large(ui: &mut Ui, on: bool, main: bool, text: &str) -> bool {
+    let words = RichText::new(t(text)).font(theme::semibold(BODY));
+    let b = if on && main { Button::new(words.color(Color32::WHITE)).fill(theme::accent()) } else { Button::new(words) };
+    // In a column its words would be at the left.
+    ui.horizontal(|ui| ui.add_enabled(on, b.min_size(vec2(120.0, 32.0))).clicked()).inner
+}
+
+/// A large card to pick, with the mouse or the keyboard, with what it is
+/// listed under and where it is from. True when it is picked.
+fn option(ui: &mut Ui, id: (usize, Pick), on: bool, text: &str, under: &str, from: &str) -> bool {
     let r = ui.scope_builder(egui::UiBuilder::new().id_salt(id).sense(Sense::click()), |ui| {
         let (p, r) = (theme::pal(ui), ui.response());
         let fill = if on { theme::accent().gamma_multiply(0.12) } else if r.hovered() { p.hover } else { p.control };
         let line = if on || r.has_focus() { egui::Stroke::new(2.0, theme::accent()) } else { egui::Stroke::new(1.0, p.separator) };
         egui::Frame::new().fill(fill).stroke(line).corner_radius(8).inner_margin(Margin::symmetric(12, 10)).show(ui, |ui| {
             ui.set_width(ui.available_width());
+            if !under.is_empty() {
+                ui.add(Label::new(RichText::new(under).size(SECONDARY + 1.0).color(p.text)).selectable(false).wrap());
+            }
             ui.add(Label::new(RichText::new(text).font(theme::semibold(BODY + 1.0)).color(p.text)).selectable(false).wrap());
-            more(ui);
+            if !from.is_empty() {
+                ui.add(Label::new(RichText::new(tf("From: {}", &[&from])).size(SECONDARY).color(p.secondary)).selectable(false).truncate());
+            }
         });
     });
+    r.response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, on, [under, text].join(" ").trim()));
     r.response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }
 
@@ -2502,7 +2540,7 @@ fn drafts(ui: &mut Ui, st: &mut State, i: &mut Importing, over: &mut bool) {
                 ui.add(Label::new(RichText::new(tf("From AI memory: {}", &[&card.from])).size(SECONDARY).color(theme::accent())).wrap());
             }
             for (point, quote) in d.card.points.lines().zip(&d.quotes) {
-                bullet(ui, |ui| {
+                bullet(ui, 24.0, |ui| {
                     ui.add(Label::new(RichText::new(point).size(BODY)).wrap());
                     ui.add(Label::new(RichText::new(tf("In your text: {}", &[quote])).size(SECONDARY).color(p.secondary)).wrap());
                 });
@@ -3275,6 +3313,11 @@ fn ai(ui: &mut Ui, c: &Shown) {
             ui.add(Label::new(RichText::new(t(why)).color(p.text)).wrap());
             ui.add_space(6.0);
         }
+        if a.opening && (c.thinking || !a.points.is_empty()) {
+            // Before they begin to say the rest, so also while it is written.
+            warning(ui, &left_out(1, true));
+            ui.add_space(8.0);
+        }
         for (i, point) in a.points.iter().enumerate() {
             step(ui, i + 1, point.made, |ui| {
                 let color = if point.made { p.secondary } else { p.text };
@@ -3299,9 +3342,9 @@ fn ai(ui: &mut Ui, c: &Shown) {
                 }
             });
         }
-        if a.dropped > 0 && !a.points.is_empty() && !c.thinking {
-            // Until the answer says whether its first sentence is among them.
-            ui.add(small(left_out(a.dropped, false), ORANGE));
+        let rest = a.dropped - (a.opening as usize).min(a.dropped);
+        if rest > 0 && !a.points.is_empty() && !c.thinking {
+            ui.add(small(left_out(rest, false), ORANGE));
             ui.add_space(4.0);
         }
         if !a.gap.is_empty() {
@@ -3381,9 +3424,8 @@ fn card_says(ui: &mut Ui, of: (&str, usize), said: &str, text: &str) {
         ui.add(Label::new(RichText::new(whole).font(font).color(color)).wrap());
         return;
     }
-    let id = egui::Id::new(("card says", of, text));
-    // REC_INTERVIEW_OPEN: opened, for pictures of it.
-    let open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or_else(|| std::env::var_os("REC_INTERVIEW_OPEN").is_some());
+    let id = egui::Id::new(("card-says", of, text));
+    let open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or_else(crate::interview::coach::opened);
     let mut job = egui::text::LayoutJob::default();
     job.append(if open { &whole } else { &short }, 0.0, egui::TextFormat { font_id: font, color, ..Default::default() });
     job.append(&format!("  {}", t(if open { "Less" } else { "More" })), 0.0, egui::TextFormat { font_id: bold, color: theme::pal(ui).text, ..Default::default() });
@@ -3429,9 +3471,10 @@ fn ticked(ui: &Ui, c: egui::Pos2) {
     ui.painter().add(egui::Shape::line(vec![c + vec2(-5.0, 0.0), c + vec2(-1.5, 4.0), c + vec2(5.0, -4.5)], egui::Stroke::new(2.0, GREEN)));
 }
 
-fn bullet(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+/// `line`: how high its first line is.
+fn bullet(ui: &mut Ui, line: f32, add: impl FnOnce(&mut Ui)) {
     ui.horizontal_top(|ui| {
-        let (r, _) = ui.allocate_exact_size(vec2(14.0, 24.0), Sense::hover());
+        let (r, _) = ui.allocate_exact_size(vec2(14.0, line), Sense::hover());
         ui.painter().rect_filled(egui::Rect::from_center_size(r.center(), vec2(6.0, 6.0)), CornerRadius::same(3), theme::accent());
         ui.vertical(add);
     });
@@ -3447,7 +3490,7 @@ fn card(ui: &mut Ui, c: &Card, large: bool) {
         ui.add_space(8.0);
     }
     for point in c.shown_points() {
-        bullet(ui, |ui| {
+        bullet(ui, 24.0, |ui| {
             ui.add(Label::new(RichText::new(point).size(text).color(p.text)).wrap());
         });
     }
@@ -5243,6 +5286,42 @@ mod tests {
     }
 
     #[test]
+    fn words_sit_in_the_middle_of_their_button_and_level_with_their_dot() {
+        crate::i18n::CHINESE_HERE.set(true);
+        let s = Stand::new(&[ANSWER]);
+        let mut st = chosen(&s, MINE);
+        *st.yours.field(Ask::Failure, &[]) = "排錯過班".into();
+        st.yours.at = Ask::Failure;
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let (mut found, mut behind) = (vec![], vec![]);
+        for _ in 0..3 {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(360.0, 3000.0))), ..Default::default() };
+            let out = ctx.run_ui(input, |ui| body(ui, "middle", |ui| page(ui, &mut st)));
+            (found, behind) = (vec![], vec![]);
+            for s in &out.shapes {
+                texts(&s.shape, &mut found);
+                boxes(&s.shape, &mut behind);
+            }
+        }
+        let ink = |text: &str| found.iter().find(|(_, g)| g.text() == text).unwrap_or_else(|| panic!("no {text}")).0;
+        for text in [AGAIN, YES] {
+            let at = ink(text).center();
+            let (b, _) = behind.iter().filter(|(r, _)| r.contains(at) && r.height() < 40.0).min_by(|a, b| a.0.area().total_cmp(&b.0.area())).unwrap_or_else(|| panic!("no button around {text}"));
+            assert!(b.width() >= 120.0 && (b.height() - 32.0).abs() <= 2.0, "{text}: {b:?}");
+            assert!((b.center().x - at.x).abs() <= 1.5 && (b.center().y - at.y).abs() <= 2.0, "{text}: {b:?} {at:?}");
+        }
+        let dots: Vec<_> = behind.iter().map(|b| b.0).filter(|r| r.size() == vec2(6.0, 6.0)).collect();
+        assert_eq!(dots.len(), Ask::Failure.hints().len());
+        for (dot, hint) in dots.iter().zip(Ask::Failure.hints()) {
+            let words = ink(t(hint));
+            assert!(words.height() > 25.0 || (dot.center().y - words.center().y).abs() <= 2.0, "{dot:?} {words:?}");
+        }
+        assert!(dots.windows(2).all(|d| d[1].top() - d[0].top() <= 45.0), "close together: {dots:?}");
+        clean_up(st);
+    }
+
+    #[test]
     fn all_six_take_one_line_that_opens_again() {
         let s = Stand::new(&[ANSWER]);
         let mut st = chosen(&s, MINE);
@@ -5304,5 +5383,34 @@ mod tests {
         let said = "開頭那句沒有顯示，請先用自己的話回答，再接下面";
         assert!(left_out(1, true).contains(said) && left_out(2, true).contains(said), "{}", left_out(1, true));
         assert!(!left_out(1, false).contains("開頭") && left_out(2, false).contains("有 2 句"), "another one is missing");
+    }
+
+    /// From what Claude streams to the window: before they begin to say the
+    /// rest, and not only once the answer is whole.
+    #[test]
+    fn a_missing_opening_is_said_over_the_first_sentence_at_once() {
+        use crate::interview::coach::tests::so_far;
+        let (said, note) = ("開頭那句沒有顯示", "有 1 句和經歷卡對不上");
+        let (bad, good) = ("- [2] 費用下降五成\n", "- [2] 費用下降四成\n");
+        for (raw, thinking, opening, rest) in [
+            (format!("{bad}"), true, true, false),
+            (format!("{bad}{good}"), true, true, false),
+            (format!("{bad}{good}"), false, true, false),
+            (format!("{bad}{good}{bad}"), true, true, false),
+            (format!("{bad}{good}{bad}"), false, true, true),
+            (format!("{good}{bad}"), true, false, false),
+            (format!("{good}{bad}"), false, false, true),
+            (good.to_string(), false, false, false),
+            (format!("{bad}"), false, false, false),
+        ] {
+            let c = Shown { ai: Ai::Ready, thinking, answer: Some(so_far(&format!("Q: 怎麼省錢\n{raw}"))), ..Shown::default() };
+            let all = written(360.0, false, &c);
+            let at = |text: &str| all.iter().position(|(_, g)| g.text().contains(text)).map(|i| all[i].0);
+            let case = format!("{raw}, still writing: {thinking}");
+            assert_eq!((at(said).is_some(), at(note).is_some()), (opening, rest), "{case}");
+            if let (Some(warned), Some(first)) = (at(said), at("費用下降四成")) {
+                assert!(warned.bottom() < first.top(), "{case}: over the first sentence");
+            }
+        }
     }
 }
