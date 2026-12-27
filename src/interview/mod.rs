@@ -534,6 +534,31 @@ impl Interview {
         Interview::saving(Ok(helper), coach::Setup::real(), agreed, Source::Silence, Plan::default(), Arc::new(|| {}), keep_in)
     }
 
+    /// A practice that is over, with these questions, the times of their turns
+    /// and what was said.
+    #[cfg(test)]
+    pub fn practiced_for_test(questions: Vec<String>, asked: Vec<f64>, lines: Vec<Line>) -> Interview {
+        use std::os::unix::fs::PermissionsExt;
+        let helper = std::env::temp_dir().join(format!("openiv-practiced-{}", past::new_path(std::path::Path::new("")).display()));
+        std::fs::write(&helper, "#!/bin/sh\necho '{\"type\":\"ready\"}'; cat >/dev/null\n").unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let iv = Interview::with(Ok(helper.clone()), coach::Setup::real(), Agreed::practice(), Source::Silence, Plan::default(), Arc::new(|| {}));
+        let t = Instant::now();
+        let wait = |what: &dyn Fn() -> bool| {
+            while !what() {
+                assert!(t.elapsed() < Duration::from_secs(20), "{:?}", iv.log().phase);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        wait(&|| iv.log().phase == Phase::Listening);
+        let _ = std::fs::remove_file(&helper);
+        let shown = practice::Shown { at: asked.len() - 1, asked, questions, ..practice::Shown::default() };
+        (iv.log().practice, iv.log().lines) = (Some(shown), lines);
+        iv.stop();
+        wait(&|| iv.is_over());
+        iv
+    }
+
     #[cfg(test)]
     fn with(helper: Result<PathBuf>, setup: coach::Setup, agreed: Agreed, source: Source, plan: Plan, wake: Wake) -> Interview {
         Interview::saving(helper, setup, agreed, source, plan, wake, std::env::temp_dir().join("openiv-none"))

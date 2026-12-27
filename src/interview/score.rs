@@ -137,8 +137,7 @@ pub enum State {
 pub struct Over<'a> {
     pub agreed: Agreed,
     pub log: &'a Log,
-    /// When the turn of each question came that had one, on the clock of
-    /// `Line::start`. (`practice::Shown` is to keep them.)
+    /// `practice::Shown::asked`.
     pub asked: &'a [f64],
     pub job: &'a str,
 }
@@ -180,6 +179,12 @@ pub fn answers(questions: &[String], asked: &[f64], lines: &[Line]) -> Vec<Strin
 
 /// Dollars, at most, for all tries.
 pub fn most(over: &Over) -> f64 {
+    0.0
+}
+
+/// Dollars, at most, for a practice for this job that hasn't begun: every
+/// question and every answer as long as it can be.
+pub fn ahead(job: &str) -> f64 {
     0.0
 }
 
@@ -805,6 +810,14 @@ mod tests {
         let (p, (log, asked)) = (claude(&[Says(good())]), practice_of(&[&long, ANSWERS[1], ANSWERS[2]]));
         let dollars = most(&Over { agreed: Agreed::practice(), log: &log, asked: &asked, job: JOB });
         assert!(dollars > 0.0 && dollars < 0.5, "{dollars}");
+        // What was said before it began holds, however much they talk.
+        let all = vec![Line { who: Who::Me, text: "很".repeat(50_000), ..Line::default() }; practice::QUESTIONS];
+        let mut most_of_all = Log { phase: Phase::Ended(None), lines: all, ..Log::default() };
+        most_of_all.practice = Some(practice::Shown { questions: vec!["問".repeat(300); practice::QUESTIONS], ..Default::default() });
+        let turns: Vec<f64> = (0..practice::QUESTIONS).map(|i| i as f64).collect();
+        most_of_all.lines.iter_mut().zip(&turns).for_each(|(l, t)| l.start = *t);
+        let (before, after) = (ahead(JOB), most(&Over { agreed: Agreed::practice(), log: &most_of_all, asked: &turns, job: JOB }));
+        assert!(before >= after && before < 0.6, "{before} {after}");
         assert!(done(end(&mut Auto::default(), &log, &asked, &p)).cut);
         let sent = p.sent.try_recv().unwrap()["messages"].to_string();
         assert!(sent.contains("我又說了很多話") && sent.matches("我又說了很多話").count() * 7 <= ROOM, "{}", sent.len());
@@ -873,6 +886,110 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(p.calls() == 0 && p.spent() > ONE + 0.001, "what was sent is written down: {}", p.spent());
+    }
+
+    /// A practice as it goes, with macOS's voice (into a file, not aloud) and
+    /// a script for the transcriber. The microphone's words are put in where
+    /// its transcriber's come in.
+    #[test]
+    fn from_the_first_question_to_the_score_each_answer_stays_with_its_own() {
+        use std::os::unix::fs::PermissionsExt;
+        // Each comment has a quote that is only in the answer to that question.
+        let (first, late, last) = ("我先向鄰近門市調了一批水壺", "後來還每週固定檢查庫存", "我喜歡在現場和大家一起");
+        let says = block(1, [4; 5], first).replacen(&format!("可以先講結論 || {first}"), &format!("可以先講結論 || {late}"), 1) + &block(3, [2; 5], last) + "N: 先講結論\n";
+        let p = claude(&[Says(says)]);
+        let helper = p.dir.join("helper");
+        std::fs::write(&helper, "#!/bin/sh\nsleep 1; echo '{\"type\":\"ready\"}'; cat >/dev/null\n").unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let none = Setup { url: "http://127.0.0.1:9/".into(), book: p.dir.join("other.json"), key: Box::new(|| Ok(None)) };
+        let iv = Interview::with(Ok(helper), none, Agreed::practice(), Source::Practice(QUESTIONS.map(String::from).into(), false), Plan::default(), Arc::new(|| {}));
+        let turns = || {
+            let p = iv.log().practice.clone().unwrap();
+            assert_eq!(p.asked.len(), p.at + 1, "one for each that had its turn");
+            p.asked
+        };
+        assert_eq!(turns(), [0.0], "also before it listens");
+        let t = Instant::now();
+        while iv.log().since.is_none() {
+            assert!(t.elapsed() < SOON && !iv.is_over(), "{:?}", iv.log().phase);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let now = || iv.log().since.unwrap().elapsed().as_secs_f64();
+        let wait = |ms| std::thread::sleep(Duration::from_millis(ms));
+        let mine = |start: f64, text: &str| iv.log().own(0, &json!({"type": "final", "text": text, "start": start, "end": start + 0.2}).to_string());
+        let theirs = |start: f64, text: &str| iv.log().hear(0, &json!({"type": "final", "text": text, "start": start, "end": start + 0.2}).to_string(), None);
+        iv.log().own(0, r#"{"type":"ready"}"#);
+        assert!(iv.log().own_ready(0, 0.0));
+        theirs(now(), QUESTIONS[0]);
+        wait(400);
+        mine(now(), first);
+        // Said once more, and something more is asked: the same turn.
+        wait(300);
+        theirs(now(), QUESTIONS[0]);
+        wait(300);
+        theirs(now(), "結果怎麼樣？");
+        let one = turns();
+        assert!(one[0] < 0.3, "{one:?}");
+        let began = now();
+        wait(300);
+        let pressed = now();
+        iv.next();
+        assert_eq!(turns()[0], one[0], "what was, stays");
+        assert!((turns()[1] - pressed).abs() < 0.5, "on the lines' clock: {:?} {pressed}", turns());
+        // Written down only now, but said before.
+        mine(began, late);
+        // The second is skipped at once.
+        iv.next();
+        let all = turns();
+        assert!(all.len() == 3 && all[1] <= all[2], "{all:?}");
+        wait(300);
+        // Still talking when it ends.
+        let at = now();
+        iv.log().own(0, &json!({"type": "partial", "text": last, "start": at, "end": at}).to_string());
+        iv.next();
+        assert_eq!(turns(), all, "the end is no turn");
+        while !iv.is_over() {
+            assert!(t.elapsed() < SOON * 2, "{:?}", iv.log().phase);
+            wait(10);
+        }
+        let log = iv.log().clone();
+        assert_eq!(log.phase, Phase::Ended(None));
+        let s = done(end(&mut Auto::default(), &log, &log.practice.as_ref().unwrap().asked, &p));
+        assert_eq!(s.items.iter().map(|i| i.points).collect::<Vec<_>>(), [Some(80), None, Some(40)]);
+        assert_eq!(s.dropped, 0, "each quote is in its own answer: {:?}\n{:?}", all, log.lines);
+        assert_eq!(s.items[0].marks[0].1.as_ref().unwrap().quote, late);
+    }
+
+    #[test]
+    fn a_turn_before_it_listens_is_at_zero() {
+        let iv = Interview::with(Ok("/none".into()), Setup { url: String::new(), book: std::env::temp_dir().join("openiv-none.json"), key: Box::new(|| Ok(None)) }, Agreed::practice(), Source::Practice(QUESTIONS.map(String::from).into(), false), Plan::default(), Arc::new(|| {}));
+        iv.next();
+        assert_eq!(iv.log().practice.as_ref().unwrap().asked, [0.0, 0.0]);
+    }
+
+    /// As versions before this one saved it.
+    #[test]
+    fn one_saved_before_there_were_scores_opens_and_takes_one() {
+        let (p, (mut log, asked)) = (claude(&[Says(good())]), practice_of(&ANSWERS));
+        let folder = p.dir.join("interviews");
+        std::fs::create_dir_all(&folder).unwrap();
+        let old = r#"{"at":1700000000,"secs":60,"title":"門市","practice":true,"lines":[{"who":"Me","text":"我先說結果","start":1.0,"end":2.0}],"review":null}"#;
+        for n in 1..=2 {
+            std::fs::write(folder.join(format!("1-2-{n}.json")), old).unwrap();
+        }
+        let titles = || {
+            let (all, bad) = past::list(&folder);
+            (all.iter().map(|x| (x.1.title.clone(), x.1.lines.len())).collect::<Vec<_>>(), bad)
+        };
+        let both = (vec![("門市".to_string(), 1); 2], 0);
+        assert_eq!(titles(), both);
+        log.saved = Some(folder.join("1-2-1.json"));
+        let mut a = Auto::default();
+        let s = done(end(&mut a, &log, &asked, &p));
+        step(&mut a, Agreed::practice(), &log, &asked, &p);
+        assert_eq!(titles(), both, "with one and without");
+        let v: Value = serde_json::from_slice(&std::fs::read(folder.join("1-2-1.json")).unwrap()).unwrap();
+        assert_eq!(serde_json::from_value::<Score>(v["score"].clone()).unwrap(), s);
     }
 
     // With the real Claude: they cost money, so only by hand and with a key

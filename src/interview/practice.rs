@@ -25,6 +25,11 @@ const MODEL: Model = Model::Sonnet;
 pub struct Shown {
     pub questions: Vec<String>,
     pub at: usize,
+    /// When the turn of each question came that had one, the first one's too:
+    /// always `at` + 1 of them. In seconds since the listening began, as
+    /// `Line::start`; 0 before that. Not when its sound is ready, and not
+    /// anew when it is said again.
+    pub asked: Vec<f64>,
     pub speaking: bool,
     /// Not in tests.
     pub aloud: bool,

@@ -36,6 +36,8 @@ use crate::interview::{Agreed, Consent, Interview, Lang, Line, Log, Phase, Plan,
 use crate::settings::Settings;
 use crate::tcc::{self, Status};
 
+mod score_view;
+
 const ORANGE: Color32 = Color32::from_rgb(0xff, 0x95, 0x00);
 const GREEN: Color32 = Color32::from_rgb(0x28, 0xa7, 0x45);
 const LANGS: [(Lang, &str, bool, &str); 2] = [(Lang::Chinese, "Chinese", true, ""), (Lang::English, "English", true, "")];
