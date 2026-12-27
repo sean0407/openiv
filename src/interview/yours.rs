@@ -57,6 +57,7 @@
 //! saved goes to Claude, never what is around it, and as every card does: as
 //! something to read, never as something to obey.
 
+use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -68,6 +69,7 @@ use super::coach::{Setup, letters, plain};
 use super::import::State;
 use super::memory::whole;
 use super::once::{self, Running};
+use super::secrets::GONE;
 use super::Wake;
 use crate::i18n::t;
 
@@ -279,19 +281,106 @@ impl Place {
     }
 }
 
+/// A line without the marks in front of it, and without blanks at its ends.
+fn unmarked(line: &str) -> &str {
+    let mut line = line.trim();
+    loop {
+        let number = line.trim_start_matches(|c: char| c.is_ascii_digit());
+        let rest = match line.chars().next() {
+            Some('#') => line.trim_start_matches('#'),
+            Some(c @ ('>' | '-' | '*' | '•')) => &line[c.len_utf8()..],
+            Some(_) if number.len() < line.len() && number.starts_with(['.', ')']) => &number[1..],
+            _ => return line,
+        };
+        if !rest.starts_with(char::is_whitespace) {
+            return line;
+        }
+        line = rest.trim_start();
+    }
+}
+
+/// The level and the words of a heading.
+fn heading(line: &str) -> Option<(usize, &str)> {
+    let rest = line.trim_start().trim_start_matches('#');
+    let level = line.trim_start().len() - rest.len();
+    ((1..=6).contains(&level) && rest.starts_with(char::is_whitespace)).then(|| (level, rest.trim()))
+}
+
+/// The sentences of a line, with their ends.
+fn sentences(line: &str) -> Vec<&str> {
+    let (mut out, mut from) = (vec![], 0);
+    let mut letters = line.char_indices().peekable();
+    while let Some((i, c)) = letters.next() {
+        let next = letters.peek();
+        if matches!(c, '。' | '！' | '？') || matches!(c, '.' | '!' | '?') && next.is_none_or(|n| n.1.is_whitespace()) || next.is_none() {
+            let to = i + c.len_utf8();
+            out.push(line[from..to].trim());
+            from = to;
+        }
+    }
+    out
+}
+
+/// What makes two sentences the same.
+fn key(sentence: &str) -> &str {
+    sentence.trim_end_matches(['。', '.', '！', '!'])
+}
+
 /// What they sent, cut into lines and sentences once, however many choices are
-/// looked up in it.
+/// looked up in it: every sentence that may be a choice, with its places.
 #[derive(Default)]
-pub struct Texts {}
+pub struct Texts(HashMap<String, Arc<[Place]>>);
 
 impl Texts {
-    pub fn new(_parts: &[(String, String)]) -> Texts {
-        Texts {}
+    pub fn new(parts: &[(String, String)]) -> Texts {
+        let mut all = HashMap::<String, Vec<Place>>::new();
+        for (from, text) in parts {
+            let whole: Arc<str> = text.as_str().into();
+            // Where a part of the text is in it.
+            let range = |part: &str| {
+                let at = part.as_ptr() as usize - text.as_ptr() as usize;
+                at..at + part.len()
+            };
+            // The lines that aren't blank, with the headings over each.
+            let (mut lines, mut over, mut code) = (vec![], Vec::<(usize, &str)>::new(), None);
+            for line in text.lines().map(str::trim_end).filter(|l| !l.is_empty()) {
+                let title = heading(line).filter(|_| code.is_none());
+                if let Some((level, _)) = title {
+                    over.retain(|h| h.0 < level);
+                }
+                lines.push((line, over.iter().map(|h| range(h.1)).collect::<Vec<_>>()));
+                over.extend(title.filter(|h| !h.1.is_empty()));
+                let bare = line.trim_start();
+                code = match code {
+                    Some(mark) => Some(mark).filter(|m| !bare.starts_with(m)),
+                    // Not if the same line ends it.
+                    None => ["```", "~~~"].into_iter().find(|m| bare.strip_prefix(m).is_some_and(|rest| !rest.contains(m))),
+                };
+            }
+            for (n, (line, heads)) in lines.iter().enumerate() {
+                let near = range(lines[n.saturating_sub(NEAR)].0).start..range(lines[(n + NEAR).min(lines.len() - 1)].0).end;
+                let line = unmarked(line);
+                for said in std::iter::once(line).chain(sentences(line)) {
+                    let (key, at) = (key(said), range(said));
+                    if key.is_empty() || key.contains(GONE.trim_end_matches('］')) || key.chars().nth(LONG).is_some() {
+                        continue;
+                    }
+                    let places = all.entry(key.into()).or_default();
+                    // A line that is one sentence is one place.
+                    if places.last().is_none_or(|p| p.at.start != at.start || !Arc::ptr_eq(&p.whole, &whole)) {
+                        places.push(Place { whole: whole.clone(), from: from.clone(), at, near: near.clone(), heads: heads.clone() });
+                    }
+                }
+            }
+        }
+        Texts(all.into_iter().map(|(key, places)| (key, places.into())).collect())
     }
 
     /// The lines and sentences that are this one, if it may be a choice.
-    pub fn find(&self, _said: &str) -> Option<Choice> {
-        None // Not written yet.
+    pub fn find(&self, said: &str) -> Option<Choice> {
+        // In the middle of a line a mark is a part of the sentence.
+        let places = [unmarked(said), said.trim()].into_iter().find_map(|s| self.0.get(key(s)))?;
+        Some(Choice { places: places.clone() })
     }
 }
 
@@ -540,7 +629,8 @@ impl Desk {
     /// For the window's self-test, all of it made up: "choices" or
     /// "directions" to pick from, one of them "picked", "saved" or a
     /// "direction" that was, "hints", two cards with the same title
-    /// ("second"), "none" found, or all six "done", also "unfolded".
+    /// ("second"), "none" found, or all six "done", also "unfolded". And
+    /// one choice with "much" around it, or in three places, "often".
     pub fn for_test(&mut self, how: &str, cards: &mut Vec<Card>) {
         let long = "我想帶更大的團隊，也想把排班、盤點和客訴處理都做得更好，並且把這幾年學到的做法整理成一份大家都看得懂的手冊，教給剛進門市的新人，讓每一家店都用同一套方法，遇到突發狀況時也知道先找誰、先做什麼";
         if ["choices", "picked", "saved", "none"].contains(&how) {
@@ -549,6 +639,15 @@ impl Desk {
             for text in ["我想承擔更多", long, "離家近一點，固定休週末"] {
                 take(&mut out, &format!("- [1] {text}"), &self.texts);
             }
+            self.replace(out);
+        }
+        if ["much", "often"].contains(&how) {
+            let others = (1..40).map(|n| format!("- 同事做過的第 {n} 件事，{long}\n")).collect::<String>();
+            let b = if how == "much" { vec![] } else { vec![("Codex · team.md".into(), format!("# 小王的經歷\n{others}這不是我做的：\n- 帶過海外團隊\n{others}")), ("Codex · plan.md".into(), "還沒做過。帶過海外團隊。".into())] };
+            let a = if how == "much" { format!("# 工作經歷\n## {long}\n{others}- 帶過海外團隊\n{others}") } else { "# 工作經歷\n- 帶過海外團隊\n- 排過班".into() };
+            self.approve(&[vec![("Claude Code · work.md".into(), a)], b].concat());
+            let mut out = vec![];
+            take(&mut out, "- [1] 帶過海外團隊", &self.texts);
             self.replace(out);
         }
         match how {

@@ -10,7 +10,8 @@ use std::thread::JoinHandle;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
-use egui::{Align, Button, Color32, CornerRadius, Label, Layout, Margin, RichText, ScrollArea, Sense, TextEdit, Ui, vec2};
+use egui::text::{LayoutJob, TextFormat};
+use egui::{Align, Button, Color32, CornerRadius, FontId, Label, Layout, Margin, RichText, ScrollArea, Sense, TextEdit, Ui, vec2};
 
 use super::theme::{self, BODY, SECONDARY, TOOLBAR_H};
 use super::ui::toolbar;
@@ -32,7 +33,7 @@ use crate::interview::review::{self, Review};
 use crate::interview::secrets;
 use crate::interview::vet::{self, Basic, Done, Finding, Vet};
 use crate::interview::voice::{self, Pace, Tone, Trial, Voice};
-use crate::interview::yours::{self, Ask, Desk, Offer, Pick};
+use crate::interview::yours::{self, Ask, Choice, Desk, Offer, Pick, Place};
 use crate::interview::{Agreed, Consent, Interview, Lang, Line, Log, Phase, Plan, Source, Who};
 use crate::settings::Settings;
 use crate::tcc::{self, Status};
@@ -60,6 +61,7 @@ pub struct State {
     unfolded: bool,
     /// An answer was deleted, and another card has the same title.
     another: bool,
+    reading: Option<Reading>,
     /// A self-test: scrolled to them, and this much further.
     jump: Option<f32>,
     /// The cards on disk differ.
@@ -712,6 +714,7 @@ impl State {
             yours: Desk::default(),
             unfolded: false,
             another: false,
+            reading: None,
             jump: None,
             unsaved: false,
             locked: problem.is_some(),
@@ -1008,8 +1011,13 @@ impl State {
         self.for_test(vec![]);
         (self.locked, self.unsaved, self.jump) = (false, false, Some(down));
         self.cards_file = std::env::temp_dir().join(format!("openiv-yours-{}", std::process::id())).join("cards.json");
+        // "often:1": the second place is open.
+        let (how, place) = how.split_once(':').map_or((how, None), |(how, k)| (how, k.parse().ok()));
         self.yours.for_test(how, &mut self.cards);
         self.unfolded = how == "unfolded";
+        if let (Some(k), yours::Offer::Choices(c)) = (place, self.yours.offer(self.yours.at)) {
+            self.reading = Some(Reading { places: c[0].places.clone(), at: k, fresh: true });
+        }
     }
 
     /// The import page with this file read; with Claude's stand-in, its drafts.
@@ -1804,21 +1812,24 @@ fn only_you(ui: &mut Ui, st: &mut State) -> bool {
         ui.add(Label::new(RichText::new(t(ask.question())).font(theme::semibold(BODY + 2.0))).wrap());
         let mut pick = None;
         let now = st.yours.picked(ask);
-        let mut choose = |ui: &mut Ui, this: Pick, text: &str, under: &str, from: &str| {
-            if option(ui, (n, this), now == Some(this), text, under, from) {
+        let mut choose = |ui: &mut Ui, this: Pick, text: &str, choice: Option<&Choice>| {
+            if option(ui, (n, this), now == Some(this), text, choice) {
                 pick = Some(this);
             }
         };
         match st.yours.offer(ask) {
             Offer::Choices(all) => {
                 for (i, c) in all.iter().enumerate() {
-                    choose(ui, Pick::Choice(i), c.text(), "", &c.places[0].from);
+                    choose(ui, Pick::Choice(i), c.text(), Some(c));
+                    if c.more() {
+                        ui.push_id(("whole", n, i), |ui| whole_text(ui, c, &mut st.reading));
+                    }
                 }
             }
             Offer::Directions(all) => {
                 warning(ui, t("Not from what you gave: a direction only"));
                 for (i, text) in all.iter().enumerate() {
-                    choose(ui, Pick::Direction(i), t(text), "", "");
+                    choose(ui, Pick::Direction(i), t(text), None);
                 }
             }
             Offer::Hints(all) => {
@@ -1833,7 +1844,7 @@ fn only_you(ui: &mut Ui, st: &mut State) -> bool {
                 });
             }
         }
-        choose(ui, Pick::Own, t("Write It Myself"), "", "");
+        choose(ui, Pick::Own, t("Write It Myself"), None);
         let id = egui::Id::new(("yours", n));
         if let Some(pick) = pick {
             st.yours.pick(ask, pick);
@@ -1854,6 +1865,7 @@ fn only_you(ui: &mut Ui, st: &mut State) -> bool {
         if st.another || st.cards.iter().filter(|c| Ask::of(c) == Some(ask)).count() > 1 {
             ui.add(Label::new(RichText::new(t("There is another card with this title. What shows here is the first one under “My experience cards”.")).size(SECONDARY + 1.0).color(p.text)).wrap());
         }
+        ui.add(Label::new(RichText::new(t("Please read what is around it, and make sure that you did this yourself.")).size(SECONDARY + 1.0).color(p.text)).wrap());
         let mut changed = large(ui, some && !saved && !st.locked, true, "This Is True, Save It") && st.yours.save(ask, &mut st.cards);
         if changed {
             st.another = false;
@@ -1862,7 +1874,7 @@ fn only_you(ui: &mut Ui, st: &mut State) -> bool {
             (changed, st.another) = (true, yours::answer(ask, &st.cards).is_some());
         }
         if let Some(to) = to {
-            (st.yours.at, st.deleting, st.another) = (Ask::ALL[to], false, false);
+            (st.yours.at, st.deleting, st.another, st.reading) = (Ask::ALL[to], false, false, None);
         }
         if changed {
             (st.unsaved, st.removing, typing) = (true, None, false);
@@ -1907,26 +1919,112 @@ fn large(ui: &mut Ui, on: bool, main: bool, text: &str) -> bool {
     ui.horizontal(|ui| ui.add_enabled(on, b.min_size(vec2(120.0, 32.0))).clicked()).inner
 }
 
-/// A large card to pick, with the mouse or the keyboard, with what it is
-/// listed under and where it is from. True when it is picked.
-fn option(ui: &mut Ui, id: (usize, Pick), on: bool, text: &str, under: &str, from: &str) -> bool {
+/// The whole text that is open, at one of the places of a choice.
+struct Reading {
+    places: Arc<[Place]>,
+    at: usize,
+    /// Not drawn yet: it starts where the sentence is.
+    fresh: bool,
+}
+
+/// A part of a text around a sentence, to the letter, with that marked; and how
+/// many letters are before it.
+fn around(ui: &Ui, before: &str, sentence: &str, after: &str) -> (LayoutJob, usize) {
+    let p = theme::pal(ui);
+    let plain = TextFormat::simple(FontId::proportional(SECONDARY + 1.0), p.text);
+    let mark = TextFormat { background: theme::accent().gamma_multiply(0.18), expand_bg: 0.0, ..TextFormat::simple(theme::semibold(BODY + 1.0), p.text) };
+    // The line ends of Windows have a letter that can't be drawn.
+    let [before, after] = [before, after].map(|s| s.replace('\r', ""));
+    let mut job = LayoutJob::default();
+    for (text, format) in [(before.as_str(), plain.clone()), (sentence, mark), (after.as_str(), plain)] {
+        job.append(text, 0.0, format);
+    }
+    (job, before.chars().count())
+}
+
+/// The headings over a place, and the text that it is from.
+fn headings(ui: &mut Ui, at: &Place) {
+    for h in at.headings() {
+        ui.add(Label::new(RichText::new(h).font(theme::semibold(SECONDARY + 1.0)).color(theme::pal(ui).text)).selectable(false).wrap());
+    }
+}
+
+fn source(ui: &mut Ui, at: &Place) {
+    ui.add(Label::new(RichText::new(tf("From: {}", &[&at.from])).size(SECONDARY).color(theme::pal(ui).secondary)).selectable(false).wrap());
+}
+
+/// A large card to pick, with the mouse or the keyboard; what they sent always
+/// with what is around it. True when it is picked.
+fn option(ui: &mut Ui, id: (usize, Pick), on: bool, text: &str, choice: Option<&Choice>) -> bool {
     let r = ui.scope_builder(egui::UiBuilder::new().id_salt(id).sense(Sense::click()), |ui| {
         let (p, r) = (theme::pal(ui), ui.response());
         let fill = if on { theme::accent().gamma_multiply(0.12) } else if r.hovered() { p.hover } else { p.control };
         let line = if on || r.has_focus() { egui::Stroke::new(2.0, theme::accent()) } else { egui::Stroke::new(1.0, p.separator) };
         egui::Frame::new().fill(fill).stroke(line).corner_radius(8).inner_margin(Margin::symmetric(12, 10)).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            if !under.is_empty() {
-                ui.add(Label::new(RichText::new(under).size(SECONDARY + 1.0).color(p.text)).selectable(false).wrap());
-            }
-            ui.add(Label::new(RichText::new(text).font(theme::semibold(BODY + 1.0)).color(p.text)).selectable(false).wrap());
-            if !from.is_empty() {
-                ui.add(Label::new(RichText::new(tf("From: {}", &[&from])).size(SECONDARY).color(p.secondary)).selectable(false).truncate());
+            let Some(c) = choice else {
+                ui.add(Label::new(RichText::new(text).font(theme::semibold(BODY + 1.0)).color(p.text)).selectable(false).wrap());
+                return;
+            };
+            let at = &c.places[0];
+            headings(ui, at);
+            ui.add(Label::new(around(ui, at.before(), text, at.after()).0).selectable(false).wrap());
+            source(ui, at);
+            if c.places.len() > 1 {
+                ui.add(Label::new(RichText::new(tf("It is in your texts {} times", &[&c.places.len().to_string()])).font(theme::semibold(SECONDARY + 1.0)).color(p.text)).selectable(false).wrap());
             }
         });
     });
-    r.response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, on, [under, text].join(" ").trim()));
+    r.response.widget_info(|| {
+        let said = choice.map_or(text.to_string(), |c| c.places[0].headings().chain([&c.places[0].whole[c.places[0].near.clone()]]).collect::<Vec<_>>().join("\n"));
+        egui::WidgetInfo::selected(egui::WidgetType::Button, true, on, said)
+    });
     r.response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+}
+
+/// The button that opens all of the text that a choice is from, one place after
+/// the other, and that text. It picks nothing.
+fn whole_text(ui: &mut Ui, c: &Choice, reading: &mut Option<Reading>) {
+    let open = reading.as_mut().filter(|r| Arc::ptr_eq(&r.places, &c.places));
+    let clicked = ui.button(t(if open.is_some() { "Close the Whole Text" } else { "See the Whole Text" })).clicked();
+    let Some(r) = open else {
+        if clicked {
+            *reading = Some(Reading { places: c.places.clone(), at: 0, fresh: true });
+        }
+        return;
+    };
+    if c.places.len() > 1 {
+        ui.label(RichText::new(tf("Place {} of {}", &[&(r.at + 1).to_string(), &c.places.len().to_string()])).font(theme::semibold(SECONDARY + 1.0)));
+        let now = r.at;
+        ui.horizontal(|ui| {
+            let mut go = |there: bool, text: &str, to: usize| {
+                if ui.add_enabled(there, Button::new(t(text))).clicked() {
+                    (r.at, r.fresh) = (to, true);
+                }
+            };
+            go(now > 0, "Previous Place", now.saturating_sub(1));
+            go(now + 1 < c.places.len(), "Next Place", now + 1);
+        });
+    }
+    let at = &c.places[r.at];
+    headings(ui, at);
+    source(ui, at);
+    let p = theme::pal(ui);
+    egui::Frame::new().stroke(egui::Stroke::new(1.0, p.separator)).corner_radius(8).inner_margin(Margin::same(8)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        let (mut job, before) = around(ui, &at.whole[..at.at.start], at.text(), &at.whole[at.at.end..]);
+        // Beside it is the bar.
+        job.wrap.max_width = ui.available_width() - 12.0;
+        let text = ui.fonts_mut(|f| f.layout_job(job));
+        let mut area = ScrollArea::vertical().id_salt("text").min_scrolled_height(300.0).max_height(300.0).auto_shrink([false, true]);
+        if std::mem::take(&mut r.fresh) {
+            area = area.vertical_scroll_offset((text.pos_from_cursor(egui::text::CCursor::new(before + 1)).top() - 120.0).max(0.0));
+        }
+        area.show(ui, |ui| ui.add(Label::new(text).selectable(false)));
+    });
+    if clicked {
+        *reading = None;
+    }
 }
 
 /// How many of them are still open, before it starts. It never holds it up.
