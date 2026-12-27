@@ -5068,6 +5068,32 @@ mod tests {
         }
     }
 
+    /// Nothing to choose from: what they can do about it, in any window.
+    #[test]
+    fn without_a_choice_it_says_what_helps() {
+        for answer in ["", "- [1] 這句不在裡面"] {
+            let mut st = chosen(&Stand::new(&[answer]), MINE);
+            for ask in Ask::ALL {
+                st.yours.at = ask;
+                for width in [360.0, 460.0] {
+                    // Also: nothing sticks out, nothing is squeezed.
+                    let shown = drawn(width, |ui| page(ui, &mut st));
+                    assert!(["條列", "再貼一次", OWN, YES].iter().all(|w| shown.contains(w)), "{ask:?}, {width}: {shown}");
+                    let seen = screen(vec2(width, 6000.0), false, vec![], |ui| body(ui, "none", |ui| page(ui, &mut st)));
+                    let one = seen.iter().find(|s| s.text.text().contains("再貼一次")).unwrap();
+                    assert!(!one.text.elided && one.clip.expand(1.0).contains_rect(one.rect), "{width}");
+                }
+            }
+            pressed(360.0, OWN, |ui| page(ui, &mut st));
+            assert_eq!(st.yours.picked(Ask::WhyYou), Some(Pick::Own));
+            clean_up(st);
+        }
+        // With one there is no need to.
+        let mut st = chosen(&Stand::new(&[ANSWER]), MINE);
+        assert!(!drawn(360.0, |ui| page(ui, &mut st)).contains("再貼一次"));
+        clean_up(st);
+    }
+
     #[test]
     fn much_said_before_a_choice_fits_every_window() {
         let s = Stand::new(&["- [1] 帶過海外團隊"]);

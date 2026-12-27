@@ -1708,7 +1708,10 @@ pub(crate) mod tests {
     #[test]
     fn whether_they_have_done_it_is_answered_first() {
         let line = |s: &str| SKILL.lines().find(|l| l.contains(s)).unwrap();
-        assert!(line("有沒有做過某件事").contains("第一句就回答有或沒有"));
+        let l = line("有沒有做過某件事");
+        assert!(l.contains("第一句就回答有或沒有"));
+        // Without a card nobody knows: that is said further down.
+        assert!(["沒有", "卡", "下面"].iter().all(|w| l.split("第一句就回答有或沒有").nth(1).unwrap().contains(w)), "{l}");
         let l = line("卡上沒有時，");
         assert!(l.find("還沒有做過").unwrap() < l.find("[思路]").unwrap(), "{l}");
     }

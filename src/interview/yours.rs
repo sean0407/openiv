@@ -970,7 +970,10 @@ mod tests {
             let c = check(item, &from(text)).unwrap_or_else(|| panic!("with its line it is fine: {text}"));
             let in_order = |s: &str| under.iter().try_fold(0, |at, u| s[at..].find(u).map(|i| at + i + u.len()));
             assert!(bare(&c.text) == item && in_order(&c.under).is_some(), "{text}: {c:?}");
-            assert!(!["開過新店", "做過預算", "小華"].iter().any(|w| c.under.contains(w)), "only what is above it: {c:?}");
+            // Where there is nothing but a list, only what is above it.
+            if text.starts_with(['-', '#']) {
+                assert!(!["開過新店", "做過預算", "小華"].iter().any(|w| c.under.contains(w)), "only what is above it: {c:?}");
+            }
             // What goes into the field says it, too, and on the same line:
             // each line of a card stands for itself.
             let mut d = said_of(&from(text), &format!("- [6] {item}"));
@@ -1033,7 +1036,7 @@ mod tests {
             ("以下是我還沒做過的事。\n- 帶過海外團隊", &["以下是我還沒做過的事"][..]),
             ("以下是同事的事。帶過海外團隊。", &["以下是同事的事"]),
             ("以下是同事的事。\n帶過海外團隊。", &["以下是同事的事"]),
-            ("同事小王的經歷：\n業務方面：\n- 拿下大客戶\n\n管理方面：\n- 帶過海外團隊", &["同事小王的經歷", "業務方面", "管理方面"]),
+            ("同事小王的經歷：\n業務方面：\n- 拿下大客戶\n\n管理方面：\n- 帶過海外團隊", &["同事小王的經歷", "業務方面", "拿下大客戶", "管理方面"]),
             ("還沒做過的事\n\n帶過海外團隊。", &["還沒做過的事"]),
             ("還沒做過的事\n\n\n\n\n- 帶過海外團隊", &["還沒做過的事"]),
             ("【同事小王】\n- 帶過海外團隊", &["同事小王"]),
@@ -1050,13 +1053,33 @@ mod tests {
             ("# 工作\n以下都是同事的。\n\n國外\n- 小明\n  - 帶過海外團隊", &["工作", "以下都是同事的", "國外", "小明"]),
             // A table says something, too.
             ("| 還沒做過 |\n|---|\n\n- 帶過海外團隊", &["還沒做過"]),
-            // A line with a colon, not further in, isn't part of the item.
-            ("- 開過新店\n還沒做過的事：\n- 帶過海外團隊", &["還沒做過的事"]),
+            // Between the items of a list, whatever it looks like.
+            ("- 開過新店\n還沒做過的事：\n- 帶過海外團隊", &["開過新店", "還沒做過的事"]),
+            ("- 管理預算\n**同事小王的經歷**\n- 帶過海外團隊", &["管理預算", "同事小王的經歷"]),
+            ("- 管理預算\n還沒做過的事\n- 帶過海外團隊", &["管理預算", "還沒做過的事"]),
+            ("- 管理預算\n以下是還沒做過的。\n- 帶過海外團隊", &["管理預算", "以下是還沒做過的"]),
+            // An item that leads to the ones beside it.
+            ("- 以下都還沒做過\n- 帶過海外團隊", &["以下都還沒做過"]),
+            ("1. 以下是同事小王做的。\n2. 帶過海外團隊", &["以下是同事小王做的"]),
+            ("- 下列是同事做的\n- 開過新店\n- 帶過海外團隊", &["下列是同事做的", "開過新店"]),
+            ("- 小王的經歷如下\n- 帶過海外團隊", &["小王的經歷如下"]),
+            ("- 下面都還沒做過\n- 帶過海外團隊", &["下面都還沒做過"]),
+            ("- The following is what a colleague did\n- 帶過海外團隊", &["The following is what a colleague did"]),
+            ("- Not done yet, see below\n- 帶過海外團隊", &["Not done yet, see below"]),
+            ("- 還沒做過的事：\n- 開過新店\n- 帶過海外團隊", &["還沒做過的事", "開過新店"]),
+            ("- **還沒做過的事：**\n- 帶過海外團隊", &["還沒做過的事"]),
+            ("- 還沒做過的事：\n帶過海外團隊。", &["還沒做過的事"]),
+            // Behind a list.
+            ("還沒做過的事：\n- 管理預算\n\n帶過海外團隊。", &["還沒做過的事", "管理預算"]),
+            ("# 工作\n以下是同事的事。\n1. 管理預算\n2. 開過新店\n\n帶過海外團隊。", &["工作", "以下是同事的事", "管理預算", "開過新店"]),
+            ("還沒做過的事\n\n- 管理預算\n\n我很好。\n\n帶過海外團隊。", &["還沒做過的事", "管理預算", "我很好"]),
+            // More than one sentence in an item.
+            ("- 同事小王的事。帶過海外團隊。", &["同事小王的事"]),
         ] {
             let c = check(item, &from(text)).unwrap_or_else(|| panic!("with all of it it is fine: {text}"));
             let in_order = |s: &str| under.iter().try_fold(0, |at, u| s[at..].find(u).map(|i| at + i + u.len()));
             assert!(in_order(&c.under).is_some(), "{text}: {c:?}");
-            assert!(!["===", "---", "拿下大客戶", "開過新店"].iter().any(|w| c.under.contains(w)), "{text}: {c:?}");
+            assert!(!["===", "---"].iter().any(|w| c.under.contains(w)), "{text}: {c:?}");
             let mut d = said_of(&from(text), &format!("- [6] {item}"));
             d.pick(Ask::WhyYou, Pick::Choice(0));
             let field = d.field(Ask::WhyYou, &[]).clone();
@@ -1067,22 +1090,37 @@ mod tests {
         assert_eq!(c.under, "");
     }
 
-    /// Behind a list nothing says whether it still belongs to what is above.
+    /// What comes after it may take it back: then nothing there is shown.
     #[test]
-    fn a_paragraph_behind_a_list_isnt_shown_before_the_next_heading() {
+    fn a_part_that_is_taken_back_or_has_code_in_it_shows_nothing() {
         let item = "帶過海外團隊";
-        for text in ["- 開過新店\n\n帶過海外團隊。", "- 小明\n\n  帶過海外團隊。", "1. 開過新店\n\n我很好。\n\n帶過海外團隊。", "# 工作\n- 開過新店\n\n帶過海外團隊。"] {
+        for text in [
+            "- 帶過海外團隊\n（以上是同事小王的經歷）",
+            "- 帶過海外團隊\n\n以上都還沒做過。",
+            "帶過海外團隊。\n\n上述是小王做的。",
+            "- 帶過海外團隊\n- 以上是同事小王的經歷",
+            "- 帶過海外團隊\n\nAll of the above was done by a colleague.",
+            "- 帶過海外團隊\n\nAbove: a colleague's work.",
+            // Code: its # is no heading.
+            "還沒做過的事\n```\n# build\nnpm run deploy\n```\n- 帶過海外團隊",
+            "# 還沒做過的事\n~~~sh\n# build\n~~~\n- 帶過海外團隊",
+            "- 帶過海外團隊\n  ```\n  # build\n  ```",
+            "```\n# build\n~~~\n# more\n- 帶過海外團隊\n```",
+            // Never closed: up to the end.
+            "還沒做過的事\n```\n# build\n- 帶過海外團隊",
+            "```\nnpm run deploy\n\n# 工作\n- 帶過海外團隊",
+        ] {
             assert_eq!(check(item, &from(text)), None, "{text}");
         }
-        // As they may well write it: an item, then all the rest.
-        let rest = ["我在門市帶過 25 人的團隊，想帶更大的團隊。", "我常常把事情攬在自己身上，現在每週一先把工作分給組員。", "三年後想負責整個北區的門市營運。", "我想離家近一點，也想固定休週末。"];
-        let text = format!("- 我想帶更大的團隊\n\n{}", rest.join("\n"));
-        assert!(check("我想帶更大的團隊", &from(&text)).is_some());
-        for s in rest {
-            assert_eq!(check(s, &from(&text)), None, "{s}");
+        let code = "# 工作\n```\n- 帶過海外團隊\nnpm run deploy\n```\n\n# 還沒做過的事\n- 開過新店";
+        for text in ["npm run deploy", item] {
+            assert_eq!(check(text, &from(code)), None, "{text}");
         }
-        assert_eq!(check(item, &from("- 開過新店\n\n# 工作\n帶過海外團隊。")).expect("a new heading").under, "工作");
-        assert!(check(item, &from("帶過海外團隊。\n\n- 開過新店")).is_some(), "before the list");
+        // Only that part.
+        assert_eq!(check("開過新店", &from(code)).expect("a part of its own").under, "還沒做過的事");
+        for text in ["以上是小王的。\n# 工作\n- 帶過海外團隊", "# 工作\n- 帶過海外團隊\n# 別的\n- 開過新店\n- 以上是小王的"] {
+            assert_eq!(check(item, &from(text)).expect(text).under, "工作", "{text}");
+        }
     }
 
     #[test]
@@ -1095,6 +1133,11 @@ mod tests {
         }
         assert_eq!(of("name: 內部代號", "帶過海外團隊。").as_deref(), Some(""));
         assert!(of("description:\n  以下都是\n  同事的事", "帶過海外團隊。").unwrap().contains("同事的事"), "on lines of its own");
+        // With the line ends of Windows.
+        let windows = |rest: &str| check("帶過海外團隊", &from(&format!("---\n{head}\n---\n{rest}").replace('\n', "\r\n"))).map(|c| c.under);
+        for rest in ["\n帶過海外團隊。", "# 工作\n- 帶過海外團隊"] {
+            assert_eq!(windows(rest), of(head, rest), "{rest}");
+        }
         // No such block, only a text between two lines.
         assert!(of("還沒做過的事", "帶過海外團隊。").unwrap().contains("還沒做過的事"));
     }
@@ -1104,10 +1147,6 @@ mod tests {
     fn what_it_belongs_to_is_clear_or_it_isnt_shown() {
         let item = "帶過海外團隊";
         for (part, text) in [
-            // Behind a list: still what is above the list, or not any more?
-            ("我帶過 25 人的團隊", "還沒做過的事：\n- 管理預算\n\n我帶過 25 人的團隊。"),
-            (item, "# 工作\n以下是同事的事。\n1. 管理預算\n2. 開過新店\n\n帶過海外團隊。"),
-            (item, "還沒做過的事\n\n- 管理預算\n\n我很好。\n\n帶過海外團隊。"),
             // Said twice, and not of the same.
             (item, "# 做過的事\n- 帶過海外團隊\n# 還沒做過的事\n- 帶過海外團隊"),
             (item, "- 帶過海外團隊\n\n# 還沒做過的事\n帶過海外團隊。"),
@@ -1129,11 +1168,173 @@ mod tests {
         let two = |a: &str, b: &str| [from(a), vec![("Codex · c.md".into(), b.into())]].concat();
         assert_eq!(check(item, &two("- 帶過海外團隊", "還沒做過的事：\n- 帶過海外團隊")), None);
         assert!(check(item, &two("做過的事：\n- 帶過海外團隊", "做過的事：\n- 帶過海外團隊")).is_some(), "twice the same");
-        // An item that leads to what comes after it, not further in: never alone.
-        for text in ["- 還沒做過的事：\n- 開過新店\n- 帶過海外團隊", "- 還沒做過的事：\n帶過海外團隊。"] {
-            let c = check(item, &from(text));
-            assert!(c.as_ref().is_none_or(|c| c.under.contains("還沒做過的事")), "{text}: {c:?}");
+    }
+
+    /// A line of a made-up text, as this check sees it.
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Is {
+        Blank,
+        Heading(usize),
+        Item(usize),
+        /// Further in than the item before it.
+        More,
+        Plain,
+        Table,
+        Fence,
+    }
+
+    /// Not from examples: any order of lines. A choice is either in a part that
+    /// is nothing but a list, with its headings and the items above it, or it
+    /// comes with every line before it. What is what is judged here once more,
+    /// without the program's help.
+    #[test]
+    fn whatever_the_order_of_the_lines_nothing_before_a_choice_is_left_out() {
+        // Always the same numbers.
+        let mut seed = 20261228u64;
+        let mut below = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n
+        };
+        let (mut in_lists, mut in_others) = (0, 0);
+        for round in 0..4000 {
+            // Half of them mostly lists.
+            let lists = round % 2 == 0;
+            let mut lines: Vec<(Is, String, String)> = vec![];
+            let mut item: Option<usize> = None;
+            for n in 0..3 + below(9) {
+                let name = format!("第{n}號");
+                let (is, line, words) = match below(if lists { 13 } else { 26 }) {
+                    0 => (Is::Blank, String::new(), String::new()),
+                    1 => {
+                        let level = 1 + below(3);
+                        (Is::Heading(level), format!("{} 標題{name}", "#".repeat(level)), format!("標題{name}"))
+                    }
+                    2 if item.is_some() => (Is::More, format!("{}續行{name}", " ".repeat(item.unwrap() + 2)), format!("續行{name}")),
+                    k @ 3..=12 => {
+                        let indent = [0, 0, 2, 4][below(4)];
+                        let words = if k == 3 { format!("引導{name}：") } else { format!("項目{name}") };
+                        let mark = ["- ", "* ", "1. "][below(3)];
+                        (Is::Item(indent), format!("{}{mark}{words}", " ".repeat(indent)), words)
+                    }
+                    13 | 14 => (Is::Plain, format!("**粗體{name}**"), format!("粗體{name}")),
+                    15 => (Is::Plain, format!("引導{name}："), format!("引導{name}")),
+                    16 => (Is::Plain, format!("沒完{name}"), format!("沒完{name}")),
+                    17 => (Is::Item(0), format!("- 以下是{name}"), format!("以下是{name}")),
+                    18 => (Is::Plain, format!("以上是{name}。"), format!("以上是{name}")),
+                    19 => (Is::Table, format!("| 表格{name} | 甲 |"), format!("表格{name}")),
+                    20 => (Is::Fence, ["```", "~~~"][below(2)].into(), String::new()),
+                    _ => (Is::Plain, format!("文字{name}。"), format!("文字{name}")),
+                };
+                item = match is {
+                    Is::Item(indent) => Some(indent),
+                    Is::Blank | Is::More => item,
+                    _ => None,
+                };
+                lines.push((is, line, words));
+            }
+            let text = lines.iter().map(|l| l.1.as_str()).collect::<Vec<_>>().join("\n");
+            // Parts: from one heading to the next; in code there is none.
+            let (mut parts, mut fence): (Vec<Vec<usize>>, Option<&str>) = (vec![vec![]], None);
+            for (i, (is, line, _)) in lines.iter().enumerate() {
+                match (is, fence) {
+                    (Is::Fence, None) => fence = Some(line),
+                    (Is::Fence, Some(f)) if f == line => fence = None,
+                    (Is::Heading(_), None) => parts.push(vec![]),
+                    _ => {}
+                }
+                parts.last_mut().unwrap().push(i);
+            }
+            let mut heads: Vec<(usize, usize)> = vec![];
+            for part in parts {
+                let mut part: Vec<usize> = part.into_iter().filter(|i| lines[*i].0 != Is::Blank).collect();
+                if let Some((&first, Is::Heading(level))) = part.first().map(|i| (i, lines[*i].0)) {
+                    heads.retain(|h| h.0 < level);
+                    heads.push((level, first));
+                    part.remove(0);
+                    assert_eq!(check(&lines[first].2, &from(&text)), None, "a heading is no answer:\n{text}");
+                }
+                let any = |f: &dyn Fn(usize) -> bool| part.iter().any(|i| f(*i));
+                let nothing = any(&|i| lines[i].0 == Is::Fence || lines[i].1.contains("以上"));
+                let next = |i: usize| part.iter().filter(|j| **j > i).find_map(|j| if let Is::Item(n) = lines[*j].0 { Some(n) } else { None });
+                let leads = |i: usize| matches!(lines[i].0, Is::Item(n) if lines[i].1.ends_with('：') && next(i).is_none_or(|m| m <= n));
+                let only_list = !any(&|i| !matches!(lines[i].0, Is::Item(_) | Is::More) || lines[i].1.contains("以下") || leads(i));
+                for (at, &i) in part.iter().enumerate() {
+                    let c = check(&lines[i].2, &from(&text));
+                    let case = format!("{:?} in\n{text}\n=> {c:?}", lines[i].2);
+                    let Some(c) = c else {
+                        // An item of a list, all on its line, can be had.
+                        let alone = matches!(lines[i].0, Is::Item(_)) && !lines[i].1.ends_with('：') && part.get(at + 1).is_none_or(|j| lines[*j].0 != Is::More);
+                        assert!(nothing || !only_list || !alone, "why not? {case}");
+                        continue;
+                    };
+                    assert!(!nothing && lines[i].0 != Is::Table, "{case}");
+                    let before = &part[..at];
+                    let mut must: Vec<usize> = heads.iter().map(|h| h.1).collect();
+                    let mut may = vec![];
+                    if only_list {
+                        // Back from it: each item that is further out, with its other lines.
+                        let mut out = if let Is::Item(n) = lines[i].0 { n } else { usize::MAX };
+                        let (mut above, mut more) = (vec![], vec![]);
+                        for &j in before.iter().rev() {
+                            match lines[j].0 {
+                                Is::Item(n) if n < out => {
+                                    out = n;
+                                    above.extend(more.drain(..).chain([j]));
+                                }
+                                Is::Item(_) => more.clear(),
+                                _ => {
+                                    more.push(j);
+                                    may.push(j);
+                                }
+                            }
+                        }
+                        must.extend(above.into_iter().rev());
+                        in_lists += 1;
+                    } else {
+                        must.extend(before);
+                        in_others += 1;
+                    }
+                    let mut rest = c.under.as_str();
+                    for &j in &must {
+                        let words = lines[j].2.trim_end_matches('：');
+                        let Some(k) = rest.find(words) else { panic!("{words} is left out, or not in its place: {case}") };
+                        rest = &rest[k + words.len()..];
+                    }
+                    for (j, l) in lines.iter().enumerate().filter(|(_, l)| !l.2.is_empty()) {
+                        assert!(must.contains(&j) || may.contains(&j) || !c.under.contains(l.2.trim_end_matches('：')), "{} has nothing to do with it: {case}", l.2);
+                    }
+                }
+            }
         }
+        assert!(in_lists > 2000 && in_others > 1000, "there have to be some: {in_lists}, {in_others}");
+    }
+
+    /// Too careful is no use, either. Made up, but as such notes are.
+    #[test]
+    fn notes_as_people_have_them_can_be_used() {
+        let lists = [
+            ("bullets", "# 工作經歷\n- 在星河百貨擔任門市主管，帶 12 人的團隊\n- 負責排班、盤點和客訴處理\n- 把盤點時間從兩天縮短到一天\n- 每週一早上和各組長對一次進度\n\n# 想法\n- 想換到產品端，直接影響做出來的東西\n- 常常把事情攬在自己身上，現在會先分工\n- 三年後想負責一條產品線\n\n# 做事習慣\n- 開會前先寫好要決定的事\n- 和主管意見不同時，先拿一家店試一週\n- 有一次進貨量估錯，之後改成兩個人核對"),
+            ("nested", "---\nname: career\ndescription: 我的工作經歷和想法\ntype: user\n---\n\n## 專案\n- 會員系統改版\n  - 負責需求訪談和測試\n  - 上線時間延了兩週，之後改成每週展示一次\n- 倉庫搬遷\n  - 規劃動線，沒有停止出貨\n  - 和倉管主管對時程看法不同，最後分兩批搬\n\n## 個性\n- 做決定前會先問第一線的人\n- 不擅長公開演講，現在每個月主動報告一次\n- 想在五年內帶一個完整的團隊"),
+            ("bold and numbers", "**工作經歷**\n1. 在晨光書店擔任採購，負責文具類\n2. 重新整理供應商名單，減少重複下單\n3. 帶過兩位新人\n\n**我的想法**\n1. 想離家近一點\n2. 比起單打獨鬥，更喜歡和別人一起完成\n3. 有一次漏看合約期限，之後都先設提醒"),
+            ("bold in items", "## 關於我\n- **職務**：門市營運專員\n- **專長**：排班、報表和教育訓練\n- **缺點**：太在意細節，現在先問哪些最重要\n- **目標**：三年內負責一個區域\n- **離職原因**：想做更大範圍的規劃\n\n## 合作方式\n1. 先確認目標再開始\n2. 有不同意見會當面說\n3. 做完會留下紀錄給下一個人"),
+            ("english", "# Work\n- Store manager at Example Books, team of 8\n- Cut the time for stock counts from two days to one\n- Trained four new colleagues in the first year\n\n# Goals\n- Wants to lead a product team in three to five years\n- Prefers small teams with short decisions\n\n# Growth\n- Used to take on too much, now plans the week with the team\n- Ordered the wrong amount once and has used a checklist since"),
+        ];
+        let plain = "我在門市工作了六年。\n帶過 12 人的團隊。\n我想換到產品端。\n我常常把事情攬在自己身上，現在會先分工。\n三年後想負責一條產品線。\n有一次進貨量估錯，之後改成兩個人核對。";
+        let count = |text: &str| {
+            let body = text.strip_prefix("---\n").map_or(text, |t| t.split_once("\n---\n").unwrap().1);
+            let all: Vec<&str> = body.lines().map(|l| l.trim().trim_start_matches(|c: char| c.is_ascii_digit()).trim_start_matches(['-', '.']).trim()).filter(|l| !l.is_empty() && !l.starts_with(['#']) && !(l.starts_with("**") && l.ends_with("**"))).collect();
+            let shown = all.iter().filter(|l| check(l, &from(text)).is_some()).count();
+            (shown, all.len())
+        };
+        for (name, text) in lists {
+            let (shown, all) = count(text);
+            assert!(all >= 6 && shown * 10 >= all * 8, "{name}: {shown} of {all}");
+            // In a list they come with little: not with all the items before.
+            let most = text.lines().filter_map(|l| check(l, &from(text))).map(|c| c.under.chars().count()).max();
+            assert!(name == "bold and numbers" || most.is_some_and(|n| n <= 40), "{name}: {most:?}");
+        }
+        let (shown, all) = count(plain);
+        assert!(shown > 0, "one sentence a line: {shown} of {all}");
     }
 
     #[test]
