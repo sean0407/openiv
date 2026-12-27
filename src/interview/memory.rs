@@ -7,6 +7,7 @@ use std::collections::HashSet;
 use std::io::Read as _;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, ensure};
 
@@ -18,8 +19,8 @@ use super::secrets::{self, GONE};
 /// A bigger one isn't notes.
 pub const BYTES: u64 = 200_000;
 /// Files listed, and entries looked through, at most.
-const MANY: usize = 500;
-const ENTRIES: usize = 5_000;
+pub const MANY: usize = 500;
+pub const ENTRIES: usize = 5_000;
 /// Folders inside each other in Codex's memories.
 const DEEP: usize = 4;
 
@@ -77,16 +78,24 @@ fn home() -> PathBuf {
     std::env::var_os("REC_INTERVIEW_HOME").or(std::env::var_os("HOME")).map(PathBuf::from).unwrap_or_default()
 }
 
-/// What there is on this Mac, the newest first.
-pub fn find() -> Vec<File> {
-    find_in(&home())
+/// What there is on this Mac, the newest first, and whether there is more than
+/// that.
+pub fn find() -> (Vec<File>, bool) {
+    look_in(&home())
 }
 
+#[cfg(test)]
 pub(crate) fn find_in(home: &Path) -> Vec<File> {
-    let Ok(home) = home.canonicalize() else { return vec![] };
-    let mut left = ENTRIES;
+    look_in(home).0
+}
+
+fn look_in(home: &Path) -> (Vec<File>, bool) {
+    let Ok(home) = home.canonicalize() else { return (vec![], false) };
+    let (mut left, mut more) = (ENTRIES, false);
     let mut inside = |dir: &Path| -> Vec<PathBuf> {
-        let all: Vec<PathBuf> = std::fs::read_dir(dir).into_iter().flatten().filter_map(Result::ok).map(|e| e.path()).take(left).collect();
+        let mut all: Vec<PathBuf> = std::fs::read_dir(dir).into_iter().flatten().filter_map(Result::ok).map(|e| e.path()).take(left + 1).collect();
+        more |= all.len() > left;
+        all.truncate(left);
         left -= all.len();
         all
     };
@@ -109,8 +118,9 @@ pub(crate) fn find_in(home: &Path) -> Vec<File> {
     let mut seen = HashSet::new();
     let mut out: Vec<File> = paths.iter().filter_map(|p| look(&home, p)).filter(|f| seen.insert(f.path.clone())).collect();
     out.sort_by(|a, b| b.at.cmp(&a.at).then_with(|| a.path.cmp(&b.path)));
+    more |= out.len() > MANY;
     out.truncate(MANY);
-    out
+    (out, more)
 }
 
 /// `path` as what it really is. A link to anywhere but another memory file
@@ -169,9 +179,16 @@ pub(crate) fn read_in(home: &Path, files: &[File], room: usize) -> Result<Read> 
     Ok(r)
 }
 
+/// Never the same twice: what is typed into one text can't come back in
+/// another one.
+fn fresh() -> u64 {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    LAST.fetch_add(1, Ordering::Relaxed) + 1
+}
+
 /// One text on its way to Claude: a file's, or what the person pasted. They
 /// may change it as they like.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Piece {
     /// What Claude and a card call it.
     pub label: String,
@@ -179,14 +196,28 @@ pub struct Piece {
     pub about: String,
     file: Option<PathBuf>,
     pub text: String,
-    /// What the person put back: it stays.
-    allowed: Vec<String>,
+    /// Of its field in the window: another one whenever something was taken
+    /// out or put back, so that Undo doesn't bring back what is gone.
+    pub id: u64,
+    /// Its own, for what was taken out of it.
+    key: u64,
+    /// Lines the person put back and where they begin: they stay as long as
+    /// they are the same, and only there.
+    allowed: Vec<(usize, String)>,
+}
+
+impl Default for Piece {
+    fn default() -> Piece {
+        Piece { label: String::new(), about: String::new(), file: None, text: String::new(), id: fresh(), key: fresh(), allowed: vec![] }
+    }
 }
 
 /// Something that was taken out.
 #[derive(Clone, Debug)]
 struct Hole {
     id: usize,
+    /// The text it is from.
+    of: u64,
     was: String,
     sure: bool,
 }
@@ -195,8 +226,9 @@ struct Hole {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Place {
     pub id: usize,
-    /// Which text it is in, and the words around it.
+    /// Which text it is in, on which line, and the words around it.
     pub label: String,
+    pub line: usize,
     pub around: String,
     /// What was there; None if it is a real key by its form, which stays out.
     pub was: Option<String>,
@@ -208,6 +240,7 @@ pub struct Place {
 pub struct Notes {
     pub files: Vec<Piece>,
     pub pasted: Piece,
+    /// In the order of their numbers, which are never used again.
     holes: Vec<Hole>,
     next: usize,
     pub failed: Vec<String>,
@@ -216,6 +249,39 @@ pub struct Notes {
 
 fn mark(id: usize) -> String {
     format!("{} {id}］", GONE.trim_end_matches('］'))
+}
+
+/// Everything that looks like such a mark: from where to where, and its number.
+fn marks(text: &str) -> Vec<(usize, usize, Option<usize>)> {
+    let head = GONE.trim_end_matches('］');
+    text.match_indices(head).filter_map(|(at, _)| {
+        let inside = &text[at + head.len()..];
+        let n = inside.find(|c: char| c != ' ' && !c.is_ascii_digit())?;
+        inside[n..].starts_with('］').then(|| (at, at + head.len() + n + '］'.len_utf8(), inside[..n].trim().parse().ok()))
+    }).collect()
+}
+
+/// The text with something else for each mark.
+fn remark(text: &str, mut with: impl FnMut(&str, Option<usize>) -> String) -> String {
+    let (mut out, mut i) = (String::with_capacity(text.len()), 0);
+    for (from, to, id) in marks(text) {
+        out += &text[i..from];
+        out += &with(&text[from..to], id);
+        i = to;
+    }
+    out + &text[i..]
+}
+
+/// Without private details, line for line.
+fn masked(text: &str) -> (String, usize) {
+    let (mut out, n) = import::mask(text);
+    if n == 0 {
+        return (text.into(), 0);
+    }
+    if text.ends_with('\n') {
+        out.push('\n');
+    }
+    (out, n)
 }
 
 impl Notes {
@@ -231,9 +297,9 @@ impl Notes {
                 continue;
             }
             // Its name may tell something, too.
-            let name = without(&format!("{} · {}", f.tool, f.name));
+            let name = format!("{} · {}", f.tool, without(&f.name));
             let label = (1..).map(|n| if n == 1 { name.clone() } else { format!("{name} ({n})") }).find(|l| self.files.iter().all(|p| p.label != *l)).unwrap_or_default();
-            let mut p = Piece { label, about: f.project.clone(), file: Some(f.path), text, allowed: vec![] };
+            let mut p = Piece { label, about: f.project.clone(), file: Some(f.path), text, ..Piece::default() };
             self.hide(&mut p);
             self.files.push(p);
         }
@@ -241,43 +307,84 @@ impl Notes {
 
     /// Takes a file's text away; the file may be read again.
     pub fn remove(&mut self, n: usize) {
-        self.files.remove(n);
+        let p = self.files.remove(n);
+        self.holes.retain(|h| h.of != p.key);
     }
 
-    /// Takes out what is secret or private, and says how much it was. Keys go
-    /// first: with a hole in it for something like a phone number, the rest of
-    /// a key would no longer look like one.
-    fn hide(&mut self, p: &mut Piece) -> usize {
-        let mut n = 0;
-        for _ in 0..secrets::ROUNDS {
-            let c: Vec<char> = p.text.chars().collect();
-            let back = |f: &secrets::Found| {
-                !f.sure && p.allowed.iter().any(|a| {
-                    let a: Vec<char> = a.chars().collect();
-                    (f.to.saturating_sub(a.len())..=f.from).any(|i| c[i..].starts_with(&a))
-                })
-            };
-            let found: Vec<secrets::Found> = secrets::find(&p.text).into_iter().filter(|f| !back(f)).collect();
-            if found.is_empty() {
-                break;
-            }
-            n += found.len();
-            let before = p.text.clone();
-            p.text = secrets::replace(&before, &found, |f, was| {
+    fn hole(&self, id: usize) -> Option<&Hole> {
+        self.holes.binary_search_by_key(&id, |h| h.id).ok().map(|n| &self.holes[n])
+    }
+
+    /// `found` out of the text, each with a mark.
+    fn dig(&mut self, p: &mut Piece, found: &[secrets::Found], sure: bool) -> usize {
+        if !found.is_empty() {
+            p.text = secrets::replace(&p.text, found, |_, was| {
                 self.next += 1;
-                // The text may have such a mark of its own.
-                while before.contains(&mark(self.next)) {
-                    self.next += 1;
-                }
-                self.holes.push(Hole { id: self.next, was, sure: f.sure });
+                self.holes.push(Hole { id: self.next, of: p.key, was, sure });
                 mark(self.next)
             });
         }
-        let (text, masked) = import::mask(&p.text);
-        if masked > 0 {
+        found.len()
+    }
+
+    /// Takes out what is secret or private, and says how much it was; once
+    /// more, it finds nothing. Real keys go first: with a hole in it for
+    /// something like a phone number, the rest of one would no longer look
+    /// like one. Then private details, then whole lines.
+    fn hide(&mut self, p: &mut Piece) -> usize {
+        let before = p.text.clone();
+        // A mark that isn't one of ours, or is there twice, stands for nothing.
+        let mut seen = HashSet::new();
+        p.text = remark(&secrets::plain(&p.text), |m, id| match id {
+            Some(id) if self.hole(id).is_some_and(|h| h.of == p.key) && m == mark(id) && seen.insert(id) => m.into(),
+            _ => GONE.into(),
+        });
+        let mut n = 0;
+        for round in 0.. {
+            let sure = secrets::sure(&p.text);
+            // What still changes then goes by whole lines, and all at last.
+            let mut now = if round < 3 { self.dig(p, &sure, true) } else { self.dig(p, &secrets::on_lines(&p.text, &sure), true) };
+            let (text, private) = masked(&p.text);
             p.text = text;
+            now += private;
+            if now == 0 || round < 3 {
+                let found = self.not_allowed(p, secrets::lines(&p.text));
+                now += self.dig(p, &found, false);
+            }
+            n += now;
+            if now == 0 {
+                break;
+            }
+            if round == 8 {
+                let all = secrets::Found { from: 0, to: p.text.chars().count() };
+                self.dig(p, &[all], false);
+                p.allowed.clear();
+                break;
+            }
         }
-        n + masked
+        if p.text != before {
+            p.id = fresh();
+        }
+        n
+    }
+
+    /// Without the lines that the person put back. Each lets one place stay:
+    /// the nearest with the very same words. One that has none is over.
+    fn not_allowed(&self, p: &mut Piece, found: Vec<secrets::Found>) -> Vec<secrets::Found> {
+        if p.allowed.is_empty() {
+            return found;
+        }
+        let c: Vec<char> = p.text.chars().collect();
+        let words: Vec<String> = found.iter().map(|f| c[f.from..f.to].iter().collect()).collect();
+        let mut stays = vec![false; found.len()];
+        for (at, was) in std::mem::take(&mut p.allowed) {
+            let near = (0..found.len()).filter(|n| !stays[*n] && words[*n] == was).min_by_key(|n| found[*n].from.abs_diff(at));
+            if let Some(n) = near {
+                stays[n] = true;
+                p.allowed.push((found[n].from, was));
+            }
+        }
+        found.into_iter().zip(stays).filter(|(_, s)| !s).map(|(f, _)| f).collect()
     }
 
     /// Once more, before it goes: they may have pasted or typed something.
@@ -293,31 +400,35 @@ impl Notes {
     pub fn places(&self) -> Vec<Place> {
         let mut out = vec![];
         for p in self.files.iter().chain([&self.pasted]) {
-            for h in &self.holes {
-                let m = mark(h.id);
-                let Some(at) = p.text.find(&m) else { continue };
-                let (before, after) = (&p.text[..at], &p.text[at + m.len()..]);
-                let line = |s: &str| s.chars().filter(|c| !c.is_control()).collect::<String>();
-                let before: String = line(before.rsplit('\n').next().unwrap_or_default());
-                let skip = before.chars().count().saturating_sub(16);
-                let before: String = before.chars().skip(skip).collect();
-                let after: String = line(after.lines().next().unwrap_or_default()).chars().take(16).collect();
-                out.push(Place { id: h.id, label: p.label.clone(), around: format!("{before}{m}{after}"), was: (!h.sure).then(|| h.was.clone()) });
+            let (mut line, mut i) = (1, 0);
+            for (from, to, id) in marks(&p.text) {
+                let Some(h) = id.and_then(|id| self.hole(id)).filter(|h| h.of == p.key) else { continue };
+                line += p.text[i..from].matches('\n').count();
+                i = from;
+                let near = |c: &char| !c.is_control();
+                let mut before: Vec<char> = p.text[..from].chars().rev().take_while(near).take(16).collect();
+                before.reverse();
+                let after: String = p.text[to..].chars().take_while(near).take(16).collect();
+                out.push(Place { id: h.id, label: p.label.clone(), line, around: format!("{}{}{after}", before.iter().collect::<String>(), mark(h.id)), was: (!h.sure).then(|| h.was.clone()) });
             }
         }
         out
     }
 
-    /// The person says it is no secret.
+    /// The person says it is no secret: these words stay in this place.
     pub fn restore(&mut self, id: usize) {
-        let Some(h) = self.holes.iter().find(|h| h.id == id && !h.sure).cloned() else { return };
-        let m = mark(id);
-        if let Some(p) = self.files.iter_mut().chain([&mut self.pasted]).find(|p| p.text.contains(&m)) {
-            // Private details in it stay out.
-            let (was, _) = import::mask(&h.was);
-            p.text = p.text.replacen(&m, &was, 1);
-            p.allowed.push(was);
-        }
+        let Some(h) = self.hole(id).filter(|h| !h.sure).cloned() else { return };
+        let Some(p) = self.files.iter_mut().chain([&mut self.pasted]).find(|p| p.key == h.of) else { return };
+        let Some(at) = p.text.find(&mark(id)) else { return };
+        let first = p.text[..at].matches('\n').count();
+        let text = p.text.replacen(&mark(id), &h.was, 1);
+        // Private details in it stay out, by what is before it, too.
+        p.text = masked(&text).0;
+        let of: Vec<&str> = p.text.split('\n').collect();
+        let from = of[..first].iter().map(|l| l.chars().count() + 1).sum();
+        p.allowed.push((from, of[first..=first + h.was.matches('\n').count()].join("\n")));
+        p.id = fresh();
+        self.holes.retain(|h| h.id != id);
     }
 
     /// Private details that were taken out.
@@ -330,11 +441,7 @@ impl Notes {
     pub fn parts(&self, pasted: &str) -> Vec<(String, String)> {
         let label = |p: &Piece| if p.file.is_some() { p.label.clone() } else { pasted.to_string() };
         self.files.iter().chain([&self.pasted]).filter(|p| letters(&p.text) > 0).map(|p| {
-            let mut text = p.text.trim().to_string();
-            for h in &self.holes {
-                text = text.replace(&mark(h.id), GONE);
-            }
-            (label(p), text)
+            (label(p), remark(p.text.trim(), |_, _| GONE.into()))
         }).collect()
     }
 }
@@ -346,8 +453,10 @@ pub fn whole(parts: &[(String, String)]) -> String {
 
 /// Neither private details nor keys.
 fn without(text: &str) -> String {
-    let text = secrets::replace(text, &secrets::find(text), |_, _| GONE.into());
-    import::mask(&text).0
+    let mut n = Notes::default();
+    n.pasted.text = text.into();
+    n.clean();
+    remark(&n.pasted.text, |_, _| GONE.into())
 }
 
 /// The parts that a draft's words are in; `unclear` if none can be told.
@@ -494,10 +603,17 @@ mod tests {
         let n = read_in(&h.0, &order, import::ROOM).unwrap();
         assert_eq!((n.texts.len(), n.left.len()), (1, all.len() - 1));
         assert_eq!((std::fs::metadata(&ok).unwrap().modified().unwrap(), std::fs::read_to_string(&ok).unwrap()), (before, "我把盤點誤差降到 0.5%".into()));
+        assert!(!look_in(&h.0).1);
         for i in 0..MANY + 20 {
             h.write(&format!(".codex/memories/n{i}.md"), "一");
         }
-        assert_eq!(find_in(&h.0).len(), MANY);
+        let (files, more) = look_in(&h.0);
+        assert!(files.len() == MANY && more, "and it is said that there are more");
+        let h = Home::new("entries");
+        for i in 0..ENTRIES + 1 {
+            h.write(&format!(".codex/memories/n{i}.txt"), "");
+        }
+        assert!(look_in(&h.0).1);
     }
 
     #[test]
@@ -555,30 +671,220 @@ mod tests {
         assert!(!n.has(&files[0]) && n.has(&files[1]));
     }
 
+    /// What is left of a text, and how much was taken out.
+    fn left(text: &str) -> (String, usize) {
+        let mut n = Notes::default();
+        n.pasted.text = text.into();
+        let out = n.clean();
+        (n.pasted.text, out)
+    }
+
+    #[test]
+    fn what_the_reviews_found_goes() {
+        let all = secrets::samples::reviews();
+        assert_eq!((all.len(), secrets::samples::CAREER.len()), (80, 50));
+        let missed: Vec<String> = all.iter().filter_map(|(text, gone)| {
+            let out = left(text).0;
+            gone.iter().any(|g| { assert!(text.contains(&g[..]), "{g}"); out.contains(&g[..]) }).then(|| format!("{text:?} -> {out:?}"))
+        }).collect();
+        assert!(missed.is_empty(), "{}:\n{}", missed.len(), missed.join("\n"));
+        // Taking out too much is fine, as they can put it back; but not much.
+        let normal: Vec<&&str> = secrets::samples::NORMAL.iter().chain(secrets::samples::CAREER).collect();
+        let wrong: Vec<String> = normal.iter().map(|t| (t, left(t))).filter(|(_, r)| r.0.contains("已移除")).map(|(t, _)| t.to_string()).collect();
+        assert!(normal.len() == 99 && wrong.len() <= 5, "{}:\n{}", wrong.len(), wrong.join("\n"));
+        for work in ["負責帳號管理系統", "改善登入流程", "API 金鑰輪替制度", "協助 1200 位員工重設密碼", "地址解析服務改版，錯誤少 30%", "信用卡付款頁面改版"] {
+            assert_eq!(left(work), (work.into(), 0));
+        }
+    }
+
+    #[test]
+    fn a_line_with_a_hint_and_a_value_goes_whole() {
+        let mut wrong = vec![];
+        for line in [
+            "進去要打 ak52013mei", "setProperty(\"keystorePassword\", \"mapleleaf\")", "CREATE USER amy IDENTIFIED BY 'mapleleaf'", "ConvertTo-SecureString \"mapleleaf\" -AsPlainText", "信用卡 4111 1111 1111 1111", "4111-1111-1111-1111 到期日 12/29",
+            "CVV 372", "護照 300123456", "Passport No. X12345678", "LINE ID：amy_lin", "line id amy.lin88", "病歷號 0045821", "住在中山北路二段 45 號 3 樓", "221 Baker Street", "銀行帳號 822-345-678901", "授權碼 QX7P2-M9KD4-8RTW6",
+            "login: hunter / mapleleaf", "RecoveryCode = 8842 1190", "密碼：阿嬤的名字",
+        ] {
+            for text in [line.to_string(), format!("- {line}，記得"), line.replace(' ', "\u{a0}"), line.replace(' ', "\u{3000}")] {
+                let (out, n) = left(&format!("帶過 25 人\n{text}\n誤差降到 0.5%"));
+                if (out.as_str(), n) != ("帶過 25 人\n［已移除 1］\n誤差降到 0.5%", 1) {
+                    wrong.push(format!("{text:?} -> {out:?}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    #[test]
+    fn what_comes_below_a_hint_goes_to_the_end_of_the_paragraph() {
+        for text in ["密碼如下：\n\nmaple\nleaf river\n\n帶過 25 人", "recovery codes:\nmaple\nleaf river\n\n帶過 25 人", "## 助記詞\n\nmaple\nleaf river\n\n帶過 25 人", "**帳號密碼：**\n- maple\n- leaf\n\n帶過 25 人"] {
+            assert_eq!(left(text), ("［已移除 1］\n\n帶過 25 人".into(), 1), "{text}");
+        }
+        for work in ["協助同仁重設密碼\n帶過 25 人", "改善登入流程：\n- 導入單一登入\n- 客訴少 30%", "密碼管理制度：\n- 涵蓋 1200 人"] {
+            assert_eq!(left(work), (work.into(), 0));
+        }
+        assert_eq!(left("改善登入流程：\n- 測試用 ak52mei\n\n完").0, "［已移除 1］\n\n完");
+    }
+
+    #[test]
+    fn odd_spaces_and_line_ends_hide_nothing() {
+        for space in ["\u{a0}", "\u{3000}", "\u{2003}", "\u{202f}", "\u{200b}", "\u{feff} ", "\t", "\u{2060} \u{2060}"] {
+            for text in ["密碼 是 Zx81kQ1p", "password: maple leaf 9", "export TOKEN = abcd1234efgh", "pass\u{200b}word: mapleleaf"] {
+                let out = left(&text.replace(' ', space)).0;
+                assert_eq!(out, "［已移除 1］", "{space:?} {text}");
+            }
+        }
+        for end in ["\u{2028}", "\u{2029}", "\r\n", "\r", "\u{85}", "\u{b}", "\u{c}"] {
+            let (out, n) = left(&["帶過 25 人", "密碼：", "mapleleaf", "", "誤差降到 0.5%"].join(end));
+            assert_eq!((out.as_str(), n), ("帶過 25 人\n［已移除 1］\n\n誤差降到 0.5%", 1), "{end:?}");
+        }
+    }
+
+    #[test]
+    fn an_address_with_a_password_goes_whole_and_stays_out() {
+        for pass in ["ab|cd", "ab\"cd", "ab/cd", "ab#cd", "ab cd", "ab?c@d", "ab'cd", "密碼cd", "ab:cd"] {
+            for host in ["localhost", "db", "example.com:8080/a?b=c", "[::1]:80", "10.0.0.1"] {
+                for scheme in ["http", "https", "postgres", "smb"] {
+                    let mut n = Notes::default();
+                    n.pasted.text = format!("連 {scheme}://amy:{pass}@{host} 查");
+                    n.clean();
+                    assert_eq!(n.pasted.text, "連 ［已移除 1］ 查", "{scheme} {pass} {host}");
+                    assert!(n.places()[0].was.is_none());
+                }
+            }
+        }
+        for kept in ["https://example.com:8080/@team", "http://localhost:3000/@amy 的頁面", "看 https://example.com/a:b 與 @amy"] {
+            assert_eq!(left(kept), (kept.into(), 0));
+        }
+    }
+
+    #[test]
+    fn a_hole_belongs_to_one_text_and_one_place() {
+        let file = |name: &str, text: &str| Read { texts: vec![(File { tool: "Codex", project: String::new(), name: name.into(), at: 0, size: 1, path: format!("/{name}").into() }, text.into())], ..Read::default() };
+        let mut n = Notes::default();
+        n.add(file("a.md", "密碼：aaaa1111"));
+        // Somebody else's marks stand for nothing.
+        n.add(file("b.md", "［已移除 1］\n［已移除 2］\n密碼：bbbb2222"));
+        n.pasted.text = "［已移除 1］［已移除  2］\n密碼：cccc3333".into();
+        n.clean();
+        assert_eq!((n.files[1].text.as_str(), n.pasted.text.as_str()), ("［已移除］\n［已移除］\n［已移除 2］", "［已移除］［已移除］\n［已移除 3］"));
+        assert_eq!(n.places().iter().map(|p| (p.id, p.line, p.was.as_deref().unwrap())).collect::<Vec<_>>(), [(1, 1, "密碼：aaaa1111"), (2, 3, "密碼：bbbb2222"), (3, 2, "密碼：cccc3333")]);
+        // The mark of one, moved to another: never what was in the first.
+        n.pasted.text = "［已移除 1］".into();
+        n.restore(1);
+        assert_eq!((n.files[0].text.as_str(), n.pasted.text.as_str()), ("密碼：aaaa1111", "［已移除 1］"));
+        // No number is used again, not even of a file that was taken away.
+        n.remove(1);
+        n.pasted.text = "密碼：dddd4444".into();
+        n.clean();
+        assert_eq!(n.pasted.text, "［已移除 4］");
+        // Twice in one text, it stands once.
+        n.pasted.text = "［已移除 4］\n［已移除 4］".into();
+        n.clean();
+        assert_eq!(n.pasted.text, "［已移除 4］\n［已移除］");
+    }
+
+    #[test]
+    fn what_is_put_back_stays_only_there_and_as_it_was() {
+        let mut n = Notes::default();
+        n.pasted.text = "密碼：aaaa1111\n一\n密碼：aaaa1111".into();
+        assert_eq!(n.clean(), 2);
+        n.restore(2);
+        assert_eq!((n.clean(), n.pasted.text.as_str()), (0, "［已移除 1］\n一\n密碼：aaaa1111"));
+        // The same words somewhere else in it.
+        n.pasted.text += "\n二\n密碼：aaaa1111";
+        assert_eq!((n.clean(), n.pasted.text.as_str()), (1, "［已移除 1］\n一\n密碼：aaaa1111\n二\n［已移除 3］"));
+        // Something else in its place, and then the same again.
+        n.pasted.text = n.pasted.text.replace("aaaa1111", "bbbb2222");
+        assert_eq!(n.clean(), 1);
+        n.pasted.text = "密碼：aaaa1111".into();
+        assert_eq!(n.clean(), 1);
+    }
+
+    /// Undo in a field brings back what was there before: a changed text gets
+    /// another field.
+    #[test]
+    fn a_text_that_was_changed_has_another_field() {
+        let mut n = Notes::default();
+        n.pasted.text = "密碼：aaaa1111".into();
+        let first = n.pasted.id;
+        assert_ne!(first, Notes::default().pasted.id);
+        n.clean();
+        let second = n.pasted.id;
+        n.clean();
+        assert!(first != second && n.pasted.id == second, "not when nothing changed: it would lose the cursor");
+        n.restore(1);
+        assert!(n.pasted.id != second && n.pasted.id != first);
+    }
+
+    #[test]
+    fn once_is_enough_for_whatever_is_pasted() {
+        let mut seed = 7u64;
+        let mut pick = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n
+        };
+        let key = format!("ghp_{}", "a1B2c3D4".repeat(5));
+        let bits = [
+            "密碼", "：", "password", ": ", "\n", "\n\n", " ", "ab12", "Zx81kQ1p", "://", "@", "amy", ":", "localhost", "/", "|", "［已移除 1］", "［已遮］", "［", "］", "0912345678", "0912-345-678", "me@example.com", &key, "-----BEGIN RSA PRIVATE KEY-----", "-----END RSA PRIVATE KEY-----", "地址", "生日", "1990/1/2",
+            "台北市中山路 1 號", "\u{a0}", "\u{200b}", "\\", "\"", "token", "=", ",", "sk-", "a1B2c3D4e5F6g7H8", "是", "\u{2028}", "4111 1111 1111 1111", "https", "linkedin.com/in/", "-",
+        ];
+        for _ in 0..6_000 {
+            let text: String = (0..1 + pick(14)).map(|_| bits[pick(bits.len())]).collect();
+            let mut n = Notes::default();
+            n.pasted.text = text.clone();
+            n.clean();
+            let once = n.pasted.text.clone();
+            assert_eq!((n.clean(), &n.pasted.text), (0, &once), "{text:?}");
+        }
+    }
+
+    /// Twice as much takes twice as long, whatever is said over and over.
+    #[test]
+    fn a_long_text_takes_no_time() {
+        let time = |unit: &str, letters: usize| {
+            let text = unit.repeat(letters / unit.chars().count());
+            // The quickest: other programs take their time, too.
+            (0..3).map(|_| {
+                let mut n = Notes::default();
+                n.pasted.text = text.clone();
+                let at = std::time::Instant::now();
+                n.clean();
+                n.places();
+                at.elapsed().as_secs_f64()
+            }).fold(f64::MAX, f64::min)
+        };
+        for unit in [
+            "負責 password 與 token 用量 Ab12cd34 | x, y https://example.com/a?b=c\n    key: value1234\n", "密碼：abcd1234\n", "://a:", "://", "http://a:b", "密碼 ", "密碼：", "password,", "password", "sshpass ", "-----BEGIN PRIVATE KEY", "-----BEGIN RSA PRIVATE KEY-----\n", "［已移除 1］", "a1", "a_", "1 ", "4111 ", "| password |\n", "a,b\n",
+            "password,x\n", "\n", "\\\n", "@", "a:b@", "地址", "地址：\n", "密碼：\n", "生日 ", "0912345678 ", "sk-", "中山路", "1", "Street ", "curl -u ", "--password ", "\"", "「", "is ", "a.", "eyJ",
+        ] {
+            let (short, long) = (time(unit, 10_000), time(unit, 40_000));
+            assert!(long < short * 9.0 + 0.02, "{unit:?}: {short} {long}");
+        }
+    }
+
     #[test]
     fn what_was_taken_out_can_be_put_back_but_no_real_key() {
         let mut n = Notes::default();
         let key = format!("ghp_{}", "a1B2c3D4".repeat(5));
-        // It has a mark of its own.
-        n.pasted.text = format!("［已移除 1］\n密碼改成 abcd1234 那種長度\n用 {key}\n密碼：0912345678");
-        assert_eq!(n.clean(), 3);
+        n.pasted.text = format!("密碼改成 abcd1234 那種長度\n用 {key}\n密碼 {key} 或 efgh5678，電話 0912345678");
+        assert_eq!(n.clean(), 5);
         let places = n.places();
-        assert_eq!(places.iter().map(|p| (p.id, p.was.as_deref())).collect::<Vec<_>>(), [(2, Some("abcd1234")), (3, None), (4, Some("0912345678"))]);
-        assert_eq!(places[0].around, "密碼改成 ［已移除 2］ 那種長度");
-        for id in [2, 3, 4, 99] {
+        assert_eq!(places.iter().map(|p| (p.id, p.line, p.was.as_deref())).collect::<Vec<_>>(), [(3, 1, Some("密碼改成 abcd1234 那種長度")), (1, 2, None), (4, 3, Some("密碼 ［已移除 2］ 或 efgh5678，電話 ［已遮］"))]);
+        assert_eq!(places[1].around, "用 ［已移除 1］");
+        for id in [1, 2, 3, 4, 99] {
             n.restore(id);
         }
         assert!(n.pasted.text.contains("改成 abcd1234 那種") && !n.pasted.text.contains("ghp_") && !n.pasted.text.contains("0912"), "{}", n.pasted.text);
         assert_eq!(n.clean(), 0, "what they put back stays");
-        assert_eq!(n.places().len(), 1);
+        assert_eq!(n.places().iter().map(|p| (p.id, p.was.is_none())).collect::<Vec<_>>(), [(1, true), (2, true)]);
         assert!(whole(&n.parts("")).contains("用 ［已移除］\n"), "Claude gets no numbers");
-        // But only there, and nothing else.
-        n.pasted.text += "\n密碼：efgh5678";
-        assert_eq!(n.clean(), 1);
-        let mut other = Read::default();
-        other.texts.push((File { tool: "Codex", project: String::new(), name: "a.md".into(), at: 0, size: 1, path: "/a.md".into() }, "密碼：abcd1234".into()));
-        n.add(other);
-        assert!(!n.files[0].text.contains("abcd1234"));
+        // Private by the line before it: that one stays out, too.
+        n.pasted.text = "密碼：abcd1234".into();
+        n.clean();
+        n.pasted.text.insert_str(0, "地址：\n");
+        n.restore(5);
+        assert!(!n.pasted.text.contains("abcd1234"), "{}", n.pasted.text);
     }
 
     /// Whatever is put back, the same text may go then.

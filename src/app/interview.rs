@@ -3,6 +3,7 @@
 //! sees the screen sees it too.
 
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::sync::mpsc::{Receiver, channel};
@@ -195,11 +196,59 @@ struct Memory {
     show: bool,
     /// What was taken out is shown.
     reveal: bool,
+    /// More files or entries than are listed.
+    more: bool,
+    /// How many of the places are listed.
+    listed: usize,
+    /// Something pasted went beyond what a field takes.
+    cut: bool,
+    /// What the window shows of the notes, until they change.
+    seen: Option<Rc<Seen>>,
+}
+
+/// Looking through long texts takes too long for every frame.
+struct Seen {
+    /// All that goes to Claude.
+    sent: String,
+    long: usize,
+    /// Enough to make cards from.
+    enough: bool,
+    most: f64,
+    masked: usize,
+    places: Vec<memory::Place>,
+}
+
+/// Letters a field takes: far beyond what may be sent.
+const PASTE: usize = 400_000;
+/// Places listed at first, and with each press.
+const LISTED: usize = 100;
+/// Letters shown of what was taken out.
+const SHOWN: usize = 1_000;
+
+fn enough(text: &str) -> bool {
+    text.chars().filter(|c| c.is_alphanumeric()).count() >= 20
 }
 
 impl Memory {
     fn new(files: Vec<memory::File>) -> Memory {
-        Memory { files, picked: HashSet::new(), reading: None, notes: Notes::default(), parts: vec![], copied: false, show: false, reveal: false }
+        Memory { files, picked: HashSet::new(), reading: None, notes: Notes::default(), parts: vec![], copied: false, show: false, reveal: false, more: false, listed: LISTED, cut: false, seen: None }
+    }
+
+    /// The notes, to change them.
+    fn change(&mut self) -> &mut Notes {
+        self.seen = None;
+        &mut self.notes
+    }
+
+    fn seen(&mut self) -> Rc<Seen> {
+        self.seen.clone().unwrap_or_else(|| {
+            let sent = memory::whole(&self.all());
+            let long = sent.chars().count();
+            self.cut = self.notes.pasted.text.chars().count() >= PASTE || self.cut && !self.notes.pasted.text.is_empty();
+            let seen = Rc::new(Seen { long, enough: enough(&sent), most: import::most(&sent, true), masked: self.notes.masked(), places: self.notes.places(), sent });
+            self.seen = Some(seen.clone());
+            seen
+        })
     }
 
     /// Ticked and not read yet.
@@ -211,9 +260,6 @@ impl Memory {
         self.notes.parts(t("an answer you pasted"))
     }
 
-    fn room(&self) -> usize {
-        import::ROOM.saturating_sub(memory::whole(&self.all()).chars().count())
-    }
 }
 
 impl Importing {
@@ -223,14 +269,15 @@ impl Importing {
 
     /// Lists the files; none of them is read yet.
     fn remembered() -> Importing {
-        Importing { memory: Some(Memory::new(memory::find())), ..Importing::new(Into::Cards) }
+        let (files, more) = memory::find();
+        Importing { memory: Some(Memory { more, ..Memory::new(files) }), ..Importing::new(Into::Cards) }
     }
 
     /// Pasted text wasn't looked through yet: whether it may go as it is, or
     /// something was taken out of it just now.
     fn clean(&mut self) -> bool {
         if let Some(m) = &mut self.memory {
-            return m.notes.clean() == 0;
+            return m.change().clean() == 0;
         }
         let (text, masked) = import::mask(&self.text);
         if masked == 0 {
@@ -241,15 +288,15 @@ impl Importing {
     }
 
     /// What goes to Claude.
-    fn sent(&self) -> String {
-        self.memory.as_ref().map_or_else(|| self.text.clone(), |m| memory::whole(&m.all()))
+    fn sent(&mut self) -> String {
+        self.memory.as_mut().map_or_else(|| self.text.clone(), |m| m.seen().sent.clone())
     }
 
     /// What was read goes beside what is there.
     fn take_notes(&mut self, r: anyhow::Result<memory::Read>) {
         let Some(m) = &mut self.memory else { return };
         match r {
-            Ok(r) => m.notes.add(r),
+            Ok(r) => m.change().add(r),
             Err(e) => self.problem = Some(e.to_string()),
         }
     }
@@ -1481,10 +1528,11 @@ fn importing(ui: &mut Ui, st: &mut State) {
             });
         }
         ui.add_space(10.0);
-        let sent = i.sent();
         // Nothing is cut off here: what is too long has to be made shorter.
-        let fits = i.memory.is_none() || sent.chars().count() <= room;
-        let enough = fits && sent.chars().filter(|c| c.is_alphanumeric()).count() >= 20;
+        let (enough, most) = match &mut i.memory {
+            Some(m) => (m.seen().long <= room && m.seen().enough, m.seen().most),
+            None => (enough(&i.text), import::most(&i.text, false)),
+        };
         let main = |ui: &mut Ui, text: &str, on: bool| {
             let text = RichText::new(t(text)).font(theme::semibold(BODY));
             let b = if on { Button::new(text.color(Color32::WHITE)).fill(theme::accent()) } else { Button::new(text) };
@@ -1499,7 +1547,7 @@ fn importing(ui: &mut Ui, st: &mut State) {
             }
             return;
         }
-        w::hint(ui, &tf("Look it over first: the text above goes to Claude, which makes drafts of cards from it. It costs at most US${}.", &[&format!("{:.2}", import::most(&sent, i.memory.is_some()) + 0.005)]));
+        w::hint(ui, &tf("Look it over first: the text above goes to Claude, which makes drafts of cards from it. It costs at most US${}.", &[&format!("{:.2}", most + 0.005)]));
         if i.memory.is_some() {
             w::hint(ui, "Nothing is sent before you press the button.");
         }
@@ -1546,13 +1594,18 @@ fn noted(ui: &mut Ui, m: &mut Memory) {
         ui.add_space(6.0);
         ui.add(Label::new(RichText::new(text).size(SECONDARY + 1.0).color(ORANGE)).wrap());
     };
-    // Not cut off while pasting, only told: far beyond what fits.
-    const PASTE: usize = 400_000;
+    // Undo never brings back what was taken out: then it is another field.
+    let field = |id: u64| egui::Id::new(("noted", id));
+    let mut changed = false;
     w::card(ui, |ui| {
         ui.label(RichText::new(t("An AI's answer from the web")).font(theme::semibold(SECONDARY + 1.0)));
         ScrollArea::vertical().id_salt("pasted").max_height(180.0).show(ui, |ui| {
-            ui.add(TextEdit::multiline(&mut m.notes.pasted.text).id_salt("pasted").hint_text(t("Paste it here")).char_limit(PASTE).desired_rows(4).margin(vec2(8.0, 4.0)).desired_width(ui.available_width()));
+            let id = field(m.notes.pasted.id);
+            changed |= ui.add(TextEdit::multiline(&mut m.notes.pasted.text).id(id).hint_text(t("Paste it here")).char_limit(PASTE).desired_rows(4).margin(vec2(8.0, 4.0)).desired_width(ui.available_width())).changed();
         });
+        if m.cut {
+            problem(ui, &tf("What you pasted is too long: only the first {} letters are here, the rest is missing.", &[&PASTE.to_string()]));
+        }
         let mut gone = None;
         for (n, f) in m.notes.files.iter_mut().enumerate() {
             w::divider(ui);
@@ -1570,18 +1623,22 @@ fn noted(ui: &mut Ui, m: &mut Memory) {
                 ui.add(Label::new(RichText::new(tf("Project (stays on this Mac): {}", &[&f.about])).size(SECONDARY).color(p.secondary)).truncate());
             }
             ScrollArea::vertical().id_salt(("noted", &f.label)).max_height(180.0).show(ui, |ui| {
-                ui.add(TextEdit::multiline(&mut f.text).id_salt(("noted", &f.label)).char_limit(PASTE).desired_rows(3).margin(vec2(8.0, 4.0)).desired_width(ui.available_width()));
+                let id = field(f.id);
+                changed |= ui.add(TextEdit::multiline(&mut f.text).id(id).char_limit(PASTE).desired_rows(3).margin(vec2(8.0, 4.0)).desired_width(ui.available_width())).changed();
             });
         }
         if let Some(n) = gone {
             // Ticked again, it is read again.
             let read: Vec<usize> = m.picked.iter().copied().filter(|i| m.notes.has(&m.files[*i])).collect();
-            m.notes.remove(n);
+            m.change().remove(n);
             read.iter().filter(|i| !m.notes.has(&m.files[**i])).for_each(|i| {
                 m.picked.remove(i);
             });
         }
-        let long = memory::whole(&m.all()).chars().count();
+        if changed {
+            m.seen = None;
+        }
+        let long = m.seen().long;
         if long > import::ROOM {
             problem(ui, &tf("It is {} letters long, and {} fit. Shorten it or take a file away before you send it: OpenIV doesn't cut anything off.", &[&long.to_string(), &import::ROOM.to_string()]));
         }
@@ -1592,40 +1649,53 @@ fn noted(ui: &mut Ui, m: &mut Memory) {
             problem(ui, &tf("These couldn't be read or are empty: {}", &[&m.notes.failed.join(", ")]));
         }
         problem(ui, t("OpenIV can't tell what is a company secret, and may miss a key. Read it through and delete what must not leave this Mac."));
-        let masked = m.notes.masked();
+        let masked = m.seen().masked;
         if masked > 0 {
             w::hint(ui, &tf("Taken out: {} (e-mail, phone, birthday, ID number, address, LinkedIn link).", &[&masked.to_string()]));
         }
     });
-    let places = m.notes.places();
+    let seen = m.seen();
+    let places = &seen.places;
     if places.is_empty() {
         return;
     }
-    heading(ui, "Taken out as a key or password");
+    heading(ui, "Taken out as secret or private");
     w::card(ui, |ui| {
-        w::hint(ui, &tf("{} places. OpenIV takes out too much rather than too little: put back what is no secret. Real keys by their form stay out.", &[&places.len().to_string()]));
+        w::hint(ui, &tf("{} places. Wherever there may be a password, a key or something private, OpenIV takes out the whole line first, and you can put it back. Real keys by their form and addresses with a password stay out.", &[&places.len().to_string()]));
         if places.iter().any(|p| p.was.is_some()) && ui.button(t(if m.reveal { "Hide What It Was" } else { "Show What It Was" })).clicked() {
             m.reveal = !m.reveal;
         }
         ScrollArea::vertical().id_salt("places").max_height(260.0).show(ui, |ui| {
-            for place in &places {
+            for place in places.iter().take(m.listed) {
                 w::divider(ui);
                 let label = if place.label.is_empty() { t("an answer you pasted") } else { &place.label };
-                ui.add(Label::new(RichText::new(label).size(SECONDARY).color(p.secondary)).truncate());
+                ui.add(Label::new(RichText::new(tf("{}, line {}", &[&label, &place.line.to_string()])).size(SECONDARY).color(p.secondary)).truncate());
                 ui.add(Label::new(RichText::new(&place.around).size(SECONDARY + 1.0)).wrap());
                 let Some(was) = &place.was else {
-                    ui.add(Label::new(RichText::new(t("A real key by its form: it can't be put back.")).size(SECONDARY).color(p.secondary)).wrap());
+                    ui.add(Label::new(RichText::new(t("A real key by its form, or an address with a password: it can't be put back.")).size(SECONDARY).color(p.secondary)).wrap());
                     continue;
                 };
                 if m.reveal {
-                    let shown: String = was.chars().take(200).map(|c| if c.is_control() { ' ' } else { c }).collect();
+                    let shown: String = was.chars().take(SHOWN).collect();
                     ui.add(Label::new(RichText::new(tf("It was: {}", &[&shown])).size(SECONDARY + 1.0).color(ORANGE)).wrap());
+                    let all = was.chars().count();
+                    if all > SHOWN {
+                        w::hint(ui, &tf("Only the first {} of {} letters are shown.", &[&SHOWN.to_string(), &all.to_string()]));
+                    }
                 }
                 if ui.push_id(place.id, |ui| ui.button(t("No Secret, Put It Back")).clicked()).inner {
-                    m.notes.restore(place.id);
+                    m.change().restore(place.id);
                 }
             }
         });
+        let more = places.len().saturating_sub(m.listed);
+        if more > 0 {
+            w::divider(ui);
+            w::hint(ui, &tf("{} more places aren't listed yet.", &[&more.to_string()]));
+            if ui.button(t("Show More")).clicked() {
+                m.listed += LISTED;
+            }
+        }
     });
 }
 
@@ -1637,6 +1707,10 @@ fn remembered(ui: &mut Ui, m: &mut Memory) {
         w::card(ui, |ui| w::hint(ui, "Claude Code, Codex and Gemini have no memory files on this Mac. Ask an AI on the web instead, as described below."));
     } else {
         w::hint(ui, "Tick what is about your work. Only these files are read, and nothing in them is changed.");
+        if m.more {
+            let [files, entries] = [memory::MANY, memory::ENTRIES].map(|n| n.to_string());
+            ui.add(Label::new(RichText::new(tf("There are too many files to list them all: at most {} files, from the first {} entries that were found. If one is missing, paste its text below.", &[&files, &entries])).size(SECONDARY + 1.0).color(ORANGE)).wrap());
+        }
         ui.add_space(6.0);
         w::card(ui, |ui| {
             ScrollArea::vertical().id_salt("files").max_height(232.0).show(ui, |ui| {
@@ -1674,7 +1748,7 @@ fn remembered(ui: &mut Ui, m: &mut Memory) {
             let chosen = m.chosen();
             if ui.add_enabled(!chosen.is_empty() && m.reading.is_none(), Button::new(tf("Read What I Ticked ({})", &[&chosen.len().to_string()]))).clicked() {
                 let (tx, rx) = channel();
-                let room = m.room();
+                let room = import::ROOM.saturating_sub(m.seen().long);
                 std::thread::spawn(move || {
                     let _ = tx.send(objc2::rc::autoreleasepool(|_| memory::read(&chosen, room)));
                     super::wake();
@@ -2831,7 +2905,7 @@ mod tests {
             st.import.as_mut().unwrap()
         }
         fn notes(st: &mut State) -> &mut Notes {
-            &mut at(st).memory.as_mut().unwrap().notes
+            at(st).memory.as_mut().unwrap().change()
         }
         // The web's answer first, then files: both stay.
         notes(&mut st).pasted.text = "網頁版記得：我寫過銷售報表，密碼：hunter22".into();
@@ -2840,14 +2914,14 @@ mod tests {
         let sent = at(&mut st).sent();
         assert!(sent.contains("第 0 個") && sent.contains("第 1 個") && sent.matches("【Claude Code · a-file").count() == 2 && sent.contains("銷售報表") && !sent.contains("ghp_") && !sent.contains("a-project"), "{sent}");
         let shown = drawn(360.0, |ui| importing(ui, &mut st));
-        for text in ["共 2 處", "不能還原", "公司機密", "按下按鈕之前，什麼都不會送出", "US$", "送到 Claude 整理", "已讀入", "只給你看，不會送出"] {
+        for text in ["共 2 處", "先整行拿掉", "可以放回", "不能放回", "第 1 行", "公司機密", "按下按鈕之前，什麼都不會送出", "US$", "送到 Claude 整理", "已讀入", "只給你看，不會送出"] {
             assert!(shown.contains(text), "{text}\n{shown}");
         }
         assert!(!shown.contains("審查素材"), "no check for an AI's rules");
         let sent = pressed(360.0, "送到 Claude 整理", |ui| importing(ui, &mut st));
         assert!(at(&mut st).drafts.is_none() && sent.contains("還沒送出") && !sent.contains("hunter22"), "what was pasted is looked through before it goes: {sent}");
-        assert!(pressed(360.0, "顯示原本的內容", |ui| importing(ui, &mut st)).contains("原本是：hunter22"));
-        assert!(pressed(360.0, "不是機密，還原", |ui| importing(ui, &mut st)).contains("密碼：hunter22"));
+        assert!(pressed(360.0, "顯示原本的內容", |ui| importing(ui, &mut st)).contains("原本是：網頁版記得：我寫過銷售報表，密碼：hunter22"));
+        assert!(pressed(360.0, "不是機密，放回", |ui| importing(ui, &mut st)).contains("密碼：hunter22"));
         assert!(at(&mut st).clean(), "then it may go, with what they put back");
         // Too long: said, not cut.
         notes(&mut st).pasted.text = "帶過 25 人。".repeat(5000);
@@ -2855,11 +2929,33 @@ mod tests {
         assert!(shown.contains("最多只能送 30000 字") && at(&mut st).sent().chars().count() > import::ROOM, "{shown}");
         pressed(360.0, "送到 Claude 整理", |ui| importing(ui, &mut st));
         assert!(at(&mut st).drafts.is_none());
-        let room = at(&mut st).memory.as_ref().unwrap().room();
-        at(&mut st).memory.as_mut().unwrap().notes.remove(0);
+        notes(&mut st).remove(0);
+        let room = import::ROOM.saturating_sub(at(&mut st).memory.as_mut().unwrap().seen().long);
         at(&mut st).take_notes(memory::read_in(&real, &files, room));
         assert!(drawn(360.0, |ui| importing(ui, &mut st)).contains("放不下，沒有讀進來"));
         std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn what_is_cut_off_or_not_listed_is_said() {
+        let mut m = Memory::new(memories("more", 1).1);
+        assert!(!drawn(360.0, |ui| remembered(ui, &mut m)).contains("沒有全部列出"));
+        m.more = true;
+        assert!(drawn(360.0, |ui| remembered(ui, &mut m)).contains("沒有全部列出：最多列 500 份"));
+        m.change().pasted.text = "密碼：Zx81kQ1p\n".repeat(230);
+        m.change().clean();
+        let shown = drawn(360.0, |ui| noted(ui, &mut m));
+        assert!(shown.contains("共 230 處") && shown.contains("還有 130 處沒有列出") && !shown.contains("貼上的內容太長"), "{shown}");
+        assert!(pressed(360.0, "再多看一些", |ui| noted(ui, &mut m)).contains("還有 30 處沒有列出"));
+        assert!(!pressed(360.0, "再多看一些", |ui| noted(ui, &mut m)).contains("沒有列出"));
+        m.change().pasted.text = "帶".repeat(PASTE);
+        assert!(m.seen().long > PASTE && m.cut);
+        // Still said once some of it was deleted.
+        m.change().pasted.text = "帶過 25 人".into();
+        assert!(drawn(360.0, |ui| noted(ui, &mut m)).contains("只留下前 400000 字"));
+        m.change().pasted.text.clear();
+        m.seen();
+        assert!(!m.cut);
     }
 
     #[test]

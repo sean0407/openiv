@@ -22,6 +22,10 @@ let unlisted = ["com.apple.ttsbundle.gryphon-neural_Shufen_zh-TW_premium"]
 
 final class Mouth: NSObject, AVSpeechSynthesizerDelegate, @unchecked Sendable {
     let synth = AVSpeechSynthesizer()
+    /// The sound comes on a thread of its own, the rest on the main one: all
+    /// below is only used while holding this. The synthesizer is never called
+    /// with it, in case it waits for its own thread.
+    let lock = NSRecursiveLock()
     var asked: [[String: Any]] = []
     var parts: [String] = []
     var file: AVAudioFile?
@@ -46,26 +50,45 @@ final class Mouth: NSObject, AVSpeechSynthesizerDelegate, @unchecked Sendable {
     }
 
     func ask(_ a: [String: Any]) {
-        asked.append(a)
-        if asked.count == 1 { begin() }
+        let first = lock.withLock {
+            asked.append(a)
+            return asked.count == 1
+        }
+        if first { begin() }
     }
 
     func begin() {
-        guard let a = asked.first else { return }
-        (parts, file, frames, problem, told) = (a["parts"] as? [String] ?? [], nil, 0, nil, .distantPast)
+        lock.withLock {
+            guard let a = asked.first else { return }
+            (parts, file, frames, problem, told) = (a["parts"] as? [String] ?? [], nil, 0, nil, .distantPast)
+        }
         next()
     }
 
     /// The next sentence, or the end.
     func next() {
-        guard let a = asked.first else { return }
-        guard problem == nil, !parts.isEmpty else { return end(a) }
+        guard let (u, a) = lock.withLock({ upcoming() }) else { return }
+        synth.write(u) { [self] b in
+            lock.withLock {
+                guard current === u, let b = b as? AVAudioPCMBuffer, b.frameLength > 0 else { return }
+                take(b, a)
+            }
+        }
+    }
+
+    func upcoming() -> (AVSpeechUtterance, [String: Any])? {
+        guard let a = asked.first else { return nil }
+        guard problem == nil, !parts.isEmpty else {
+            end(a)
+            return nil
+        }
         let u = AVSpeechUtterance(string: parts.removeFirst())
         if let id = a["voice"] as? String {
             // Without this check it would be the Mac's own voice.
             guard let v = AVSpeechSynthesisVoice(identifier: id) else {
                 problem = "no such voice"
-                return end(a)
+                end(a)
+                return nil
             }
             u.voice = v
         } else {
@@ -74,10 +97,7 @@ final class Mouth: NSObject, AVSpeechSynthesizerDelegate, @unchecked Sendable {
         u.rate = (a["rate"] as? NSNumber)?.floatValue ?? AVSpeechUtteranceDefaultSpeechRate
         u.pitchMultiplier = (a["pitch"] as? NSNumber)?.floatValue ?? 1
         current = u
-        synth.write(u) { [self] b in
-            guard current === u, let b = b as? AVAudioPCMBuffer, b.frameLength > 0 else { return }
-            take(b, a)
-        }
+        return (u, a)
     }
 
     func take(_ b: AVAudioPCMBuffer, _ a: [String: Any]) {
@@ -121,15 +141,21 @@ final class Mouth: NSObject, AVSpeechSynthesizerDelegate, @unchecked Sendable {
 
     // The end of a sentence is only told here: there is no empty last buffer.
     func speechSynthesizer(_ s: AVSpeechSynthesizer, didFinish u: AVSpeechUtterance) {
-        guard current === u else { return }
-        if !parts.isEmpty { breathe((asked.first?["pause"] as? NSNumber)?.doubleValue ?? 0) }
-        next()
+        let on = lock.withLock {
+            guard current === u else { return false }
+            if !parts.isEmpty { breathe((asked.first?["pause"] as? NSNumber)?.doubleValue ?? 0) }
+            return true
+        }
+        if on { next() }
     }
 
     func speechSynthesizer(_ s: AVSpeechSynthesizer, didCancel u: AVSpeechUtterance) {
-        guard current === u else { return }
-        if problem == nil { problem = "cancelled" }
-        next()
+        let on = lock.withLock {
+            guard current === u else { return false }
+            if problem == nil { problem = "cancelled" }
+            return true
+        }
+        if on { next() }
     }
 }
 

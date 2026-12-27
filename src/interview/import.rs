@@ -406,6 +406,10 @@ fn private(line: &[char], next: &mut Next) -> Vec<(usize, usize)> {
                 } else if j > i {
                     break;
                 }
+                // Longer than any: rows of numbers would take forever.
+                if digits > 15 {
+                    break;
+                }
             }
             if (9..=15).contains(&digits) {
                 out.push((i, to));

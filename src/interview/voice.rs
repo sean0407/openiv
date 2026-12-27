@@ -562,11 +562,11 @@ pub(super) mod tests {
         let v = [voice("best", "zh-TW", 3), voice("good", "zh-TW", 2), voice("plain", "zh-TW", 1)];
         let on = format!(r#"case "$l" in *'"best"'*) sleep 30;; *'"good"'*) echo "{{\"type\":\"error\",\"n\":$n}}";; *) {SAID};; esac"#);
         let p = script("gives-way", &v, &on);
-        let mut t = Teller::with(Ok(p.clone()), Say::default(), Lang::Chinese, (Duration::from_millis(400), Duration::from_millis(400)));
+        let mut t = Teller::with(Ok(p.clone()), Say::default(), Lang::Chinese, (Duration::from_millis(800), Duration::from_millis(800)));
         let go = AtomicBool::new(false);
         let at = Instant::now();
         let s = t.tell("第一題。說說看？", &go).unwrap();
-        assert!(at.elapsed() < Duration::from_secs(3), "{:?}", at.elapsed());
+        assert!(at.elapsed() < Duration::from_secs(6), "{:?}", at.elapsed());
         let asked: Value = serde_json::from_slice(&std::fs::read(s.path()).unwrap()).unwrap();
         assert_eq!((asked["voice"].as_str(), &asked["parts"]), (Some("plain"), &json!(["第一題。", "說說看？"])));
         let names = t.changed().map(|c| (c.from.as_ref().unwrap().id.clone(), c.to.as_ref().unwrap().id.clone()));

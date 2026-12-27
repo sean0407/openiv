@@ -1,61 +1,86 @@
-//! Takes keys, tokens, passwords and connection strings out of a text before
-//! the person looks it over: an AI's memory may have some. What only talks
-//! about them stays ("負責 token 用量控管"). Where it can't tell, it takes
-//! them out: the person sees each place and can put it back.
+//! Takes keys, tokens, passwords and private numbers out of a text before the
+//! person looks it over: an AI's memory may have some. Rules for every way to
+//! write a secret down have no end, and what slips through can't be called
+//! back. So a line goes as a whole as soon as it hints at one and has
+//! something like a value, or has something that looks like gibberish; the
+//! person can put it back. What only talks about them stays ("負責 token 用量
+//! 控管"). Real keys by their form and addresses with a password go first, by
+//! themselves, and stay out.
 
 /// What stands where something was taken out, with or without its number.
 pub const GONE: &str = "［已移除］";
 /// Stands for it (and for private details taken out) while looking.
 const HOLE: char = '\u{e000}';
 
-/// From where to where something secret goes, in characters.
+/// From where to where something goes, in characters.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Found {
     pub from: usize,
     pub to: usize,
-    /// A real key by its form: there is no reason to have it back.
-    pub sure: bool,
 }
 
-/// Everything secret in the text, in order and apart from each other.
-pub fn find(text: &str) -> Vec<Found> {
+/// The text with plain spaces and line ends and nothing invisible: the rules
+/// and the person see the same.
+pub fn plain(text: &str) -> String {
+    text.replace("\r\n", "\n")
+        .chars()
+        .filter(|c| !matches!(c, '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180e}' | '\u{200b}' | '\u{200c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{feff}' | '\u{ffa0}' | '\u{fff9}'..='\u{fffc}' | '\u{e0000}'..='\u{e007f}'))
+        .map(|c| match c {
+            '\n' | '\r' | '\u{b}' | '\u{c}' | '\u{85}' | '\u{2028}' | '\u{2029}' => '\n',
+            HOLE => ' ',
+            c if c.is_whitespace() || c.is_control() => ' ',
+            c => c,
+        })
+        .collect()
+}
+
+/// Real keys by their form, and addresses with a password: there is no reason
+/// to have them back. `text` is a plain one.
+pub fn sure(text: &str) -> Vec<Found> {
     let v = View::new(text);
     let c = &v.c[..];
-    let sure = [blocks(c), links(c), tokens(c)].concat();
-    let maybe = [loose_links(c), random(c), commands(c), tables(c), labels(&v)].concat();
-    let mut all: Vec<Found> = sure.into_iter().map(|r| (r, true)).chain(maybe.into_iter().map(|r| (r, false)))
-        // Not what was taken out before.
-        .filter(|((a, b), _)| c[*a..*b].iter().any(|c| c.is_alphanumeric()))
-        .map(|((a, b), sure)| Found { from: v.at[a], to: v.at[b - 1] + 1, sure })
-        .collect();
-    all.sort_by_key(|f| (f.from, f.to));
+    let mut all: Vec<Range> = [blocks(c), links(c), tokens(c)].concat();
+    // Not what was taken out before.
+    all.retain(|(a, b)| c[*a..*b].iter().any(|c| c.is_alphanumeric()));
+    all.sort();
     let mut out: Vec<Found> = vec![];
-    for f in all {
+    for (a, b) in all {
+        let f = Found { from: v.at[a], to: v.at[b - 1] + 1 };
         match out.last_mut() {
-            Some(l) if f.from < l.to => (l.to, l.sure) = (l.to.max(f.to), l.sure || f.sure),
+            Some(l) if f.from < l.to => l.to = l.to.max(f.to),
             _ => out.push(f),
         }
     }
     out
 }
 
-/// The text without them, and how many there were.
+/// The whole lines these places are on.
+pub fn on_lines(text: &str, places: &[Found]) -> Vec<Found> {
+    let c: Vec<char> = text.chars().collect();
+    let mut out: Vec<Found> = vec![];
+    let mut at = 0;
+    for f in places {
+        if f.from < at {
+            continue;
+        }
+        let from = (at..f.from).rev().find(|i| c[*i] == '\n').map_or(at, |i| i + 1);
+        at = line_end(&c, f.to);
+        out.push(Found { from, to: at });
+    }
+    out
+}
+
+/// The text without them, and how many places there were.
 #[cfg(test)]
 pub fn take_out(text: &str) -> (String, usize) {
-    let (mut text, mut n) = (text.to_string(), 0);
-    // What is beside a hole may look different then.
-    for _ in 0..ROUNDS {
-        let found = find(&text);
-        if found.is_empty() {
-            break;
-        }
+    let (mut text, mut n) = (plain(text), 0);
+    for of in [sure, sure, lines] {
+        let found = of(&text);
         n += found.len();
         text = replace(&text, &found, |_, _| GONE.into());
     }
     (text, n)
 }
-
-pub const ROUNDS: usize = 8;
 
 /// The text with something else in each place.
 pub fn replace(text: &str, places: &[Found], mut with: impl FnMut(&Found, String) -> String) -> String {
@@ -68,6 +93,407 @@ pub fn replace(text: &str, places: &[Found], mut with: impl FnMut(&Found, String
     }
     out.extend(&c[i..]);
     out
+}
+
+/// Whole lines that may tell something secret or private: `text` is a plain
+/// one, and what is sure is gone from it already. Each goes by itself; after
+/// "the password is as follows:" all goes to the end of the paragraph.
+pub fn lines(text: &str) -> Vec<Found> {
+    let v = View::new(text);
+    let c = &v.c[..];
+    let mut each: Vec<Range> = vec![];
+    let mut i = 0;
+    while i <= c.len() {
+        let to = line_end(c, i);
+        each.push((i, to));
+        i = to + 1;
+    }
+    // Private details that were taken out of the middle of a word: the rest of
+    // it may be a part of a key.
+    let cut = |c: &[char]| c.windows(4).any(|w| w[1] == HOLE && w[2] == HOLE && w[0].is_ascii_alphanumeric() && w[3].is_ascii_alphanumeric());
+    let mut hit: Vec<bool> = each.iter().map(|(a, b)| is_private(&c[*a..*b], false) || cut(&c[*a..*b])).collect();
+    for (a, b) in [random(c), commands(c), tables(c), labels(&v)].concat() {
+        // Not what was taken out before.
+        if !c[a..b].iter().any(|c| c.is_alphanumeric()) {
+            continue;
+        }
+        let mut n = each.partition_point(|l| l.1 < a);
+        while n < each.len() && each[n].0 < b {
+            hit[n] = true;
+            n += 1;
+        }
+    }
+    let empty = |n: usize| c[each[n].0..each[n].1].iter().all(|c| c.is_whitespace());
+    let mut out = vec![];
+    let mut n = 0;
+    while n < each.len() {
+        let mut last = n;
+        if let Some(work) = announces(&c[each[n].0..each[n].1]) {
+            // One empty line in between doesn't count.
+            let first = if n + 1 < each.len() && empty(n + 1) { n + 2 } else { n + 1 };
+            let end = (first..each.len()).find(|n| empty(*n)).unwrap_or(each.len());
+            let line = |n: usize| &c[each[n].0..each[n].1];
+            if (first..end).any(|n| if work { is_private(line(n), true) } else { has(line(n), |c| c.is_alphanumeric()) }) {
+                (hit[n], last) = (true, end - 1);
+            }
+        }
+        let (a, b) = (each[n].0, each[last].1);
+        if hit[n] && a < b {
+            out.push(Found { from: v.at[a], to: v.at[b - 1] + 1 });
+        }
+        n = last + 1;
+    }
+    on_lines(text, &out)
+}
+
+/// What a word hints at decides what counts as its value.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Hint {
+    /// Tokens and keys are also counted and managed: only something mixed.
+    Key,
+    /// A plain number or word may be one, too.
+    Number,
+    /// Whatever is said of it.
+    Private,
+}
+
+const HINTS: &[(&str, Hint)] = &[
+    ("密碼", Hint::Number), ("密码", Hint::Number), ("口令", Hint::Number), ("帳密", Hint::Number), ("账密", Hint::Number), ("通行碼", Hint::Number), ("通關密語", Hint::Private), ("解鎖", Hint::Number), ("暗號", Hint::Private), ("開機碼", Hint::Number),
+    ("帳號", Hint::Number), ("账号", Hint::Number), ("賬號", Hint::Number), ("帳戶", Hint::Number), ("账户", Hint::Number), ("戶頭", Hint::Number), ("使用者名稱", Hint::Number), ("卡號", Hint::Number), ("卡号", Hint::Number), ("信用卡", Hint::Number), ("提款卡", Hint::Number), ("金融卡", Hint::Number), ("刷卡", Hint::Number),
+    ("安全碼", Hint::Number), ("驗證碼", Hint::Number), ("验证码", Hint::Number), ("備用碼", Hint::Number), ("復原碼", Hint::Number), ("救援碼", Hint::Number), ("恢復碼", Hint::Number), ("門禁", Hint::Number), ("保險箱", Hint::Number), ("保險櫃", Hint::Number), ("PIN碼", Hint::Number),
+    ("護照", Hint::Private), ("护照", Hint::Private), ("身分證", Hint::Private), ("身份證", Hint::Private), ("身份证", Hint::Private), ("居留證", Hint::Private), ("健保卡", Hint::Private), ("駕照", Hint::Private), ("病歷", Hint::Private), ("病历", Hint::Private), ("車牌", Hint::Private), ("保單", Hint::Private),
+    ("微信號", Hint::Private), ("微信号", Hint::Private), ("住址", Hint::Private), ("住處", Hint::Private), ("收件地址", Hint::Private), ("通訊地址", Hint::Private), ("戶籍", Hint::Private), ("地址", Hint::Number),
+    ("登入", Hint::Key), ("登录", Hint::Key), ("金鑰", Hint::Key), ("金钥", Hint::Key), ("密鑰", Hint::Key), ("密钥", Hint::Key), ("私鑰", Hint::Key), ("權杖", Hint::Key), ("憑證", Hint::Key), ("令牌", Hint::Key), ("存取碼", Hint::Key), ("授權碼", Hint::Number), ("授權序號", Hint::Number), ("序號", Hint::Number), ("啟用碼", Hint::Number),
+    ("助記詞", Hint::Private), ("助记词", Hint::Private), ("註記詞", Hint::Private), ("恢復詞", Hint::Private), ("復原詞", Hint::Private), ("種子短語", Hint::Private), ("恢復短語", Hint::Private),
+];
+
+/// Pieces of names: "keystorePassword", "X-Api-Key", "RECOVERY_CODES".
+const NAMES: &[(&str, Hint)] = &[
+    ("password", Hint::Number), ("passwords", Hint::Number), ("passwd", Hint::Number), ("pwd", Hint::Number), ("pw", Hint::Number), ("passphrase", Hint::Number), ("passcode", Hint::Number), ("passcodes", Hint::Number), ("pin", Hint::Number), ("puk", Hint::Number), ("otp", Hint::Number), ("totp", Hint::Number),
+    ("account", Hint::Number), ("acct", Hint::Number), ("username", Hint::Number), ("userid", Hint::Number), ("card", Hint::Number), ("cvv", Hint::Number), ("cvc", Hint::Number), ("iban", Hint::Number), ("ssn", Hint::Number), ("serial", Hint::Number), ("license", Hint::Number), ("licence", Hint::Number), ("recovery", Hint::Number),
+    ("passport", Hint::Private), ("mnemonic", Hint::Private), ("seed", Hint::Key), ("wallet", Hint::Key),
+    ("login", Hint::Key), ("logins", Hint::Key), ("signin", Hint::Key), ("token", Hint::Key), ("tokens", Hint::Key), ("key", Hint::Key), ("keys", Hint::Key), ("apikey", Hint::Key), ("secret", Hint::Key), ("secrets", Hint::Key), ("credential", Hint::Key), ("credentials", Hint::Key), ("creds", Hint::Key),
+    ("bearer", Hint::Key), ("auth", Hint::Key), ("authorization", Hint::Key), ("session", Hint::Key), ("sessionid", Hint::Key), ("cookie", Hint::Key), ("cookies", Hint::Key), ("webhook", Hint::Key), ("signature", Hint::Key), ("identified", Hint::Key), ("ssid", Hint::Number),
+];
+
+/// Where the line hints at something, in order.
+fn hints(c: &[char]) -> Vec<(usize, usize, Hint)> {
+    let mut out = vec![];
+    for i in (0..c.len()).filter(|i| !c[*i].is_ascii()) {
+        out.extend(HINTS.iter().find(|(w, _)| at(c, i, w)).map(|(w, h)| (i, i + w.chars().count(), *h)));
+    }
+    let mut i = 0;
+    let mut before = false;
+    while i < c.len() {
+        if !c[i].is_ascii_alphabetic() {
+            before &= c[i] == ' ' || c[i] == '_';
+            i += 1;
+            continue;
+        }
+        // One piece of a name: "keystore" and "Password", "API" and "KEY".
+        let mut to = i + 1;
+        while to < c.len() && c[to].is_ascii_alphabetic() && !(c[to].is_ascii_uppercase() && (c[to - 1].is_ascii_lowercase() || c.get(to + 1).is_some_and(char::is_ascii_lowercase))) {
+            to += 1;
+        }
+        // "line id", "LINE 的 ID", "wechat": the names of chats.
+        let chat = ["line", "wechat", "telegram", "skype", "whatsapp", "discord"];
+        if to - i <= 14 {
+            let w = text(&c[i..to]).to_lowercase();
+            let hint = NAMES.iter().find(|(n, _)| *n == w).map(|n| n.1).or_else(|| ["password", "passwd"].iter().any(|e| w.ends_with(e)).then_some(Hint::Number)).or_else(|| ["token", "secret", "apikey"].iter().any(|e| w.ends_with(e)).then_some(Hint::Key));
+            // "ID 是 …", "LINE ID"
+            let id = w == "id" && (before || said(c, to).is_some());
+            out.extend(hint.or(id.then_some(Hint::Private)).map(|h| (i, to, h)));
+            before = chat.contains(&w.as_str());
+        }
+        i = to;
+    }
+    out.sort_by_key(|h| h.0);
+    out
+}
+
+/// Where the value begins that a sign or "is" after `to` announces.
+fn said(c: &[char], to: usize) -> Option<usize> {
+    let i = run_most(c, to, 12, |c| " \t*\"'`」』)]號号碼码".contains(c));
+    let end = run_most(c, i, 9, |c| FILL.contains(c));
+    let verb = has(&c[i..end], |c| VERBS.contains(*c));
+    let i = if verb { end } else { i };
+    let sign = run_most(c, i, 6, |c| ":=|→> \t".contains(c));
+    let signed = has(&c[i..sign], |c| ":=|→".contains(*c));
+    // setProperty("password", "…")
+    let signed = signed || c[to..i].iter().any(|c| "\"'".contains(*c)) && c.get(i) == Some(&',');
+    let sign = if c.get(i) == Some(&',') { i + 1 } else { sign };
+    let is = !signed && at_any(c, i, "is ");
+    let i = if is { i + 3 } else if signed { sign } else { i };
+    let i = run_most(c, i, 9, |c| " \t*".contains(c) || OPEN.contains(c));
+    ((verb || signed || is) && i < c.len()).then_some(i)
+}
+
+/// Words that say what somebody did about it.
+const WORK: &[&str] = &[
+    "流程", "改善", "管理", "導入", "制度", "政策", "專案", "重設", "系統", "優化", "整合", "遷移", "輪替", "設計", "改造", "架構", "更新", "自動化", "規範", "規則", "規定", "加密", "取代", "機制", "盤點", "稽核", "訓練", "權限", "負責", "協助", "上線", "開發", "功能", "模組", "頁面", "團隊", "強度", "長度", "升級", "保護", "申請", "服務", "分析", "行銷", "大家", "請洽", "沒有", "不要", "忘記",
+];
+
+fn of_work(v: &[char]) -> bool {
+    WORK.iter().any(|w| (0..v.len()).any(|i| at(v, i, w)))
+}
+
+/// English words that begin what is said about it.
+fn of_english_work(w: &str) -> bool {
+    ["reset", "flow", "policy", "policies", "manager", "management", "rotation", "migration", "redesign", "expiry", "audit", "team", "system", "service", "support", "process", "storage", "strength", "the", "a", "an", "to", "for", "not", "no", "every", "must", "should", "design", "review", "users"].contains(&w)
+}
+
+/// The line hints at something that comes below it. Some(true): it may as well
+/// be work that is told of below ("改善登入流程：").
+fn announces(c: &[char]) -> Option<bool> {
+    let end = c.iter().rposition(|c| !c.is_whitespace() && !"*`_".contains(*c)).map_or(0, |i| i + 1);
+    if c.contains(&HOLE) {
+        return None;
+    }
+    let hints = hints(&c[..end]);
+    let last = hints.last()?;
+    // A heading: hardly more than the hint, and nothing after it.
+    let count = |v: &[char]| v.iter().filter(|c| c.is_alphanumeric()).count();
+    if c[end - 1] == ':' {
+        return Some(count(&c[last.1..end]) > 0 && ["流程", "改善", "導入", "制度", "優化", "負責"].iter().any(|w| (0..end).any(|i| at(c, i, w))));
+    }
+    let heading = count(&c[last.1..end]) == 0 && !".!?。！？，,;-".contains(c[end - 1]) && count(&c[..last.0]) <= 12 && !of_work(&c[..end]) && c[..end].iter().filter(|c| **c == ' ').count() <= 4;
+    heading.then_some(false)
+}
+
+/// Whether a line may tell something secret or private. `below`: one above it
+/// hints at that.
+fn is_private(c: &[char], below: bool) -> bool {
+    if !has(c, |c| c.is_alphanumeric()) {
+        return false;
+    }
+    let hints = hints(c);
+    let numbers = below || hints.iter().any(|h| h.2 != Hint::Key);
+    // A version or a checksum isn't one.
+    let sum = {
+        let l = text(c).to_lowercase();
+        ["commit", "sha256", "sha1", "sha512", "md5", "checksum", "revision", "雜湊"].iter().any(|w| l.contains(w))
+    };
+    let word = |c: char| c.is_ascii_graphic() && !"\"'`,;|()[]{}<>=:".contains(c);
+    let mut i = 0;
+    let mut groups = 0;
+    while i < c.len() {
+        let to = run(c, i, word);
+        if to == i {
+            i += 1;
+            continue;
+        }
+        let v = &c[i..to];
+        let (from, next) = (i, to);
+        i = to;
+        // The rest of an address on the web: only what is long and random.
+        if at(c, next, "://") {
+            i = run(c, next, |c| c.is_ascii_graphic() && !"\"'`<>|".contains(c));
+            continue;
+        }
+        // "QX7P2 - M9KD4 - 8RTW6"
+        groups = if v.len() >= 4 && has(v, char::is_ascii_uppercase) && has(v, char::is_ascii_digit) && v.iter().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()) { groups + 1 } else if v == ['-'] { groups } else { 0 };
+        if groups >= 3 || v.len() <= 300 && !(sum && v.iter().all(char::is_ascii_hexdigit)) && odd(v, below || !hints.is_empty(), numbers, c, from, next) || v.len() > 300 && !wordy(&v[..300]) {
+            return true;
+        }
+    }
+    // ConvertTo-SecureString "x"
+    let quote = c.iter().rposition(|c| "\"'".contains(*c)).unwrap_or(0);
+    let secure = (0..quote).any(|i| at_any(c, i, "securestring"));
+    if secure || card(c) || address(c) || credentials(c) {
+        return true;
+    }
+    hints.iter().any(|(from, to, hint)| {
+        // CREATE USER … IDENTIFIED BY 'x'
+        let name = &c[*from..*to];
+        if at_any(name, 0, "identified") {
+            return has(&c[*to..], |c| "\"'".contains(*c));
+        }
+        // "助記詞先記在這：…", too.
+        let later = || {
+            let end = run_most(c, *to, 12, |c| c != ':' && c != '\n');
+            let work = of_work(&c[*to..end]) || text(&c[*to..end]).to_lowercase().split(' ').any(|w| !w.is_empty() && of_english_work(w));
+            (c.get(end) == Some(&':') && !work).then(|| run_most(c, end + 1, 9, |c| c == ' ' || OPEN.contains(c))).filter(|i| *i < c.len())
+        };
+        let Some(i) = said(c, *to).or_else(later) else { return false };
+        let end = run_most(c, i, 80, |c| c.is_ascii_graphic() && !"\"'`,;|".contains(c));
+        if end == i {
+            // Said in Chinese: "密碼：阿嬤的生日".
+            let end = run_most(c, i, 40, |c| c.is_alphanumeric());
+            return *hint != Hint::Key && end > i && (*hint == Hint::Private || end - i <= 8) && !of_work(&c[*to..end]) && self::hints(&c[i..end]).is_empty();
+        }
+        if *hint == Hint::Key && !at_any(name, 0, "login") {
+            return false;
+        }
+        let v = &c[i..end];
+        let next = run_most(c, end, 9, blank);
+        let last = c.get(next).is_none_or(|c| !c.is_ascii_alphanumeric());
+        let letters = v.iter().filter(|c| c.is_ascii_alphabetic()).count();
+        // A password may have spaces: "password: maple leaf 9".
+        let line: Vec<String> = text(&c[i..run_most(c, i, 60, |c| c.is_ascii())]).to_lowercase().split_whitespace().map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).to_string()).collect();
+        let last = last || ["pass", "pw", "密碼", "密码", "口令", "帳密"].iter().any(|w| at_any(name, 0, w)) && has(&c[*to..i], |c| ":=".contains(*c)) && line.len() <= 6 && !of_work(&c[i..run_most(c, i, 60, |_| true)]) && !line.iter().any(|w| of_english_work(w) || harmless(&w.chars().collect::<Vec<_>>(), Kind::Password, c, end));
+        letters >= 3 && (last || *hint == Hint::Private) && !harmless(v, Kind::Password, c, end) && !of_english_work(&text(v).to_lowercase())
+    })
+}
+
+/// "admin:secret@localhost", without a scheme. E-mail addresses are gone.
+fn credentials(c: &[char]) -> bool {
+    (1..c.len()).filter(|i| c[*i] == '@').any(|i| {
+        let from = (i.saturating_sub(80)..i).rev().take_while(|j| c[*j].is_ascii_graphic() && !"\"'`".contains(c[*j])).last().unwrap_or(i);
+        c.get(i + 1).is_some_and(char::is_ascii_alphanumeric) && c[from..i].iter().position(|c| *c == ':').is_some_and(|n| n > 0 && from + n + 1 < i && !at(c, from + n, "://") && c[from..from + n].iter().all(|c| c.is_ascii_alphanumeric() || "._-".contains(*c)))
+    })
+}
+
+/// The number of a payment card: its last digit fits the others.
+fn card(c: &[char]) -> bool {
+    let mut i = 0;
+    while i < c.len() {
+        if !c[i].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        let mut digits = vec![];
+        let mut j = i;
+        while j < c.len() && (c[j].is_ascii_digit() || " -".contains(c[j]) && c[j - 1].is_ascii_digit()) {
+            digits.extend(c[j].to_digit(10));
+            j += 1;
+        }
+        let sum: u32 = digits.iter().rev().enumerate().map(|(n, d)| if n % 2 == 0 { *d } else { d * 2 / 10 + d * 2 % 10 }).sum();
+        if (13..=19).contains(&digits.len()) && sum % 10 == 0 && digits.iter().any(|d| *d != digits[0]) {
+            return true;
+        }
+        i = j;
+    }
+    false
+}
+
+/// A street and a number, without any label.
+fn address(c: &[char]) -> bool {
+    let number = |c: &char| c.is_ascii_digit() || "一二三四五六七八九十百".contains(*c);
+    let chinese = (0..c.len()).filter(|i| "路街道巷弄".contains(c[*i])).any(|i| {
+        let near = &c[i + 1..c.len().min(i + 24)];
+        near.iter().position(|c| "號号".contains(*c)).is_some_and(|n| near[..n].iter().rfind(|c| **c != ' ').is_some_and(number) && near[..n].iter().all(|c| number(c) || "段巷弄之-~ 路街".contains(*c)))
+    });
+    const STREETS: [&str; 16] = ["street", "st", "road", "rd", "avenue", "ave", "boulevard", "blvd", "lane", "ln", "drive", "dr", "court", "ct", "highway", "hwy"];
+    chinese || {
+        // "221 Baker Street"
+        let l = text(c);
+        let words: Vec<&str> = l.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect();
+        words.iter().enumerate().any(|(n, w)| STREETS.contains(&w.to_lowercase().as_str()) && w.starts_with(|c: char| c.is_ascii_uppercase()) && (1..=4).any(|k| n > k && words[n - k..n].iter().all(|w| w.starts_with(|c: char| c.is_ascii_uppercase())) && words[n - k - 1].starts_with(|c: char| c.is_ascii_digit()) && words[n - k - 1].len() <= 6))
+    }
+}
+
+/// Things people write with letters and digits, or their beginning.
+const PRODUCTS: &[&str] = &[
+    "iphone", "ipad", "ios", "macos", "macbook", "imac", "galaxy", "pixel", "windows", "win", "office", "python", "php", "java", "ubuntu", "android", "chatgpt", "gpt", "claude", "gemini", "llama", "qwen", "rtx", "gtx", "ryzen", "thinkpad", "computex", "ces", "http", "ipv", "utf", "web", "vue", "react", "angular", "bootstrap", "log", "neo", "auth", "mobile", "kinesis", "route", "playstation", "xbox", "type", "phase", "level", "tier", "gate", "sprint", "stage", "version", "ver", "top", "covid", "mp", "excel", "sap", "oracle", "sql", "db", "ga", "h", "x", "p",
+];
+const UNITS: &[&str] = &[
+    "k", "m", "b", "gb", "mb", "tb", "kb", "pb", "gib", "mib", "ms", "us", "ns", "s", "sec", "secs", "min", "mins", "h", "hr", "hrs", "d", "day", "days", "wk", "wks", "mo", "yr", "yrs", "fps", "hz", "khz", "mhz", "ghz", "px", "pt", "rem", "em", "dpi", "ppi", "mm", "cm", "km", "nm", "um", "kg", "g", "mg", "lb", "lbs", "oz", "ml", "l", "w", "kw", "kwh", "wh", "mah", "v", "db",
+    "kbps", "mbps", "gbps", "rpm", "rps", "qps", "tps", "x", "th", "st", "nd", "rd", "am", "pm", "p", "i", "c", "f", "ntd", "usd", "twd", "pcs", "ppl", "pp", "bps", "bit", "bits", "byte", "bytes", "inch", "in", "ft", "million", "billion", "times", "people", "users", "months", "weeks", "years", "hours", "minutes", "seconds", "way", "in1", "on1",
+];
+
+/// Whether a word looks like gibberish. `hinted`: the line hints at a secret,
+/// so less is enough; `numbers`: a plain number may be one.
+fn odd(v: &[char], hinted: bool, numbers: bool, line: &[char], from: usize, to: usize) -> bool {
+    let trim = |c: &char| ".!?*#~_-/\\+&%$@^".contains(*c);
+    let Some(a) = v.iter().position(|c| !trim(c)) else { return false };
+    let b = v.iter().rposition(|c| !trim(c)).map_or(a, |b| b + 1);
+    let t = &v[a..b];
+    if t.len() < if hinted { 3 } else { 6 } {
+        return false;
+    }
+    let (from, to) = (from + a, to - (v.len() - b));
+    let s = text(t);
+    // A colour, a sum of money, a length, a technique, a handle.
+    let before = from.checked_sub(1).map(|i| line[i]);
+    if before == Some('#') && [3, 6, 8].contains(&t.len()) && t.iter().all(char::is_ascii_hexdigit) || before == Some('$') || length(&s, line, to) || known(&s, Kind::Counted) && !(numbers && t.len() > 6) || known(&s, Kind::Password) {
+        return false;
+    }
+    if let Some(n) = s.find('$') && n <= 3 && s[n + 1..].chars().all(|c| c.is_ascii_digit() || ".kKmMbB".contains(c)) {
+        return false;
+    }
+    let (digit, letter) = (has(t, char::is_ascii_digit), has(t, char::is_ascii_alphabetic));
+    // "Tq9!vm": signs inside of a word.
+    let signs = t.windows(3).any(|w| "!@#$%^*".contains(w[1]) && w[0].is_ascii_alphanumeric() && w[2].is_ascii_alphanumeric());
+    if signs && letter && t.len() >= 6 && (digit || hinted && !s.contains('/')) && !s.contains('\\') {
+        return true;
+    }
+    if !digit {
+        return false;
+    }
+    let pieces: Vec<&str> = s.split(|c: char| !c.is_ascii_alphanumeric()).filter(|p| !p.is_empty()).collect();
+    let all = |p: &str, f: fn(&char) -> bool| p.chars().all(|c| f(&c));
+    let year = |p: &str| p.len() == 4 && (p.starts_with("19") || p.starts_with("20"));
+    let numeric: Vec<&&str> = pieces.iter().filter(|p| all(p, char::is_ascii_digit)).collect();
+    let words = pieces.iter().filter(|p| p.len() >= 3 && all(p, char::is_ascii_alphabetic) && !all(p, char::is_ascii_uppercase)).count();
+    if pieces.iter().any(|p| mixed(p, hinted)) {
+        return true;
+    }
+    if !letter {
+        // Also "0123-456-789012", but no date, version or size.
+        let date = pieces.len() >= 2 && (year(pieces[0]) || pieces.len() == 3 && year(pieces[2])) && pieces.iter().skip(1).all(|p| p.len() <= 4) || pieces.iter().all(|p| p.len() <= 2);
+        let digits: usize = numeric.iter().map(|p| p.len()).sum();
+        let grouped = line.get(to) == Some(&',') && line.get(to + 1).is_some_and(char::is_ascii_digit) || before == Some(',') && from >= 2 && line[from - 2].is_ascii_digit();
+        return numbers && digits >= if t.len() == digits { 4 } else { 6 } && !date && !year(&s) && !s.contains('.') && !grouped && !s.contains('/') || numbers && t.len() == 3 && code(line, from);
+    }
+    // "amber-Tiger-6620", "winter_5521", "MR-7782913"
+    let long = |n: usize| numeric.iter().any(|p| p.len() >= n && !year(p));
+    let last = pieces.last().is_some_and(|p| all(p, char::is_ascii_digit));
+    words >= 2 && last && long(2) || words >= 1 && last && long(3) || numbers && long(4)
+}
+
+/// "CVV 372": three digits are enough after these.
+fn code(line: &[char], from: usize) -> bool {
+    let before = text(&line[from.saturating_sub(12)..from]).to_lowercase();
+    ["cvv", "cvc", "安全碼", "末三碼", "pin"].iter().any(|w| before.contains(w))
+}
+
+/// Letters and digits in one word that aren't a common way to write.
+fn mixed(p: &str, hinted: bool) -> bool {
+    let digits = p.chars().filter(char::is_ascii_digit).count();
+    if p.len() < if hinted { 4 } else { 6 } || digits == 0 || digits == p.len() {
+        return false;
+    }
+    let small = p.to_lowercase();
+    let head = small.trim_end_matches(|c: char| c.is_ascii_digit());
+    let first = &small[..small.find(|c: char| c.is_ascii_digit()).unwrap_or(0)];
+    let tail = small.trim_start_matches(|c: char| c.is_ascii_digit());
+    let letters_only = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphabetic());
+    let c: Vec<char> = p.chars().collect();
+    // "16GB", "2nd", "1080p"; "3rdparty"
+    if letters_only(tail) && (UNITS.contains(&tail) || small.len() - tail.len() == 1 && tail.len() >= 5 && wordy(&c)) {
+        return false;
+    }
+    // "1920x1080", "24x7x365"
+    if small.split('x').all(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())) {
+        return false;
+    }
+    // "2026Q4", "FY27Q3", "20261227T1030"
+    let letters: String = small.chars().filter(char::is_ascii_alphabetic).collect();
+    if ["q", "h", "fy", "cy", "w", "fyq", "fyh", "t", "tz", "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"].contains(&letters.as_str()) && digits <= 14 {
+        return false;
+    }
+    if PRODUCTS.contains(&first) && p.len() <= 14 && digits <= if first.len() >= 3 { 4 } else { 3 } || first == "v" && letters_only(tail) {
+        return false;
+    }
+    // "getUserAccountV2", "Project2026Final": the names of things.
+    let parts = c.windows(2).filter(|w| w[0].is_ascii_lowercase() && w[1].is_ascii_uppercase() || w[0].is_ascii_digit() && w[1].is_ascii_alphabetic()).count();
+    let named = !hinted || c.windows(2).any(|w| "vV".contains(w[0]) && w[1].is_ascii_digit());
+    if named && wordy(&c) && parts >= 1 && digits <= if hinted { 2 } else { 4 } && !first.is_empty() && !p.ends_with(|c: char| c.is_ascii_digit()) || named && wordy(&c) && parts >= 2 && digits <= 2 {
+        return false;
+    }
+    if letters_only(head) && head.len() >= 3 && p.len() - head.len() == 1 && wordy(&c) {
+        return false;
+    }
+    // "Interview2026", but nobody hints at a password.
+    if !hinted && letters_only(head) && head.len() >= 3 && wordy(&c[..head.len()]) && small[head.len()..].len() == 4 && ["19", "20"].iter().any(|y| small[head.len()..].starts_with(y)) {
+        return false;
+    }
+    // A model: "RTX4090", "WH1000XM5".
+    let upper = p.chars().take_while(char::is_ascii_uppercase).count();
+    let number = p[upper..].chars().take_while(char::is_ascii_digit).count();
+    let rest = &p[upper + number..];
+    let model = (1..=6).contains(&upper) && (1..=7).contains(&number) && rest.len() <= 4 && rest.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()) && p.len() <= 12;
+    !(model && (!hinted || rest.is_empty() && p.len() <= 5))
 }
 
 type Range = (usize, usize);
@@ -105,7 +531,7 @@ impl View {
                 i = next;
                 continue;
             }
-            if !matches!(real, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}' | '\u{feff}' | '\u{ad}' | '\r') {
+            if !matches!(real, '\u{200d}' | '\u{fe00}'..='\u{fe0f}') {
                 let plain = if ('\u{ff01}'..='\u{ff5e}').contains(&real) { char::from_u32(real as u32 - 0xfee0).unwrap_or(real) } else { real };
                 v.push(plain, real, i);
             }
@@ -168,15 +594,27 @@ fn run(c: &[char], from: usize, ok: impl Fn(char) -> bool) -> usize {
 
 /// The same, but not further than `most`.
 fn run_most(c: &[char], from: usize, most: usize, ok: impl Fn(char) -> bool) -> usize {
-    run(&c[..c.len().min(from + most)], from, ok)
+    run(&c[..c.len().min(from + most)], from.min(c.len()), ok)
 }
 
 fn line_end(c: &[char], from: usize) -> usize {
     run(c, from, |c| c != '\n')
 }
 
+fn near(c: &[char], from: usize, ok: impl Fn(char) -> bool) -> usize {
+    run_most(c, from, FAR, ok)
+}
+
+fn line_near(c: &[char], from: usize) -> usize {
+    near(c, from, |c| c != '\n')
+}
+
+/// As far as rules look along a line: one that never ends takes no time.
+const FAR: usize = 400;
+
+/// The line's start, or as far as it matters.
 fn line_start(c: &[char], i: usize) -> usize {
-    (0..i).rev().find(|j| c[*j] == '\n').map_or(0, |j| j + 1)
+    (i.saturating_sub(FAR)..i).rev().find(|j| c[*j] == '\n').map_or(i.saturating_sub(FAR), |j| j + 1)
 }
 
 fn has(v: &[char], is: impl Fn(&char) -> bool) -> bool {
@@ -225,93 +663,97 @@ fn wordy(v: &[char]) -> bool {
 /// Private keys, from BEGIN to END. One that is cut off goes as far as it
 /// looks like one.
 fn blocks(c: &[char]) -> Vec<Range> {
-    let mut out = vec![];
-    let mut i = 0;
-    while i < c.len() {
-        let begin = ["-----BEGIN ", "---- BEGIN "].iter().find(|b| at(c, i, b));
-        let putty = at(c, i, "PuTTY-User-Key-File-");
-        let Some(head) = begin.map(|b| run(c, i + b.len(), |c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == ' ')).or(putty.then_some(i)) else {
-            i += 1;
-            continue;
-        };
-        if !putty && !text(&c[i..head]).contains("PRIVATE KEY") {
-            i = head;
+    let begins = |i: usize| ["-----BEGIN ", "---- BEGIN "].iter().find(|b| at(c, i, b)).map(|b| i + b.len());
+    let ends = |i: usize| ["-----END ", "---- END ", "Private-MAC:"].iter().any(|b| at(c, i, b));
+    // Where they are, once: for each BEGIN only the next one counts.
+    let marks: Vec<(usize, bool)> = (0..c.len()).filter_map(|i| if !"-P".contains(c[i]) { None } else if begins(i).is_some() || at(c, i, "PuTTY-User-Key-File-") { Some((i, true)) } else { ends(i).then_some((i, false)) }).collect();
+    let mut out: Vec<Range> = vec![];
+    for (n, (i, begin)) in marks.iter().enumerate() {
+        if !begin || out.last().is_some_and(|l| *i < l.1) {
             continue;
         }
-        let ends = if putty { "Private-MAC:" } else { "-- END " };
-        let end = (head..c.len()).find(|j| at(c, *j, ends) || (!putty && at(c, *j, "-----END ")));
-        // Another one begins before it: this one is cut off.
-        let end = end.filter(|e| !(head..*e).any(|j| at(c, j, "-----BEGIN ")));
-        let end = end.map(|j| if putty { line_end(c, j) } else { run(c, run(c, j + 9, |c| c != '-' && c != '\n'), |c| c == '-') });
-        let end = end.unwrap_or_else(|| {
-            let mut j = line_end(c, head);
-            let mut last = j;
-            while j < c.len() {
-                let to = line_end(c, j + 1);
-                let line: String = text(&c[j + 1..to]).trim_matches(|c: char| " \t>*|\"'`".contains(c)).into();
-                let header = line.split_once(": ").is_some_and(|(k, v)| v.is_ascii() && k.contains('-') && !k.contains(' '));
-                let of_it = line.chars().all(|c| c.is_ascii_alphanumeric() || "+/=\\,".contains(c)) && (line.len() >= 16 || line.contains(|c: char| c.is_ascii_digit() || c == '='));
-                if !(line.is_empty() || header || of_it) {
-                    break;
-                }
-                j = to;
-                if !line.is_empty() {
-                    last = to;
-                }
-            }
-            last
-        });
-        out.push((i, end));
-        i = end.max(i + 1);
+        let head = begins(*i).map(|h| run_most(c, h, 80, |c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == ' '));
+        if head.is_some_and(|h| !text(&c[*i..h]).contains("PRIVATE KEY")) {
+            continue;
+        }
+        let end = match marks.get(n + 1) {
+            Some((j, false)) if c[*j] == 'P' => line_end(c, *j),
+            Some((j, false)) => run(c, run_most(c, j + 9, 80, |c| c != '-' && c != '\n'), |c| c == '-'),
+            next => cut_off(&c[..next.map_or(c.len(), |m| m.0)], head.unwrap_or(*i)),
+        };
+        out.push((*i, end));
     }
     out
+}
+
+/// How far a private key goes that has no end.
+fn cut_off(c: &[char], head: usize) -> usize {
+    let mut j = line_end(c, head);
+    let mut last = j;
+    while j < c.len() {
+        let to = line_end(c, j + 1);
+        let line: String = text(&c[j + 1..to]).trim_matches(|c: char| " \t>*|\"'`".contains(c)).into();
+        let header = line.split_once(": ").is_some_and(|(k, v)| v.is_ascii() && k.contains('-') && !k.contains(' '));
+        let of_it = line.chars().all(|c| c.is_ascii_alphanumeric() || "+/=\\,".contains(c)) && (line.len() >= 16 || line.contains(|c: char| c.is_ascii_digit() || c == '='));
+        if !(line.is_empty() || header || of_it) {
+            break;
+        }
+        j = to;
+        if !line.is_empty() {
+            last = to;
+        }
+    }
+    last
 }
 
 fn of_a_link(c: char) -> bool {
     c.is_ascii_graphic() && !"\"'`<>|".contains(c)
 }
 
-fn scheme(c: &[char], i: usize) -> usize {
-    (0..i).rev().take_while(|j| c[*j].is_ascii_alphanumeric() || "+.-".contains(c[*j])).last().unwrap_or(i)
-}
-
-/// Addresses with a name and a password in them, whole.
+/// Addresses with a name and a password in them, whole. The password may have
+/// any sign in it, and a space.
 fn links(c: &[char]) -> Vec<Range> {
-    let mut out = vec![];
+    let mut out: Vec<Range> = vec![];
     for i in (0..c.len()).filter(|i| at(c, *i, "://")) {
-        let from = scheme(c, i);
-        let to = run_most(c, i + 3, 4096, of_a_link);
-        let host = run_most(c, i + 3, 4096, |c| of_a_link(c) && !"/?#".contains(c));
-        let web = at_any(c, from, "http");
+        if out.last().is_some_and(|l| i < l.1) {
+            continue;
+        }
+        let from = (i.saturating_sub(20)..i).rev().take_while(|j| c[*j].is_ascii_alphanumeric() || "+.-".contains(c[*j])).last().unwrap_or(i);
+        // One address, whatever signs are in it.
+        let end = run_most(c, i + 3, 2048, |c| !c.is_whitespace() && c != HOLE);
+        let to = |from: usize| run_most(c, from, 2048, of_a_link);
         // A webhook's address is its key.
         let hook = ["hooks.slack.com/services/", "/api/webhooks/", "webhook.office.com/", "/webhook/", "/hooks/"].iter().any(|h| {
             let n = h.chars().count();
-            (i..to).find(|j| at(c, *j, h)).is_some_and(|j| to - j >= n + 16 && has(&c[j + n..to], char::is_ascii_digit))
+            (i..to(i + 3)).find(|j| at(c, *j, h)).is_some_and(|j| to(i + 3) - j >= n + 16 && has(&c[j + n..to(i + 3)], char::is_ascii_digit))
         });
-        // A password may have a slash in it, where a page's path may have @.
-        let user = (i + 3..if web { host } else { to }).rev().find(|j| c[*j] == '@');
-        if hook || user.is_some_and(|u| c[i + 3..u].contains(&':') || u - i > 18) {
-            out.push((from, to));
-        }
-    }
-    out
-}
-
-/// The same with a space in the password.
-fn loose_links(c: &[char]) -> Vec<Range> {
-    let mut out = vec![];
-    for i in (0..c.len()).filter(|i| at(c, *i, "://")) {
-        let from = scheme(c, i);
-        let user = run(c, i + 3, |c| of_a_link(c) && !":/@".contains(c));
-        if at_any(c, from, "http") || c.get(user) != Some(&':') {
+        if hook {
+            out.push((from, to(i + 3)));
             continue;
         }
-        let end = run_most(c, user, 62, |c| c.is_ascii_graphic() && c != '@' || c == ' ');
-        // "localhost:5432/shop" is a port.
-        let port = run(c, user + 1, |c| c.is_ascii_digit());
-        let port = port > user + 1 && c.get(port).is_none_or(|c| " /?,;".contains(*c));
-        if !port && c.get(end) == Some(&'@') && end - user <= 60 && c.get(end + 1).is_some_and(char::is_ascii_alphanumeric) {
-            out.push((from, run(c, end, of_a_link)));
+        let user = run_most(c, i + 3, 256, |c| c.is_ascii_graphic() && !":/@?#\"'`<>|".contains(c));
+        // "https://ghp_…@github.com", but not "ssh://git@…".
+        if c.get(user) == Some(&'@') && user - i > 18 {
+            out.push((from, to(user)));
+            continue;
+        }
+        if c.get(user) != Some(&':') {
+            continue;
+        }
+        // "localhost:8080/@name" is a port.
+        let digits = run_most(c, user + 1, 6, |c| c.is_ascii_digit());
+        let host = &c[i + 3..user];
+        let port = digits > user + 1 && c.get(digits).is_none_or(|c| !c.is_ascii_graphic() || "/?#,;)".contains(*c)) && (host.contains(&'.') || text(host) == "localhost" || !c[digits..end.max(digits)].contains(&'@'));
+        if port {
+            continue;
+        }
+        let host = |j: usize| c.get(j + 1).is_some_and(|c| c.is_ascii_alphanumeric() || *c == '[');
+        let at = (user + 1..end.max(user + 1)).rev().find(|j| c[*j] == '@' && host(*j)).or_else(|| {
+            let end = run_most(c, user + 1, 80, |c| c.is_ascii_graphic() && c != '@' || c == ' ');
+            (c.get(user + 1) != Some(&' ') && c.get(end) == Some(&'@') && host(end)).then_some(end)
+        });
+        if let Some(at) = at {
+            out.push((from, to(at)));
         }
     }
     out
@@ -331,29 +773,33 @@ fn tokens(c: &[char]) -> Vec<Range> {
         ("EAA", 60, true), ("sq0", 20, true), ("AGE-SECRET-KEY-", 24, false), ("tskey-", 16, true), ("key-", 32, true), ("SK", 32, true),
     ];
     let mut out = vec![];
-    let mut i = 0;
+    let (mut i, mut ends) = (0, 0);
     while i < c.len() {
         if !c[i].is_ascii_alphanumeric() || (i > 0 && c[i - 1].is_ascii_alphanumeric()) {
             i += 1;
             continue;
         }
-        let to = run(c, i, |c| c.is_ascii_alphanumeric() || "_-.".contains(c));
+        // One run has many beginnings, and one end.
+        if ends <= i {
+            ends = run(c, i, |c| c.is_ascii_alphanumeric() || "_-.".contains(c));
+        }
+        let to = ends;
         // Not the full stop after it.
-        let to = to - c[i..to].iter().rev().take_while(|c| **c == '.' || **c == '-').count();
+        let to = to - c[i..to].iter().rev().take(FAR).take_while(|c| **c == '.' || **c == '-').count();
         let known = KINDS.iter().any(|(begin, more, digit)| {
             let from = i + begin.len();
-            at(c, i, begin) && to >= from + more && (!digit || has(&c[from..to], char::is_ascii_digit)) && match *begin {
+            at(c, i, begin) && to >= from + more && (!digit || has(&c[from..to.min(from + FAR)], char::is_ascii_digit)) && match *begin {
                 "AKIA" | "ASIA" => c[from..from + more].iter().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()),
                 "SK" | "key-" | "dapi" => c[from..from + 32].iter().all(char::is_ascii_hexdigit),
                 "xox" => c[from].is_ascii_lowercase() && c[from + 1] == '-',
-                "secret_" => !wordy(&c[from..to]),
+                "secret_" => !wordy(&c[from..to.min(from + FAR)]),
                 _ => true,
             }
         });
         // A Telegram bot's.
         let digits = run(c, i, |c| c.is_ascii_digit());
         let bot = (8..=10).contains(&(digits - i)) && c.get(digits) == Some(&':');
-        let bot = Some(run(c, digits + bot as usize, |c| c.is_ascii_alphanumeric() || "_-".contains(c))).filter(|e| bot && e - digits > 30);
+        let bot = bot.then(|| run(c, digits + 1, |c| c.is_ascii_alphanumeric() || "_-".contains(c))).filter(|e| e - digits > 30);
         let end = if known { to } else if let Some(e) = bot { e } else { run(c, i, |c| c.is_ascii_alphanumeric()) };
         if known || bot.is_some() {
             out.push((i, end));
@@ -418,7 +864,8 @@ fn commands(c: &[char]) -> Vec<Range> {
             "login" | "mongo" | "mongosh" | "mongodump" | "sqlcmd" | "7z" | "7za" | "ldapsearch" => &[("-p", true, true, false), ("-P", true, false, false), ("-w", true, false, false)],
             _ => continue,
         };
-        let end = (to..c.len()).find(|j| "\n;|".contains(c[*j]) && c[j - 1] != '\\').unwrap_or(c.len());
+        let far = c.len().min(to + FAR);
+        let end = (to..far).find(|j| "\n;|".contains(c[*j]) && c[j - 1] != '\\').unwrap_or(far);
         for j in to + 1..end {
             let Some((o, _, _, colon)) = options.iter().find(|(o, apart, stuck, _)| {
                 let n = j + o.len();
@@ -431,7 +878,7 @@ fn commands(c: &[char]) -> Vec<Range> {
             let from = run(c, j + o.len(), |c| c == ' ' || c == '=');
             let quote = c.get(from).copied().filter(|c| "\"'".contains(*c));
             let from = from + quote.is_some() as usize;
-            let to = run(c, from, |c| if quote.is_some() { Some(c) != quote && c != '\n' } else { c.is_ascii_graphic() });
+            let to = run_most(c, from, FAR, |c| if quote.is_some() { Some(c) != quote && c != '\n' } else { c.is_ascii_graphic() });
             let value = &c[from..to];
             if value.len() >= 3 && !value.starts_with(&['-']) && !value.starts_with(&['$']) && (!colon || value.contains(&':')) {
                 out.push((from, to));
@@ -445,6 +892,9 @@ fn commands(c: &[char]) -> Vec<Range> {
 fn tables(c: &[char]) -> Vec<Range> {
     let mut out = vec![];
     let mut lines = vec![];
+    // How far the last table went, by what it is divided with ('|', ',' and
+    // a tab leave different rests): its rows are no heads.
+    let mut done = [0; 3];
     let mut i = 0;
     while i <= c.len() {
         let to = line_end(c, i);
@@ -464,25 +914,34 @@ fn tables(c: &[char]) -> Vec<Range> {
             if head.len() < 2 {
                 continue;
             }
-            for (column, (a, b)) in head.iter().enumerate() {
-                let names: Vec<Label> = names(&c[*a..*b]);
+            let columns: Vec<(usize, Kind)> = head.iter().enumerate().filter_map(|(column, (a, b))| {
+                if b - a > 60 {
+                    return None;
+                }
                 // In a list with commas it says nothing else.
                 let whole = |l: &Label| c[*a..a + l.from].iter().chain(&c[a + l.to..*b]).all(|c| !c.is_alphanumeric());
-                let Some(label) = names.iter().find(|l| matches!(l.kind, Kind::Password | Kind::Counted) && (whole(l) || by == '|' && b - a < 24)) else { continue };
-                for row in &lines[n + 1..] {
-                    if rule(*row) {
-                        continue;
-                    }
-                    let row = cells(*row, by);
-                    if row.len() != head.len() {
-                        break;
-                    }
-                    let (a, b) = row[column];
+                let label = names(&c[*a..*b]).into_iter().find(|l| matches!(l.kind, Kind::Password | Kind::Counted) && (whole(l) || by == '|' && b - a < 24))?;
+                Some((column, label.kind))
+            }).collect();
+            if columns.is_empty() || line.0 < done[by as usize % 3] {
+                continue;
+            }
+            for row in &lines[n + 1..] {
+                if rule(*row) {
+                    continue;
+                }
+                let cut = cells(*row, by);
+                if cut.len() != head.len() {
+                    break;
+                }
+                done[by as usize % 3] = row.1;
+                for (column, kind) in &columns {
+                    let (a, b) = cut[*column];
                     let from = run(c, a, |c| " \t`*\"'".contains(c)).min(b);
-                    let to = run(c, from, |c| c.is_ascii_graphic() && c != '`' && c != '"').min(b);
+                    let to = run_most(c, from, FAR, |c| c.is_ascii_graphic() && c != '`' && c != '"').min(b);
                     let v = &c[from..to];
                     let odd = has(v, |c| c.is_ascii_punctuation() && !"-/.".contains(*c));
-                    if v.len() >= 4 && (has(v, char::is_ascii_digit) && has(v, char::is_ascii_alphabetic) || odd || label.kind == Kind::Password && v.len() >= 6) && !harmless(v, label.kind, c, to) {
+                    if v.len() >= 4 && (has(v, char::is_ascii_digit) && has(v, char::is_ascii_alphabetic) || odd || *kind == Kind::Password && v.len() >= 6) && !harmless(v, *kind, c, to) {
                         out.push((from, to));
                     }
                 }
@@ -606,14 +1065,14 @@ const FILL: &str = "是為为用設设成改叫换換請请定變变更新預预
 /// Where the value of the label begins, and how it follows.
 fn follows(c: &[char], l: &Label) -> Option<(usize, How)> {
     let to = l.to;
-    let mut i = run(c, to, |c| " \t*\"'`])」』\\".contains(c));
+    let mut i = near(c, to, |c| " \t*\"'`])」』\\".contains(c));
     if l.kind == Kind::Pin && c.get(i) == Some(&'碼') {
-        i = run(c, i + 1, blank);
+        i = near(c, i + 1, blank);
     }
     // "密碼（測試機）：", "password (admin):"
     if c.get(i).is_some_and(|c| "([".contains(*c)) {
         let end = run_most(c, i, 26, |c| !")]\n".contains(c));
-        let next = run(c, end + 1, |c| " *".contains(c));
+        let next = near(c, end + 1, |c| " *".contains(c));
         if c.get(end).is_some_and(|c| *c != '\n') && end - i <= 24 && (c.get(next).is_some_and(|x| ":=".contains(*x) || VERBS.contains(*x)) || at_any(c, next, "is ")) {
             i = next;
         }
@@ -631,18 +1090,18 @@ fn follows(c: &[char], l: &Label) -> Option<(usize, How)> {
             how = Some(if sign(i) { How::Sign } else { How::Said });
         } else if i > to {
             // "is", "was changed to", "for the staging server:"
-            let near = run_most(c, i, 60, |c| c != '\n');
+            let far = run_most(c, i, 60, |c| c != '\n');
             let mut j = i;
             let mut said = false;
-            while j < near {
-                let end = run(c, j, |c| c.is_ascii_alphabetic());
+            while j < far {
+                let end = near(c, j, |c| c.is_ascii_alphabetic());
                 let word = text(&c[j..end]).to_lowercase();
                 if ["is", "was", "to"].contains(&word.as_str()) {
                     said = true;
                 } else if !["now", "set", "changed", "reset", "still", "currently", "are", "be"].contains(&word.as_str()) {
                     break;
                 }
-                j = run(c, end, |c| c == ' ');
+                j = near(c, end, |c| c == ' ');
             }
             if said {
                 (i, how) = (j, Some(How::Said));
@@ -671,13 +1130,13 @@ fn follows(c: &[char], l: &Label) -> Option<(usize, How)> {
     let how = how.or(((i > to || c.get(i) == Some(&'\n')) && i < c.len()).then_some(How::Space))?;
     // The head of a table says nothing about the cell beside it.
     if c.get(i) == Some(&'|') {
-        let next = (line_end(c, i) + 1).min(c.len());
-        let line = &c[next..line_end(c, next)];
+        let next = (line_near(c, i) + 1).min(c.len());
+        let line = &c[next..line_near(c, next)];
         if line.contains(&'-') && line.iter().all(|c| "|-: ".contains(*c)) {
             return None;
         }
     }
-    let i = if how == How::Space { i } else { run(c, i, |c| ":=|→>-~ \t*[(\\".contains(c)) };
+    let i = if how == How::Space { i } else { near(c, i, |c| ":=|→>-~ \t*[(\\".contains(c)) };
     Some((i, how))
 }
 
@@ -695,7 +1154,7 @@ fn labels(v: &View) -> Vec<Range> {
 
 /// To the end of the line, or where it goes on in Chinese.
 fn rest(c: &[char], from: usize) -> usize {
-    let end = run(c, from, |c| c.is_ascii_graphic() || blank(c));
+    let end = near(c, from, |c| c.is_ascii_graphic() || blank(c));
     end - c[from..end].iter().rev().take_while(|c| blank(**c)).count()
 }
 
@@ -722,10 +1181,10 @@ fn value(v: &View, l: &Label, mut i: usize, how: How, out: &mut Vec<Range>) {
         Kind::Codes => {
             let mut end = rest(c, i);
             // "1234 5678、9012 3456"
-            while let Some(more) = Some(run(c, end, |c| "、，, ".contains(c))).filter(|m| *m > end && c.get(*m).is_some_and(char::is_ascii_digit)) {
+            while let Some(more) = Some(near(c, end, |c| "、，, ".contains(c))).filter(|m| *m > end && c.get(*m).is_some_and(char::is_ascii_digit)) {
                 end = rest(c, more).max(more + 1);
             }
-            let first = &c[i..run(c, i, |c| c.is_ascii_graphic())];
+            let first = &c[i..near(c, i, |c| c.is_ascii_graphic())];
             let digits = first.iter().filter(|c| c.is_ascii_digit()).count();
             if how != How::Space && first.len() >= 4 && (digits >= 4 || digits > 0 && has(first, char::is_ascii_alphabetic)) && !harmless(first, kind, c, i + first.len()) {
                 out.push((i, end));
@@ -733,7 +1192,7 @@ fn value(v: &View, l: &Label, mut i: usize, how: How, out: &mut Vec<Range>) {
             return;
         }
         Kind::Words => {
-            let end = line_end(c, i);
+            let end = line_near(c, i);
             if how != How::Space && c[i..end].split(|c| !c.is_alphanumeric()).filter(|w| !w.is_empty()).count() >= 6 {
                 out.push((i, end));
             }
@@ -743,16 +1202,16 @@ fn value(v: &View, l: &Label, mut i: usize, how: How, out: &mut Vec<Range>) {
     }
     if kind == Kind::Auth || kind == Kind::Counted {
         // "Authorization: Bearer …"
-        let word = run(c, i, |c| c.is_ascii_alphabetic());
+        let word = near(c, i, |c| c.is_ascii_alphabetic());
         if signed && ["bearer", "basic", "token", "apikey", "digest", "key"].contains(&text(&c[i..word]).to_lowercase().as_str()) && c.get(word) == Some(&' ') {
-            i = run(c, word, |c| c == ' ');
+            i = near(c, word, |c| c == ' ');
         }
     }
     let open = c.get(i).and_then(|x| OPEN.chars().position(|o| o == *x));
     if let Some(n) = open {
         let first = i + 1;
         let close = CLOSE.chars().nth(n).unwrap_or('"');
-        let end = run(c, first, |c| c != close && c != '\n');
+        let end = near(c, first, |c| c != close && c != '\n');
         if c.get(end) == Some(&close) {
             let v = &c[first..end];
             let digit = has(v, char::is_ascii_digit);
@@ -773,7 +1232,7 @@ fn value(v: &View, l: &Label, mut i: usize, how: How, out: &mut Vec<Range>) {
     let end = (i..c.len()).find(|j| !v.real[*j].is_ascii_graphic() && !v.real[*j].is_alphanumeric() || !c[*j].is_ascii_graphic() || "\"'`|".contains(c[*j]) || at(c, *j, "</")).unwrap_or(c.len());
     // "Password=My Pass 1;Database=x"
     if how == How::Assigned && kind == Kind::Password {
-        let semi = run(c, i, |c| c.is_ascii_graphic() && c != ';' && c != '=' || c == ' ');
+        let semi = near(c, i, |c| c.is_ascii_graphic() && c != ';' && c != '=' || c == ' ');
         if semi > end && c.get(semi) == Some(&';') {
             out.push((i, semi));
             return;
@@ -788,9 +1247,9 @@ fn value(v: &View, l: &Label, mut i: usize, how: How, out: &mut Vec<Range>) {
     }
     // "帳號/密碼：admin / Ab12cd34"
     if kind == Kind::Password && how != How::Space {
-        let gap = run(c, end, blank);
-        let next = run(c, gap, |c| "/,、 \t跟和與及;".contains(c));
-        let to = run(c, next, |c| c.is_ascii_graphic() && !"\"'`|".contains(c));
+        let gap = near(c, end, blank);
+        let next = near(c, gap, |c| "/,、 \t跟和與及;".contains(c));
+        let to = near(c, next, |c| c.is_ascii_graphic() && !"\"'`|".contains(c));
         let v = &c[next..to];
         if next > gap && v.len() >= 6 && has(v, char::is_ascii_digit) && has(v, char::is_ascii_alphabetic) && !v.contains(&'=') && !harmless(v, kind, c, to) {
             out.push((next, to));
@@ -803,12 +1262,12 @@ fn below(c: &[char], l: &Label, i: usize, how: How, out: &mut Vec<Range>) {
     if !matches!(l.kind, Kind::Password | Kind::Counted | Kind::Key) {
         return;
     }
-    let line = run(c, i, char::is_whitespace);
-    let from = run(c, line, |c| "> -*`\"'".contains(c));
+    let line = near(c, i, char::is_whitespace);
+    let from = near(c, line, |c| "> -*`\"'".contains(c));
     // Kubernetes: the name on one line, "value: …" on the next.
     let named = ["value:", "Value:", "VALUE:"].iter().any(|w| at(c, from, w));
-    let from = if named { run(c, from + 6, |c| " \"'".contains(c)) } else { from };
-    let end = line_end(c, from);
+    let from = if named { near(c, from + 6, |c| " \"'".contains(c)) } else { from };
+    let end = line_near(c, from);
     let end = end - c[from..end].iter().rev().take_while(|c| " \t\"'`,\\".contains(**c)).count();
     let v = &c[from..end];
     let (digit, letter) = (has(v, char::is_ascii_digit), has(v, char::is_ascii_alphabetic));
@@ -832,18 +1291,18 @@ fn below(c: &[char], l: &Label, i: usize, how: How, out: &mut Vec<Range>) {
     }
     // secrets:
     //   db: …
-    let indent = |i: usize| run(c, i, blank) - i;
+    let indent = |i: usize| near(c, i, blank) - i;
     let own = indent(line_start(c, l.from));
     let mut at = line_start(c, line);
     for _ in 0..30 {
-        let end = line_end(c, at);
+        let end = line_near(c, at);
         if at >= c.len() || indent(at) <= own && c.get(at) != Some(&'-') {
             break;
         }
-        let first = run(c, at, |c| " \t-*".contains(c));
+        let first = near(c, at, |c| " \t-*".contains(c));
         let colon = (first..end).find(|j| c[*j] == ':' && c.get(j + 1).is_some_and(|c| blank(*c)));
         let key = colon.map(|j| text(&c[first..j]).to_lowercase()).unwrap_or_default();
-        let from = run(c, colon.map_or(first, |j| j + 1), |c| " \t\"'".contains(c)).min(end);
+        let from = near(c, colon.map_or(first, |j| j + 1), |c| " \t\"'".contains(c)).min(end);
         let to = end - c[from..end].iter().rev().take_while(|c| " \t\"',".contains(**c)).count();
         let v = &c[from..to.max(from)];
         let both = has(v, char::is_ascii_digit) && has(v, char::is_ascii_alphabetic);
@@ -861,7 +1320,7 @@ fn is_one(c: &[char], l: &Label, how: How, from: usize, end: usize) -> bool {
     let (digit, letter) = (has(v, char::is_ascii_digit), has(v, char::is_ascii_alphabetic));
     let odd = v.iter().enumerate().any(|(n, c)| c.is_ascii_punctuation() && !(n + 1 == v.len() && ".,;:!?)".contains(*c)) && *c != '-' && *c != '/');
     // Nothing but a sign or the end after it: not the start of a sentence.
-    let last = c.get(run(c, end, blank)).is_none_or(|c| !c.is_alphanumeric());
+    let last = c.get(near(c, end, blank)).is_none_or(|c| !c.is_alphanumeric());
     if from == l.to || v.len() < if counted { 6 } else { 4 } || counted && plain_number(v) || harmless(v, kind, c, end) && how != How::Assigned || nothing(v) {
         return false;
     }
@@ -911,8 +1370,8 @@ fn harmless(v: &[char], kind: Kind, c: &[char], end: usize) -> bool {
 
 /// "8-16" before 碼, "15-minute", "90 days".
 fn length(s: &str, c: &[char], end: usize) -> bool {
-    const UNITS: [&str; 26] = [
-        "minute", "minutes", "min", "mins", "second", "seconds", "sec", "s", "hour", "hours", "hr", "hrs", "h", "day", "days", "d", "week", "weeks", "month", "months", "year", "years", "char", "chars", "characters", "digits",
+    const LONG: [&str; 32] = [
+        "minute", "minutes", "min", "mins", "second", "seconds", "sec", "s", "hour", "hours", "hr", "hrs", "h", "day", "days", "d", "week", "weeks", "month", "months", "year", "years", "char", "chars", "characters", "digits", "requests", "tests", "accounts", "calls", "logins", "customers",
     ];
     let digits = s.trim_start_matches(['<', '>', '~', '=']);
     let n = digits.find(|c: char| !(c.is_ascii_digit() || ".-~/+".contains(c))).unwrap_or(digits.len());
@@ -921,11 +1380,11 @@ fn length(s: &str, c: &[char], end: usize) -> bool {
         return false;
     }
     if !unit.is_empty() {
-        return UNITS.contains(&unit.trim_start_matches('-').to_lowercase().as_str()) || ["bit", "digit", "character"].contains(&unit.to_lowercase().as_str());
+        return LONG.contains(&unit.trim_start_matches('-').to_lowercase().as_str()) || ["bit", "digit", "character"].contains(&unit.to_lowercase().as_str());
     }
-    let next = run(c, end, blank);
-    let word = text(&c[next.min(c.len())..run(c, next, |c| c.is_ascii_alphabetic())]).to_lowercase();
-    number.len() <= 7 && (c.get(next).is_some_and(|c| "碼码位字個个天次分秒小週周月年項项人台種种版%萬万千組组條条".contains(*c)) || UNITS.contains(&word.as_str()) || ["bit", "bits", "times", "people", "users", "employees"].contains(&word.as_str()))
+    let next = near(c, end, blank);
+    let word = text(&c[next.min(c.len())..near(c, next, |c| c.is_ascii_alphabetic())]).to_lowercase();
+    number.len() <= 7 && (c.get(next).is_some_and(|c| "碼码位字個个天次分秒小週周月年項项人台種种版%萬万千組组條条元塊美筆笔封張张家店名間间場场倍題题".contains(*c)) || LONG.contains(&word.as_str()) || ["bit", "bits", "times", "people", "users", "employees"].contains(&word.as_str()))
 }
 
 /// Techniques, standards and certificates that people write after such labels.
@@ -1106,17 +1565,17 @@ mod tests {
             let out = take_out(text).0;
             assert!(!out.contains(gone), "{text}: {out}");
         }
-        for kept in ["報表檔名：2026Q4_TW_channel_sellthrough_weekly_v2_final.xlsx，放在共用硬碟。", "寫信到 Amy2Lin@Example.com", "R&D2026Budget 專案"] {
+        for kept in ["報表檔名：2026Q4_TW_channel_sellthrough_weekly_v2_final.xlsx，放在共用硬碟。", "R&D2026Budget 專案"] {
             assert_eq!(take_out(kept), (kept.into(), 0));
         }
     }
 
     #[test]
     fn only_a_real_key_by_its_form_is_sure() {
-        let sure = |t: &str| find(t).iter().map(|f| f.sure).collect::<Vec<_>>();
-        assert_eq!(sure(&format!("密碼 abcd1234，{} 和\n-----BEGIN PRIVATE KEY-----\n{}", fake("ghp_", 36), fake("MII", 60))), [false, true, true]);
-        assert_eq!(sure(&format!("token: {}", fake("sk-", 40))), [true], "a label changes nothing");
-        assert_eq!(sure("用 0123456789abcdef0123456789abcdef 呼叫"), [false]);
+        assert_eq!(sure(&format!("密碼 abcd1234，{} 和\n-----BEGIN PRIVATE KEY-----\n{}", fake("ghp_", 36), fake("MII", 60))).len(), 2);
+        assert_eq!(sure(&format!("token: {}", fake("sk-", 40))).len(), 1, "a label changes nothing");
+        let text = "用 0123456789abcdef0123456789abcdef 呼叫";
+        assert_eq!((sure(text).len(), lines(text).len()), (0, 1));
         // The hole of one that was taken out ends the next.
         assert_eq!(take_out("密碼：［已移除 3］ 與 token 用量").1, 0);
     }
