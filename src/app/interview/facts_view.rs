@@ -99,13 +99,21 @@
 //! the switch of a saved interview is off again for each one; `again` calls
 //! [`Desk::again`]. A file that can't be read is no reason not to start.
 
-#![allow(dead_code, unused_imports)] // Until it is built and the window uses it.
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::Arc;
 
-use egui::Ui;
+use egui::{Button, Color32, Label, RichText, TextEdit, Ui, vec2};
 
+use super::{GREEN, ORANGE, delete_button, heading, label};
+use crate::app::theme::{self, BODY, SECONDARY};
+use crate::app::widgets as w;
+use crate::i18n::{t, tf};
 use crate::interview::cards::Card;
 use crate::interview::coach::{Answer, Setup};
-use crate::interview::facts::{Fact, Store, Trouble};
+use crate::interview::facts::{self, Clash, Fact, Found, Known, New, Store, Trouble, With};
+use crate::interview::import::State;
+use crate::interview::once::Running;
 use crate::interview::{Agreed, Log};
 
 /// What the window has of it.
@@ -119,50 +127,392 @@ pub(super) struct Desk {
     pub open: bool,
     /// The cards that the last interview got.
     pub sent: Vec<Card>,
+    /// The saved interview (`Past::at` and `practice`) that takes its facts along
+    /// when it is deleted.
+    pub along: Option<(i64, bool)>,
+    /// Claude looks for facts in the interview that is over.
+    search: Option<Running<Found>>,
+    /// What it found, and what became of it.
+    items: Vec<Item>,
+    /// What looking costs at most.
+    most: Option<f64>,
+    edit: Option<Edit>,
+    /// Delete was clicked once: the fact, or `ALL`.
+    sure: Option<u64>,
+    known: RefCell<Option<Made<Known>>>,
+    clashing: RefCell<Option<Made<Vec<Vec<Clash>>>>>,
+    with: RefCell<Option<Made<Vec<Card>>>>,
 }
 
-// Nothing below is built yet: it only lets the checks compile.
+/// One that Claude found.
+struct Item {
+    new: New,
+    /// As they changed it.
+    text: String,
+    trouble: Option<Trouble>,
+    /// What became of it; nothing yet.
+    done: Option<Become>,
+}
+
+enum Become {
+    Remembered,
+    LeftOut,
+}
+
+/// A fact of the list that is being changed.
+struct Edit {
+    id: u64,
+    text: String,
+    trouble: Option<Trouble>,
+}
+
+/// What was made of these cards and facts: too much for every frame.
+struct Made<T> {
+    cards: Vec<Card>,
+    facts: Vec<Fact>,
+    job: String,
+    it: Rc<T>,
+}
+
+/// The one that was made, or a new one if something is different by now.
+fn made<T>(last: &RefCell<Option<Made<T>>>, cards: &[Card], facts: &[Fact], job: &str, make: impl FnOnce() -> T) -> Rc<T> {
+    let mut last = last.borrow_mut();
+    if let Some(m) = last.as_ref().filter(|m| m.cards == cards && m.facts == facts && m.job == job) {
+        return m.it.clone();
+    }
+    let it = Rc::new(make());
+    *last = Some(Made { cards: cards.to_vec(), facts: facts.to_vec(), job: job.into(), it: it.clone() });
+    it
+}
+
+/// For `Desk::sure`: no fact has it.
+const ALL: u64 = 0;
 
 impl Desk {
     pub fn new(store: Store) -> Desk {
-        Desk { store, facts: vec![], trouble: None, open: false, sent: vec![] }
+        Desk {
+            store,
+            facts: vec![],
+            trouble: None,
+            open: false,
+            sent: vec![],
+            along: None,
+            search: None,
+            items: vec![],
+            most: None,
+            edit: None,
+            sure: None,
+            known: RefCell::default(),
+            clashing: RefCell::default(),
+            with: RefCell::default(),
+        }
     }
 
     /// Reads the file.
-    pub fn refresh(&mut self) {}
+    pub fn refresh(&mut self) {
+        (self.facts, self.trouble) = match self.store.load() {
+            Ok(f) => (f, None),
+            Err(e) => (vec![], Some(e)),
+        };
+    }
 
     /// The cards for what is about to start, with the facts as they are on the
     /// disk now; also in `sent`.
-    pub fn material(&mut self, cards: &[Card], _job: &str) -> Vec<Card> {
-        cards.to_vec()
+    pub fn material(&mut self, cards: &[Card], job: &str) -> Vec<Card> {
+        self.refresh();
+        self.sent = self.cards(cards, job);
+        self.sent.clone()
     }
 
     /// The same without reading the file, for what it would cost.
-    pub fn cards(&self, cards: &[Card], _job: &str) -> Vec<Card> {
-        cards.to_vec()
+    pub fn cards(&self, cards: &[Card], job: &str) -> Vec<Card> {
+        made(&self.with, cards, &self.facts, job, || facts::with(cards, &self.facts, job)).to_vec()
     }
 
     /// The interview is gone, and with it what wasn't confirmed.
-    pub fn again(&mut self) {}
+    pub fn again(&mut self) {
+        (self.search, self.most, self.along) = (None, None, None);
+        self.items.clear();
+        self.sent.clear();
+        self.close();
+    }
+
+    /// Back from the list.
+    pub fn close(&mut self) {
+        (self.open, self.edit, self.sure) = (false, None, None);
+    }
+
+    /// Shows what is on the disk after this was done, or why it wasn't.
+    fn did(&mut self, r: Result<(), Trouble>) {
+        self.refresh();
+        self.trouble = r.err().or(self.trouble.take());
+    }
+
+    /// Deletes these. What went wrong, if it did.
+    pub fn forget(&mut self, ids: &[u64]) -> Option<String> {
+        let r = self.store.remove(ids);
+        let problem = r.as_ref().err().map(why);
+        self.did(r);
+        problem
+    }
+
+    fn known(&self, cards: &[Card]) -> Rc<Known> {
+        made(&self.known, cards, &self.facts, "", || Known::new(cards, &self.facts))
+    }
+}
+
+fn why(e: &Trouble) -> String {
+    tf(e.says(), &[&e.what()])
+}
+
+fn text(ui: &mut Ui, s: impl Into<String>, size: f32, color: Color32) {
+    ui.add(Label::new(RichText::new(s).size(size).color(color)).wrap());
+}
+
+fn small(ui: &mut Ui, s: impl Into<String>) {
+    text(ui, s, SECONDARY + 1.0, theme::pal(ui).secondary);
+}
+
+fn problem(ui: &mut Ui, s: impl Into<String>) {
+    text(ui, s, SECONDARY + 1.0, ORANGE);
+}
+
+/// As high as its text.
+fn field(ui: &mut Ui, id: impl std::hash::Hash + std::fmt::Debug, s: &mut String) {
+    ui.add(TextEdit::multiline(s).id_salt(id).desired_rows(1).char_limit(600).margin(vec2(8.0, 4.0)).desired_width(ui.available_width()));
+}
+
+/// The numbers that don't agree, each with the other line.
+fn disagrees(ui: &mut Ui, all: &[Clash]) {
+    ui.add_space(4.0);
+    ui.add(Label::new(RichText::new(t("The numbers don't agree")).font(theme::semibold(SECONDARY + 1.0)).color(ORANGE)).wrap());
+    for c in all {
+        let line = match &c.with {
+            With::Card(title) => tf("Your card “{}” says: {}", &[title, &c.line]),
+            With::Fact(_) => tf("Remembered from another time: {}", &[&c.line]),
+        };
+        text(ui, line, SECONDARY + 1.0, theme::pal(ui).text);
+    }
+    w::hint(ui, "It isn't used until you change one of them, or press “Both Are Right” in My memory.");
 }
 
 /// After an interview. `agreed` is what was agreed to for it.
-pub(super) fn after(_ui: &mut Ui, _d: &mut Desk, _agreed: Option<Agreed>, _log: &Log, _cards: &[Card], _has_key: bool, _setup: impl FnOnce() -> Setup) {}
+pub(super) fn after(ui: &mut Ui, d: &mut Desk, agreed: Option<Agreed>, log: &Log, cards: &[Card], has_key: bool, setup: impl FnOnce() -> Setup) {
+    let Some(agreed) = agreed.filter(|a| facts::may(*a, log)) else { return };
+    label(ui, "What did you say that is worth remembering?");
+    let Some(search) = &d.search else {
+        // Going over all of the text takes too long for every frame.
+        let most = *d.most.get_or_insert_with(|| facts::most(log));
+        w::card(ui, |ui| {
+            w::hint(ui, &tf("Only what you said goes to Claude, not what they said or asked. It costs at most US${}. Nothing is remembered until you confirm it.", &[&format!("{:.2}", most + 0.005)]));
+            if ui.add_enabled(has_key, Button::new(t("Look for Facts"))).clicked() {
+                d.search = facts::find(setup, agreed, log, &d.facts, Arc::new(crate::app::wake));
+            }
+        });
+        ui.add_space(12.0);
+        return;
+    };
+    let (found, state) = search.now();
+    for new in found.news.into_iter().skip(d.items.len()) {
+        d.items.push(Item { text: new.text().into(), new, trouble: None, done: None });
+    }
+    if state == State::Working {
+        text(ui, t("Claude is going through what you said…"), SECONDARY + 1.0, theme::accent());
+    }
+    if !d.items.is_empty() {
+        small(ui, t("These are only possible facts. Confirm what really happened: what you read aloud from a suggestion may be here too. What you don't confirm is gone when you leave."));
+        ui.add_space(6.0);
+    }
+    let known = d.known(cards);
+    let mut remembered = false;
+    for (i, item) in d.items.iter_mut().enumerate() {
+        match item.done {
+            Some(Become::Remembered) => text(ui, tf("Remembered: {}", &[&item.text]), BODY, GREEN),
+            Some(Become::LeftOut) => small(ui, tf("Left out: {}", &[&item.text])),
+            None => w::card(ui, |ui| remembered |= possible(ui, i, item, &known, &d.store)),
+        }
+        ui.add_space(8.0);
+    }
+    if remembered {
+        d.refresh();
+    }
+    if found.dropped > 0 {
+        small(ui, tf("{} were left out: they don't match what you said.", &[&found.dropped]));
+    }
+    if found.cut {
+        small(ui, t("There was too much to send, so some of what you said was left out."));
+    }
+    match state {
+        State::Working => {}
+        State::Done(_) if d.items.is_empty() => small(ui, t("Claude found nothing new to remember.")),
+        State::Done(_) => {}
+        State::Failed(e) => {
+            problem(ui, tf("Claude didn't answer: {}", &[&t(&e)]));
+            // What came before it failed is theirs to decide first.
+            if d.items.iter().all(|i| i.done.is_some()) && ui.button(t("Try Again")).clicked() {
+                d.search = None;
+                d.items.clear();
+            }
+        }
+    }
+    ui.add_space(12.0);
+}
+
+/// One that waits for their yes or no. Returns whether it is remembered now.
+fn possible(ui: &mut Ui, i: usize, item: &mut Item, known: &Known, store: &Store) -> bool {
+    ui.label(RichText::new(t("To confirm")).font(theme::semibold(SECONDARY + 1.0)).color(ORANGE));
+    field(ui, ("possible", i), &mut item.text);
+    small(ui, tf("You said: “{}”", &[&item.new.said()]));
+    let clashes = known.clashes(&item.new.fact(&item.text));
+    if !clashes.is_empty() {
+        disagrees(ui, &clashes);
+    }
+    if let Some(e) = &item.trouble {
+        problem(ui, why(e));
+    }
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        if ui.button(t("This Is True, Remember It")).clicked() {
+            match store.confirm(&item.new, &item.text) {
+                Ok(f) => (item.text, item.trouble, item.done) = (f.text, None, Some(Become::Remembered)),
+                Err(e) => item.trouble = Some(e),
+            }
+        }
+        if ui.button(t("Leave Out")).clicked() {
+            item.done = Some(Become::LeftOut);
+        }
+    });
+    matches!(item.done, Some(Become::Remembered))
+}
 
 /// Before an interview.
-pub(super) fn row(_ui: &mut Ui, _d: &mut Desk) {}
+pub(super) fn row(ui: &mut Ui, d: &mut Desk) {
+    heading(ui, "My memory");
+    w::card(ui, |ui| {
+        if let Some(e) = &d.trouble {
+            problem(ui, why(e));
+            d.open |= ui.button(t("View")).clicked();
+        } else {
+            w::row(ui, &tf("{} facts remembered", &[&d.facts.len()]), |ui| d.open |= ui.button(t("View")).clicked());
+        }
+    });
+}
 
-pub(super) fn list(_ui: &mut Ui, _d: &mut Desk, _cards: &[Card]) {}
+pub(super) fn list(ui: &mut Ui, d: &mut Desk, cards: &[Card]) {
+    ui.add_space(14.0);
+    ui.label(RichText::new(t("My memory")).font(theme::semibold(BODY + 1.0)));
+    w::hint(ui, "Kept only on this Mac, not in Time Machine. The ones that fit go to Claude with your cards when you practice and in the interview.");
+    w::hint(ui, "Deleting one here changes neither a saved interview nor a card that says the same.");
+    ui.add_space(8.0);
+    if let Some(e) = &d.trouble {
+        problem(ui, why(e));
+        ui.add_space(8.0);
+    }
+    if d.facts.is_empty() && d.trouble.is_none() {
+        small(ui, t("Nothing is remembered yet. After a practice you can look for facts in what you said."));
+        return;
+    }
+    let clashing = made(&d.clashing, cards, &d.facts, "", || {
+        let known = d.known(cards);
+        d.facts.iter().map(|f| known.clashes(f)).collect::<Vec<_>>()
+    });
+    let facts = std::mem::take(&mut d.facts);
+    // At most one is pressed in a frame, and it changes them all.
+    let mut now = None;
+    for (f, clashes) in facts.iter().zip(clashing.iter()) {
+        w::card(ui, |ui| now = one(ui, d, f, clashes).or(now.take()));
+        ui.add_space(8.0);
+    }
+    d.facts = facts;
+    let unread = matches!(d.trouble, Some(Trouble::Damaged | Trouble::Newer));
+    if (unread || !d.facts.is_empty()) && sure(ui, d, ALL, "Delete All…", "Delete all for good?") {
+        now = Some(d.store.clear());
+    }
+    if let Some(r) = now {
+        d.did(r);
+    }
+}
+
+/// Each needs its own second click.
+fn sure(ui: &mut Ui, d: &mut Desk, id: u64, text: &str, really: &str) -> bool {
+    let before = d.sure == Some(id);
+    let mut sure = before;
+    let yes = delete_button(ui, &mut sure, text, really);
+    if sure != before {
+        d.sure = sure.then_some(id);
+    }
+    yes
+}
+
+/// A fact of the list. Returns what came of a button that changes the file.
+fn one(ui: &mut Ui, d: &mut Desk, f: &Fact, clashes: &[Clash]) -> Option<Result<(), Trouble>> {
+    let mut now = None;
+    let editing = d.edit.as_ref().is_some_and(|e| e.id == f.id);
+    match d.edit.take_if(|_| editing) {
+        Some(mut e) => {
+            field(ui, ("fact", f.id), &mut e.text);
+            if let Some(e) = &e.trouble {
+                problem(ui, why(e));
+            }
+            ui.horizontal_wrapped(|ui| {
+                if ui.button(t("Save")).clicked() {
+                    match d.store.change(f.id, &e.text) {
+                        // What they typed stays, unless there is nothing to change.
+                        Err(t) if t != Trouble::Gone => e.trouble = Some(t),
+                        r => now = Some(r),
+                    }
+                }
+                if !ui.button(t("Cancel")).clicked() && now.is_none() {
+                    d.edit = Some(e);
+                }
+            });
+        }
+        None => text(ui, &f.text, BODY, theme::pal(ui).text),
+    }
+    small(ui, f.from());
+    small(ui, tf("You said: “{}”", &[&f.said]));
+    if !clashes.is_empty() {
+        disagrees(ui, clashes);
+    }
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        if !clashes.is_empty() && ui.button(t("Both Are Right")).clicked() {
+            now = Some(clashes.iter().try_for_each(|c| d.store.settle(f.id, c.key)));
+        }
+        if !editing && ui.button(t("Change")).clicked() {
+            d.edit = Some(Edit { id: f.id, text: f.text.clone(), trouble: None });
+        }
+        if sure(ui, d, f.id, "Delete…", "Delete for good?") {
+            now = Some(d.store.remove(&[f.id]));
+        }
+    });
+    now
+}
 
 /// The switch to delete the facts of a saved interview with it: which they are,
 /// if it is on.
-pub(super) fn also(_ui: &mut Ui, _d: &Desk, _at: i64, _practice: bool, _on: &mut bool) -> Vec<u64> {
-    vec![]
+pub(super) fn also(ui: &mut Ui, d: &Desk, at: i64, practice: bool, on: &mut bool) -> Vec<u64> {
+    let ids: Vec<u64> = d.facts.iter().filter(|f| f.at == at && f.practice == practice).map(|f| f.id).collect();
+    if ids.is_empty() {
+        return ids;
+    }
+    w::card(ui, |ui| w::row(ui, &tf("Also delete its {} facts", &[&ids.len()]), |ui| w::switch(ui, on, true)));
+    ui.add_space(8.0);
+    if *on { ids } else { vec![] }
 }
 
 /// What the answer is from: the sentences, and the card or the interview.
-pub(super) fn sources(_a: &Answer, _sent: &[Card]) -> Vec<(String, String)> {
-    vec![]
+pub(super) fn sources(a: &Answer, sent: &[Card]) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = vec![];
+    for (i, p) in a.points.iter().enumerate().filter(|(_, p)| !p.source.is_empty()) {
+        let fact = a.quotes.iter().find(|q| q.point == i).and_then(|q| facts::from_of(sent, q.card));
+        let from = fact.unwrap_or(&p.source);
+        match out.iter_mut().find(|(_, s)| s == from) {
+            Some((n, _)) => *n += &format!("、{}", i + 1),
+            None => out.push(((i + 1).to_string(), from.into())),
+        }
+    }
+    out
 }
 
 #[cfg(test)]

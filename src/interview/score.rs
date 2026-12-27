@@ -511,7 +511,7 @@ fn marked(line: &str) -> Option<(usize, u8, &str, &str)> {
 
 /// Whether they said that: letter for letter, the same numbers ("3.5" isn't
 /// "35"), and without leaving out right before it what makes it the opposite.
-fn spoken(quote: &str, said: &str) -> bool {
+pub(super) fn spoken(quote: &str, said: &str) -> bool {
     // Each letter, and what is between it and the one before.
     #[derive(Clone, Copy, PartialEq)]
     enum Gap {

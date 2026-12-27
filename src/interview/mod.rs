@@ -579,7 +579,7 @@ impl Interview {
         };
         let look = look::Shown { on: agreed.screen(), ..look::Shown::default() };
         let title = past::title(&job);
-        let log = Arc::new(Mutex::new(Log { lang, want: lang, terms, mine, look, practice, cloud: agreed.cloud(), ..Log::default() }));
+        let log = Arc::new(Mutex::new(Log { at: past::now(), lang, want: lang, terms, mine, look, practice, cloud: agreed.cloud(), ..Log::default() }));
         let stop = Arc::new(AtomicBool::new(false));
         // By itself: it may wait for the network, or for the person to let it
         // read the key, and the interview doesn't.
@@ -593,7 +593,7 @@ impl Interview {
         }
         let keeper = agreed.keep().then(|| {
             let (log, stop, path) = (log.clone(), stop.clone(), past::new_path(&keep_in));
-            let (title, at) = (title.clone(), past::now());
+            let (title, at) = (title.clone(), log.lock().unwrap().at);
             std::thread::spawn(move || keep(&log, &stop, path, title, at))
         });
         let cards = agreed.suggestions().then_some(cards);

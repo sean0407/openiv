@@ -856,7 +856,7 @@ impl State {
         if let Some(agreed) = self.consent.agreed() {
             let mic = self.mic(&source);
             let denied = self.prefs.mic && mic.is_none() && matches!(source, Source::System);
-            self.live = Some(Interview::start(agreed, source, Plan { cards: self.cards.clone(), job: self.job.clone(), lang: self.lang, mic, say: self.prefs.say.clone() }, Arc::new(super::wake)));
+            self.live = Some(Interview::start(agreed, source, Plan { cards: self.facts.material(&self.cards, &self.job), job: self.job.clone(), lang: self.lang, mic, say: self.prefs.say.clone() }, Arc::new(super::wake)));
             if denied && let Some(l) = &self.live {
                 l.log().mine.problem = Some(NO_MIC.into());
                 tcc::request_all(false, true, false, Duration::ZERO);
@@ -874,8 +874,7 @@ impl State {
         let source = Source::Practice(questions, aloud);
         let mic = self.mic(&source);
         let denied = mic.is_none() && aloud;
-        let cards = self.cards.clone();
-        self.live = Some(Interview::start(Agreed::practice(), source, Plan { cards, job: self.job.clone(), lang: self.lang, mic, say: self.prefs.say.clone() }, Arc::new(super::wake)));
+        self.live = Some(Interview::start(Agreed::practice(), source, Plan { cards: self.facts.material(&self.cards, &self.job), job: self.job.clone(), lang: self.lang, mic, say: self.prefs.say.clone() }, Arc::new(super::wake)));
         if denied && let Some(l) = &self.live {
             l.log().mine.problem = Some(NO_MIC.into());
             tcc::request_all(false, true, false, Duration::ZERO);
@@ -906,13 +905,13 @@ impl State {
     /// The review button, pressed as soon as it is over (self-test).
     pub fn review_at_end(&mut self) {
         let Some(lines) = self.live.as_ref().filter(|l| l.is_over() && self.review.is_none()).map(|l| l.log().lines.clone()) else { return };
-        self.review = Some(review::start(Setup::real(), &lines, self.cards.clone(), &self.job, Arc::new(super::wake)));
+        self.review = Some(review::start(Setup::real(), &lines, self.facts.cards(&self.cards, &self.job), &self.job, Arc::new(super::wake)));
     }
 
     /// For the window's self-test.
     pub fn review_for_test(&mut self) {
         let lines = [Line { text: "你怎麼處理幻覺".into(), ..Line::default() }];
-        self.review = Some(review::start(Setup::real(), &lines, self.cards.clone(), &self.job, Arc::new(super::wake)));
+        self.review = Some(review::start(Setup::real(), &lines, self.facts.cards(&self.cards, &self.job), &self.job, Arc::new(super::wake)));
     }
 
     /// The window closes: nothing goes on listening unseen, and the text and
@@ -945,6 +944,7 @@ impl State {
         self.book = Book::load(&Book::path()).ok();
         self.has_key = crate::interview::coach::has_key();
         self.past = past::list(&self.folder);
+        self.facts.refresh();
         // One may have been downloaded meanwhile.
         let (tx, rx) = channel();
         std::thread::spawn(move || {
@@ -967,6 +967,7 @@ impl State {
     fn again(&mut self) {
         self.live = None;
         self.score = score::Auto::default();
+        self.facts.again();
         (self.marking, self.asking, self.review, self.trial) = (None, None, None, None);
         (self.review_saved, self.looking, self.deleting, self.past_problem) = (false, None, false, None);
         self.key.clear();
@@ -1111,6 +1112,11 @@ pub fn window(ui: &mut Ui, st: &mut State) {
                             (st.deleting, st.past_problem) = (false, None);
                         }
                     }
+                    None if st.facts.open => {
+                        if ui.button(t("Back")).clicked() {
+                            st.facts.close();
+                        }
+                    }
                     None => {}
                     Some(Phase::Ended(_)) => {
                         if ui.button(t("New Interview")).on_hover_text(t("Clears this one's text. The next one needs its own consent.")).clicked() {
@@ -1134,7 +1140,7 @@ pub fn window(ui: &mut Ui, st: &mut State) {
         st.marking = None;
     }
     // A practice that was being thought of doesn't begin behind another page.
-    if log.is_some() || st.import.is_some() || st.looking.is_some() || st.checking.is_some() {
+    if log.is_some() || st.import.is_some() || st.looking.is_some() || st.checking.is_some() || st.facts.open {
         (st.asking, st.trial) = (None, None);
     }
     match &log {
@@ -1143,6 +1149,7 @@ pub fn window(ui: &mut Ui, st: &mut State) {
         None if st.checking.is_some() => checking(ui, st),
         None if st.import.is_some() => importing(ui, st),
         None if st.looking.is_some() => saved(ui, st),
+        None if st.facts.open => body(ui, "facts", |ui| facts_view::list(ui, &mut st.facts, &st.cards)),
         None => prepare(ui, st),
     }
 }
@@ -1209,13 +1216,13 @@ fn practicing(ui: &mut Ui, st: &mut State) {
                 if tcc::mic_status() != Status::Granted {
                     tcc::request_all(false, true, false, Duration::ZERO);
                 }
-                st.asking = Some(practice::questions(Setup::real(), &st.cards, &st.job, st.lang, Arc::new(super::wake)));
+                st.asking = Some(practice::questions(Setup::real(), &st.facts.material(&st.cards, &st.job), &st.job, st.lang, Arc::new(super::wake)));
             }
         });
         if working {
             ui.label(RichText::new(t("Claude is thinking of questions…")).size(SECONDARY + 1.0).color(theme::accent()));
         } else {
-            let cost = format!("{:.2}", practice::most(&st.cards, &st.job, st.lang) + 0.005);
+            let cost = format!("{:.2}", practice::most(&st.facts.cards(&st.cards, &st.job), &st.job, st.lang) + 0.005);
             w::hint(ui, &tf("Claude thinks of {} questions, this Mac says them aloud, and you answer. The questions cost at most US${}; suggestions while you practice cost what they do in an interview.", &[&practice::QUESTIONS.to_string(), &cost]));
         }
         score_view::before(ui, tcc::mic_status(), &st.job);
@@ -1341,6 +1348,7 @@ fn saved(ui: &mut Ui, st: &mut State) {
             ui.add(Label::new(RichText::new(tf("It couldn't be deleted: {}", &[e])).size(SECONDARY + 1.0).color(ORANGE)).wrap());
         }
         let Some((path, p)) = one else {
+            st.facts.along = None;
             let mut open = None;
             for (i, (_, p)) in st.past.0.iter().enumerate() {
                 w::card(ui, |ui| {
@@ -1379,11 +1387,17 @@ fn saved(ui: &mut Ui, st: &mut State) {
         ui.add(Label::new(RichText::new(past_title(&p)).font(theme::semibold(BODY + 1.0))).wrap());
         w::hint(ui, &p.date());
         ui.add_space(6.0);
+        let mut on = st.facts.along == Some((p.at, p.practice));
+        let its = facts_view::also(ui, &st.facts, p.at, p.practice, &mut on);
+        st.facts.along = on.then_some((p.at, p.practice));
         let mut sure = st.deleting;
         if delete_button(ui, &mut sure, "Delete…", "Delete for good?") {
             st.delete(Some(&path));
             if st.past_problem.is_none() {
                 st.looking = Some(None);
+                if !its.is_empty() {
+                    st.past_problem = st.facts.forget(&its);
+                }
             }
             return;
         }
@@ -1432,8 +1446,7 @@ fn kept(ui: &mut Ui, st: &mut State, log: &Log) {
             w::row(ui, "Keep this practice on this Mac", |ui| {
                 if ui.button(t("Save")).clicked() {
                     let path = past::new_path(&st.folder);
-                    let at = past::now() - log.since.map_or(0, |s| s.elapsed().as_secs() as i64);
-                    let r = past::save(&path, &log.past(past::title(&st.job), at));
+                    let r = past::save(&path, &log.past(past::title(&st.job), log.at));
                     if let Some(l) = &st.live {
                         l.log().not_saved = r.as_ref().err().map(|e| format!("{e:#}"));
                     }
@@ -1509,10 +1522,10 @@ fn reviewed(ui: &mut Ui, st: &mut State, log: &Log) {
         w::card(ui, |ui| {
             w::row(ui, "How did each answer go?", |ui| {
                 if ui.add_enabled(st.has_key, Button::new(t("Review"))).clicked() {
-                    st.review = Some(review::start(Setup::real(), &log.lines, st.cards.clone(), &st.job, Arc::new(super::wake)));
+                    st.review = Some(review::start(Setup::real(), &log.lines, st.facts.cards(&st.cards, &st.job), &st.job, Arc::new(super::wake)));
                 }
             });
-            let cost = format!("{:.2}", review::most(&log.lines, &st.cards, &st.job) + 0.005);
+            let cost = format!("{:.2}", review::most(&log.lines, &st.facts.cards(&st.cards, &st.job), &st.job) + 0.005);
             w::hint(ui, &tf("Sends the whole text and your cards to Claude. It costs at most US${}.", &[&cost]));
         });
         ui.add_space(10.0);
@@ -1751,6 +1764,7 @@ fn prepare(ui: &mut Ui, st: &mut State) {
             st.removing = None;
             st.unsaved = true;
         }
+        facts_view::row(ui, &mut st.facts);
         // Once the typing in a field is done.
         if !editing {
             st.save();
@@ -2964,6 +2978,8 @@ fn running(ui: &mut Ui, st: &mut State, log: &Log) {
             kept(ui, st, log);
             scored(ui, st, log);
             reviewed(ui, st, log);
+            let agreed = if log.practice.is_some() { Some(Agreed::practice()) } else { st.consent.agreed() };
+            facts_view::after(ui, &mut st.facts, agreed, log, &st.cards, st.has_key, Setup::real);
             // What comes below helps while they talk.
             if log.practice.is_some() {
                 return;
@@ -2973,7 +2989,7 @@ fn running(ui: &mut Ui, st: &mut State, log: &Log) {
         ui.scope(|ui| {
             // Too long a line is hard to read at a glance.
             ui.set_max_width(ui.available_width().min(680.0));
-            ai(ui, c);
+            suggested(ui, c, &st.facts.sent);
         });
         match &log.shown {
             Some(s) if in_the_way(c, s.at.as_secs_f64()) => {}
@@ -3067,8 +3083,13 @@ fn low(ui: &Ui) -> bool {
     ui.ctx().content_rect().height() < 540.0
 }
 
-/// Claude's points, or why there are none.
+#[cfg(test)]
 fn ai(ui: &mut Ui, c: &Shown) {
+    suggested(ui, c, &[]);
+}
+
+/// Claude's points, or why there are none.
+fn suggested(ui: &mut Ui, c: &Shown, sent: &[Card]) {
     let (p, low) = (theme::pal(ui), low(ui));
     let trouble = |ui: &mut Ui, text: String| {
         ui.add(Label::new(RichText::new(text).size(SECONDARY + 1.0).color(ORANGE)).wrap());
@@ -3166,7 +3187,7 @@ fn ai(ui: &mut Ui, c: &Shown) {
             ui.add(Label::new(RichText::new(tf("Add this yourself: {}", &[&a.gap])).size(SECONDARY + 2.0).color(ORANGE)).wrap());
             ui.add_space(4.0);
         }
-        let from = sources(a);
+        let from = facts_view::sources(a, sent);
         if !from.is_empty() {
             ui.add_space(8.0);
             ui.separator();
@@ -3244,18 +3265,6 @@ fn card_says(ui: &mut Ui, of: (&str, usize), said: &str, text: &str) {
     if r.clicked() {
         ui.data_mut(|d| d.insert_temp(id, !open));
     }
-}
-
-/// Each card that the answer uses, once, with the sentences it is behind.
-fn sources(a: &Answer) -> Vec<(String, String)> {
-    let mut out: Vec<(String, String)> = vec![];
-    for (i, p) in a.points.iter().enumerate().filter(|(_, p)| !p.source.is_empty()) {
-        match out.iter_mut().find(|(_, s)| *s == p.source) {
-            Some((n, _)) => *n += &format!("、{}", i + 1),
-            None => out.push(((i + 1).to_string(), p.source.clone())),
-        }
-    }
-    out
 }
 
 /// A sentence with its place in the answer, or a tick once it is said.

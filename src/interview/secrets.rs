@@ -109,7 +109,6 @@ pub fn on_lines(text: &str, places: &[Found]) -> Vec<Found> {
 }
 
 /// The text without them, and how many places there were.
-#[cfg(test)]
 pub fn take_out(text: &str) -> (String, usize) {
     let (mut text, mut n) = (plain(text), 0);
     for of in [sure, sure, lines] {
