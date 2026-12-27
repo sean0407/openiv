@@ -1204,28 +1204,19 @@ mod tests {
         }
     }
 
-    /// Twice as much takes twice as long, whatever is said over and over.
     #[test]
     fn a_long_text_takes_no_time() {
-        let time = |unit: &str, letters: usize| {
-            let text = unit.repeat(letters / unit.chars().count());
-            // The quickest: other programs take their time, too.
-            (0..3).map(|_| {
-                let mut n = Notes::default();
-                n.pasted.text = text.clone();
-                let at = std::time::Instant::now();
-                n.clean();
-                n.places();
-                at.elapsed().as_secs_f64()
-            }).fold(f64::MAX, f64::min)
-        };
         for unit in [
             "負責 password 與 token 用量 Ab12cd34 | x, y https://example.com/a?b=c\n    key: value1234\n", "密碼：abcd1234\n", "://a:", "://", "http://a:b", "密碼 ", "密碼：", "password,", "password", "sshpass ", "-----BEGIN PRIVATE KEY", "-----BEGIN RSA PRIVATE KEY-----\n", "［已移除 1］", "a1", "a_", "1 ", "4111 ", "| password |\n", "a,b\n",
             "password,x\n", "\n", "\\\n", "@", "a:b@", "地址", "地址：\n", "密碼：\n", "生日 ", "0912345678 ", "sk-", "中山路", "1", "Street ", "curl -u ", "--password ", "\"", "「", "is ", "a.", "eyJ",
             "過敏：病人", "過敏:a,", "糖尿病患者", "我有氣喘病人", "緊急聯絡人 for ", "太太", "太太：", "my wife ", "mother: ", "保險箱 ", "safe 1 a ", "?a=", "a/?b&", "12,", "家人\n", "過敏\n",
         ] {
-            let (short, long) = (time(unit, 10_000), time(unit, 40_000));
-            assert!(long < short * 9.0 + 0.02, "{unit:?}: {short} {long}");
+            crate::interview::work::evenly(unit, |text| {
+                let mut n = Notes::default();
+                n.pasted.text = text.into();
+                n.clean();
+                n.places();
+            });
         }
     }
 

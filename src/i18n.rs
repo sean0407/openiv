@@ -835,6 +835,70 @@ const ZH: &[(&str, &str)] = &[
     ("could not open the USB device", "無法開啟 USB 裝置"),
     ("could not open the USB device (IOKit error {})", "無法開啟 USB 裝置 (IOKit 錯誤 {})"),
     ("could not read the USB device (IOKit error {})", "無法讀取 USB 裝置 (IOKit 錯誤 {})"),
+    // The questions that only the person can answer.
+    ("Six questions only you can answer", "只有你知道的 6 題"),
+    ("What you fill in here goes to Claude when you practice and in the interview.", "填了的內容，面試和練習時會送給 Claude。"),
+    ("Question {} of {}", "第 {} 題，共 {} 題"),
+    ("Not from what you gave: a direction only", "不是從你的資料來的，只是方向"),
+    ("Add a sentence about your own situation.", "請補一句你自己的情況。"),
+    ("Only you know this one. Things to think about:", "這題只有你知道，可以想想："),
+    ("Write It Myself", "自己寫"),
+    ("This Is True, Save It", "這是真的，存起來"),
+    ("Please read what is around it, and make sure that you did this yourself.", "請看前後文，確認是你自己做過的事"),
+    ("Write only what you really did.", "只寫你真的做過的事"),
+    ("This sentence isn't in what you gave any more. Change it into your own words to save it.", "這句已不在你的資料裡，改成你自己的話才能存。"),
+    ("More lines above: {}", "前面還有 {} 行"),
+    ("It is in your texts {} times", "資料裡出現 {} 次"),
+    ("See the Whole Text", "看完整原文"),
+    ("Close the Whole Text", "收起完整原文"),
+    ("Place {} of {}", "第 {} 處，共 {} 處"),
+    ("Previous Place", "上一處"),
+    ("Next Place", "下一處"),
+    ("Saved as an experience card", "已存成經歷卡"),
+    ("Skip", "跳過"),
+    ("Previous", "上一題"),
+    ("Delete This Answer", "刪除這題的回答"),
+    ("Really Delete It?", "確定刪除？"),
+    ("Make Choices", "產生選項"),
+    ("Make New Choices", "重新產生選項"),
+    ("The text you looked over and sent goes to Claude once more. It costs at most US${}.", "你看過並送出的那份內容會再送給 Claude 一次，最多花費 US${}。"),
+    ("Claude is making choices…", "Claude 正在整理選項…"),
+    ("Next", "下一題"),
+    ("There are no new choices: {}", "沒有新的選項：{}"),
+    ("It found nothing in your text that answers these questions. You can put it into a list, one thing to a line, and paste it again, or write the answers yourself.", "在你的資料裡找不到能回答這些題目的句子。可以把內容整理成條列，一行一件事，再貼一次；也可以自己寫。"),
+    ("To pick from sentences of your own, use “From an AI's Memory…” below first. OpenIV forgets what you sent when it quits: after that, import it again.", "想從自己說過的話裡挑選，請先用下方的「導入 AI 記憶…」。你送出的內容不會存檔，重開 OpenIV 後要重新導入。"),
+    ("All six are filled in", "6 題都填好了"),
+    ("Open to Change", "展開修改"),
+    ("There is another card with this title. What shows here is the first one under “My experience cards”.", "還有一張同標題的卡片。這裡顯示的是「我的經歷卡」裡的第一張。"),
+    ("Why do you want to change jobs, or why did you leave the last one?", "你為什麼想換工作，或離開上一份工作？"),
+    ("What is a real weakness of yours, and what do you do about it now?", "你真正的缺點是什麼？現在怎麼改？"),
+    ("When did something fail or a decision turn out wrong, and what did you change afterwards?", "說一次失敗或做錯決定的經過。之後你改了什麼？"),
+    ("When did you disagree with a colleague or your manager, and how was it decided?", "說一次你和同事或主管意見不同的經過。最後怎麼決定？"),
+    ("What do you want to have reached in three to five years?", "三到五年後，你想做到什麼？"),
+    ("Why you, and not someone with more experience?", "跟更有經驗的人比，為什麼是你？"),
+    ("I want to take on more responsibility.", "我想承擔更大的職責。"),
+    ("I want to move to another industry.", "我想換到別的產業。"),
+    ("I want to learn something new.", "我想學新的東西。"),
+    ("I want a way of working that suits me better.", "我想要更適合自己的工作方式。"),
+    ("I want to go deeper into my field.", "我想在自己的專業上做得更深。"),
+    ("I want to lead people, or more of them.", "我想帶人，或帶更多人。"),
+    ("I want to be in charge of something larger.", "我想負責更大的範圍。"),
+    ("I want to move into another field.", "我想轉到別的領域。"),
+    ("What I know best is what this job needs.", "我最熟悉的事，正是這份工作需要的。"),
+    ("What I don't know yet I am willing to learn from the start.", "還不會的部分，我願意從頭學。"),
+    ("I look at the work from another side.", "我看事情的角度不一樣。"),
+    ("This job is what I really want to do.", "這份工作是我真的想做的事。"),
+    ("What do others often remind you of?", "別人常常提醒你什麼？"),
+    ("Which kind of work takes you longer than others?", "哪一類工作，你花的時間比別人多？"),
+    ("What do you do about it now?", "你現在怎麼改？"),
+    ("Which decision would you make differently today?", "哪個決定，今天的你會換個做法？"),
+    ("What came of it, and whom did it affect?", "後來怎麼樣，影響到誰？"),
+    ("What have you done differently since?", "之後你的做法有什麼不同？"),
+    ("Who saw it differently, and what was it about?", "誰的看法不同，是為了什麼事？"),
+    ("What did each of you want to do?", "你們各自想怎麼做？"),
+    ("How was it decided in the end, and what came of it?", "最後怎麼決定，結果怎麼樣？"),
+    ("{} of the six questions only you can answer are still open. You can start anyway.", "只有你知道的 6 題，還有 {} 題沒填。不填也可以開始。"),
+    ("The opening sentence isn't shown. Answer in your own words first, then go on with this.", "開頭那句沒有顯示，請先用自己的話回答，再接下面。"),
 ];
 
 #[cfg(test)]
@@ -859,9 +923,28 @@ mod tests {
         }
     }
 
+    /// `src` without what is only there in tests, wherever that is: each
+    /// item ends with its closing brace, or on its first line.
+    fn code(src: &str) -> String {
+        let (mut out, mut lines) = (String::new(), src.lines());
+        while let Some(l) = lines.next() {
+            let Some(depth) = l.find("#[cfg(test)]").filter(|n| l[..*n].trim().is_empty()) else {
+                out += l;
+                out.push('\n');
+                continue;
+            };
+            let end = format!("{}}}", &l[..depth]);
+            let mut item = lines.by_ref().skip_while(|l| l.trim_start().starts_with("#["));
+            if item.next().is_some_and(|l| !l.ends_with([';', '}', ','])) {
+                item.find(|l| l.trim_end() == end);
+            }
+        }
+        out
+    }
+
     /// The string literals of `src`, without comments and its tests.
     fn literals(src: &str) -> Vec<String> {
-        let code = src.split("#[cfg(test)]").next().unwrap();
+        let code = code(src);
         let mut out = vec![];
         for line in code.lines() {
             let (mut cur, mut inside, mut prev) = (String::new(), false, ' ');
@@ -909,7 +992,7 @@ mod tests {
             include_str!("capture.rs"), include_str!("screen.rs"), include_str!("card.rs"), include_str!("camera.rs"),
             include_str!("writer.rs"), include_str!("uvc.rs"), include_str!("live/mod.rs"),
         ] {
-            let src = src.split("#[cfg(test)]").next().unwrap();
+            let src = code(src);
             for call in ["t(", "tf(", "set_error("] {
                 for (i, _) in src.match_indices(call) {
                     let own_name = !src[..i].chars().next_back().is_some_and(|c| c.is_alphanumeric() || c == '_');
@@ -931,9 +1014,9 @@ mod tests {
         });
         keys.extend(crate::uvc::Control::ALL.iter().map(|c| c.name()));
         // What the import says went wrong: whole sentences in quotes.
-        let import = include_str!("interview/import.rs").split("#[cfg(test)]").next().unwrap();
-        let says: Vec<String> = literals(import).into_iter().filter(|l| l.ends_with('.') && l.contains(' ') && l.starts_with(char::is_uppercase)).collect();
+        let says: Vec<String> = literals(include_str!("interview/import.rs")).into_iter().filter(|l| l.ends_with('.') && l.contains(' ') && l.starts_with(char::is_uppercase)).collect();
         assert!(says.len() > 8, "{says:?}");
+        keys.extend(crate::interview::yours::Ask::ALL.iter().map(|a| a.question()));
         keys.extend(says.iter().map(String::as_str));
         for key in keys {
             assert!(known.contains(key), "no Chinese for {key:?}");
@@ -943,7 +1026,7 @@ mod tests {
     /// egui's own widgets don't translate: their text must come through t.
     #[test]
     fn no_text_goes_to_egui_untranslated() {
-        let ui = [include_str!("app/ui.rs"), include_str!("app/interview.rs")].map(|s| s.split("#[cfg(test)]").next().unwrap()).concat();
+        let ui = [include_str!("app/mod.rs"), include_str!("app/ui.rs"), include_str!("app/widgets.rs"), include_str!("app/preview.rs"), include_str!("app/interview.rs")].map(code).concat();
         for call in ["ui.label(\"", ".button(\"", "Button::new(\"", "RichText::new(\"", "on_hover_text(\"", "hint_text(\""] {
             for (i, _) in ui.match_indices(call) {
                 let text = ui[i + call.len()..].split('"').next().unwrap();

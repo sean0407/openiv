@@ -254,6 +254,10 @@ impl Settings {
         if let Some(p) = std::env::var_os("REC_SETTINGS") {
             return PathBuf::from(p);
         }
+        // A test neither reads nor writes the person's own.
+        if cfg!(test) {
+            return std::env::temp_dir().join(format!("openiv-test-{}/OpenIV/settings.json", std::process::id()));
+        }
         let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
         home.join("Library/Application Support/OpenIV/settings.json")
     }

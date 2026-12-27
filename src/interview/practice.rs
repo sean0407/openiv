@@ -15,6 +15,7 @@ use super::cards::Card;
 use super::coach::{Setup, about, letters};
 use super::listen::{RATE, Sound};
 use super::once::{self, Running};
+use super::yours::NO_MERITS;
 use super::{Lang, Log, Wake, voice};
 
 pub const QUESTIONS: usize = 5;
@@ -49,6 +50,7 @@ fn request(cards: &[Card], job: &str, lang: Lang) -> Value {
 - 至少一題請對方舉過去的實例，至少一題是這個職位的專業情境題，至少一題追問經歷卡裡沒說清楚的地方。
 - 題目會直接唸出來，要像真人面試官當面說話：每題一到三個短句，每句 25 個字以內，一句只說一件事，用句號或問號斷句。唸出來 20 秒以內。不要一次問三件以上的事。
 - 用平常說話的詞，不用「請闡述」「針對」「有鑑於」這種書面語，也不用括號、斜線、條列和表情符號。
+- {NO_MERITS}
 
 輸出格式，每行一題，不加編號或其他文字：
 - 題目"
@@ -256,6 +258,7 @@ mod tests {
         assert!(!b.contains("照顧 8 床</"), "a card can't close its tag");
         let rules = request(&[], "", Lang::English)["system"].to_string();
         assert!(rules.contains("英文") && !["AI", "架構", "業務", "護理"].iter().any(|w| rules.contains(w)), "no line of work is written into it");
+        assert!(rules.contains(NO_MERITS), "a weakness is no merit here either");
         assert!(rules.contains("短句") && rules.contains("真人面試官"), "they are said aloud");
     }
 }
