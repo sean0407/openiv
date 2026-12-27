@@ -4875,6 +4875,9 @@ mod tests {
     const MINE: &str = "- 我想帶更大的團隊\n\n# 工作\n我在門市帶過 25 人的團隊，想帶更大的團隊。\n三年後想負責整個北區的門市營運。\n我想離家近一點，也想固定休週末。";
     const ANSWER: &str = "- [1] 我想帶更大的團隊\n- [1] 我想離家近一點，也想固定休週末。\n- [5] 三年後想負責整個北區的門市營運。";
     const LOOK: &str = "請看前後文，確認是你自己做過的事";
+    /// The same where nothing is from their texts.
+    const ONLY: &str = "只寫你真的做過的事";
+    const WITHDRAWN: &str = "這句已不在你的資料裡";
     const SEE_ALL: &str = "看完整原文";
     const CLOSE: &str = "收起完整原文";
     /// All six in one line, the button that opens it, and the one that closes it.
@@ -5014,7 +5017,7 @@ mod tests {
         assert!(st.cards == before && !st.unsaved, "picked, not saved");
         assert_eq!(st.yours.field(Ask::Leaving, &before), "我想帶更大的團隊", "nothing of what is around it");
         let shown = drawn(360.0, |ui| page(ui, &mut st));
-        assert!(shown.contains("我在門市帶過 25 人的團隊") && shown.contains(LOOK), "that still shows beside it: {shown}");
+        assert!(shown.contains("我在門市帶過 25 人的團隊") && shown.contains(LOOK) && !shown.contains(ONLY), "that still shows beside it: {shown}");
         *st.yours.field(Ask::Leaving, &before) += "，也想學新東西";
         pressed(360.0, YES, |ui| page(ui, &mut st));
         assert_eq!(st.cards.len(), 2);
@@ -5072,6 +5075,7 @@ mod tests {
             let (texts, happened) = if ask.happened() { (ask.hints(), true) } else { (ask.directions(), false) };
             assert!(!texts.is_empty() && texts.iter().all(|x| shown.contains(t(x))), "{ask:?}: {shown}");
             assert!(shown.contains(OWN) && !shown.contains("來源：") && shown.contains(NOT_YOURS) != happened, "{ask:?}: {shown}");
+            assert!(shown.contains(ONLY) && !shown.contains(LOOK), "{ask:?}, there is nothing around it: {shown}");
             if happened {
                 pressed(360.0, t(texts[0]), |ui| page(ui, &mut st));
                 assert!(st.yours.picked(ask).is_none() && st.yours.field(ask, &[]).is_empty(), "{ask:?}: only to think about");
@@ -5270,6 +5274,98 @@ mod tests {
         }
     }
 
+    /// What the lines before it belong to: how many more there are, and each
+    /// heading once, wherever it stands.
+    #[test]
+    fn a_choice_says_how_much_is_above_it_and_each_heading_once() {
+        let s = Stand::new(&["- [1] 帶過海外團隊"]);
+        let more = "前面還有";
+        for (text, order) in [
+            ("帶過海外團隊", &["帶過海外團隊"][..]),
+            ("一\n二\n三\n帶過海外團隊\n四\n五\n六\n七", &["一", "二", "三", "帶過海外團隊", "四", "五", "六"]),
+            ("以下是同事的\n一\n二\n三\n帶過海外團隊", &["前面還有 1 行", "一", "二", "三", "帶過海外團隊"]),
+            // Blank ones don't count.
+            ("\n零\n\n \t\n又零\n\n一\n\n二\n三\n帶過海外團隊\n四", &["前面還有 2 行", "一", "二", "三", "帶過海外團隊", "四"]),
+            // The rest of its line is no other line.
+            ("以下是同事的。帶過海外團隊。", &["以下是同事的。", "帶過海外團隊"]),
+            ("# 同事\n## 做過的事\n帶過海外團隊", &["同事", "做過的事", "帶過海外團隊"]),
+            ("# 同事\n一\n二\n三\n帶過海外團隊", &["同事", "前面還有 1 行", "一", "二", "三", "帶過海外團隊"]),
+            // One of them is among the three lines, the other one is not.
+            ("# 同事\r\n零\r\n\r\n一\r\n## 做過的事\r\n二\r\n- 帶過海外團隊\r\n三", &["同事", "前面還有 2 行", "一", "做過的事", "二", "帶過海外團隊", "三"]),
+            // The first and the last of the three.
+            ("零\n# 同事\n一\n二\n帶過海外團隊", &["前面還有 1 行", "同事", "一", "二", "帶過海外團隊"]),
+            ("# 同事\n一\n二\n## 做過的事\n帶過海外團隊", &["同事", "前面還有 1 行", "一", "二", "做過的事", "帶過海外團隊"]),
+        ] {
+            let mut st = chosen(&s, text);
+            for width in [360.0, 460.0] {
+                let shown = drawn(width, |ui| page(ui, &mut st));
+                // From behind the question to where it is from.
+                let card = shown.split_once(t(Ask::Leaving.question())).unwrap().1.split_once(FROM).unwrap().0;
+                let mut rest = card;
+                for part in order {
+                    let Some(i) = rest.find(part) else { panic!("{part} is left out, or not in its place: {text:?}\n=> {card}") };
+                    rest = &rest[i + part.len()..];
+                }
+                for name in ["同事", "做過的事", "帶過海外團隊", more] {
+                    assert_eq!(card.matches(name).count(), order.iter().filter(|o| o.contains(name)).count(), "{name}, in {text:?}\n=> {card}");
+                }
+            }
+            clean_up(st);
+        }
+        // For each of them its own, and nothing of it in the whole text.
+        let mut st = chosen(&Stand::new(&["- [1] 帶過海外團隊\n- [1] 開過新店"]), "零\n一\n二\n三\n帶過海外團隊\n四\n五\n六\n七\n開過新店");
+        let shown = drawn(360.0, |ui| page(ui, &mut st));
+        assert!(shown.contains("前面還有 1 行") && shown.contains("前面還有 6 行"), "{shown}");
+        assert_eq!(pressed(360.0, SEE_ALL, |ui| page(ui, &mut st)).matches(more).count(), 2);
+        clean_up(st);
+    }
+
+    /// Picked, and then the choices are made anew or another text was sent:
+    /// what is around it still shows, or why it can't be saved any more.
+    #[test]
+    fn what_is_picked_stays_on_the_page_with_what_is_around_it() {
+        let text = "這是同事說的：\n- 帶過海外團隊\n一\n二\n三\n我開過新店。";
+        let s = Stand::new(&["- [1] 帶過海外團隊", "- [1] 我開過新店。", "- [2] 我開過新店。"]);
+        let mut st = chosen(&s, text);
+        clicked(360.0, "the choice", |x| x.contains("帶過海外團隊"), |ui| page(ui, &mut st));
+        let cards = st.cards.clone();
+        pressed(360.0, AGAIN, |ui| page(ui, &mut st));
+        answered(&mut st);
+        for width in [360.0, 460.0] {
+            let shown = drawn(width, |ui| page(ui, &mut st));
+            // On the card and in the field.
+            assert!(shown.contains("這是同事說的") && shown.matches("帶過海外團隊").count() == 2 && shown.contains(LOOK), "{shown}");
+            assert!(shown.contains("我開過新店") && !shown.contains(WITHDRAWN), "{shown}");
+        }
+        // The text is there no more.
+        st.yours.approve(&[("Codex · b.md".into(), "我開過新店。".into())]);
+        for made in [false, true] {
+            if made {
+                pressed(360.0, if drawn(360.0, |ui| page(ui, &mut st)).contains(AGAIN) { AGAIN } else { MAKE }, |ui| page(ui, &mut st));
+                answered(&mut st);
+            }
+            for width in [360.0, 460.0] {
+                let shown = drawn(width, |ui| page(ui, &mut st));
+                assert!(["這是同事說的", FROM, LOOK].iter().all(|w| shown.contains(w)) && shown.matches("帶過海外團隊").count() == 2, "{made}: {shown}");
+                assert_eq!(shown.matches(WITHDRAWN).count(), 1, "{made}: {shown}");
+            }
+            for dark in [false, true] {
+                let seen = screen(vec2(360.0, 6000.0), dark, vec![], |ui| body(ui, "gone", |ui| page(ui, &mut st)));
+                let one = seen.iter().find(|s| s.text.text().contains(WITHDRAWN)).unwrap();
+                assert!((one.color, one.on) == warning_colors(dark) && !one.text.elided && one.clip.expand(1.0).contains_rect(one.rect), "dark: {dark}");
+            }
+            pressed(360.0, YES, |ui| page(ui, &mut st));
+            assert!(st.cards == cards && !st.unsaved, "{made}: not as it was");
+        }
+        *st.yours.field(Ask::Leaving, &[]) += "，在日本";
+        pressed(360.0, YES, |ui| page(ui, &mut st));
+        assert!(st.cards.len() == cards.len() + 1 && st.cards.last().unwrap().points == "帶過海外團隊，在日本", "{:?}", st.cards);
+        st.yours.at = Ask::Leaving;
+        let shown = drawn(360.0, |ui| page(ui, &mut st));
+        assert!(!shown.contains(WITHDRAWN) && !shown.contains("這是同事說的") && shown.contains(ONLY), "saved: {shown}");
+        clean_up(st);
+    }
+
     /// Said twice, and the other place, in another text, says whose it is: that
     /// there is one can be seen before anything is saved, and each can be
     /// looked at, with where it is from.
@@ -5452,10 +5548,35 @@ mod tests {
             // The third is the field.
             let marked: Vec<_> = looks(&seen, "帶過海外團隊").into_iter().filter(|m| m.2.contains(m.1.center())).collect();
             assert_eq!(marked.len(), 3, "{width}, out of sight: {marked:?}");
+            let high = marked[1].2.height();
+            assert!((250.0..=330.0).contains(&high), "{width}: the whole text has {high}");
             assert!(place(&seen, YES).center().y < yes.center().y + 800.0, "{width}: {:?}", place(&seen, YES));
             let seen = opened(&[SEE_ALL, CLOSE]).0;
             assert!(seen.iter().any(|s| s.text.text() == SEE_ALL) && looks(&seen, "帶過海外團隊").len() == 2, "{width}: closed again");
             assert_eq!(opened(&[SEE_ALL, YES]).1, "帶過海外團隊", "{width}: only that is saved");
+            clean_up(st);
+        }
+    }
+
+    /// Room to read, in a window as people have it: it was only 60 high once,
+    /// and that didn't show in one without an end.
+    #[test]
+    fn the_whole_text_has_room_in_every_window() {
+        let s = Stand::new(&["- [1] 帶過海外團隊"]);
+        let far = |name: &str| (0..80).map(|n| format!("{name}{n}行寫的是同事去年做過的事\n")).collect::<String>();
+        for size in [vec2(360.0, 420.0), vec2(460.0, 700.0)] {
+            let mut st = chosen(&s, &format!("{}帶過海外團隊\n{}", far("前"), far("後")));
+            pressed(size.x, SEE_ALL, |ui| page(ui, &mut st));
+            let ctx = window(false);
+            let mut high = 0.0f32;
+            // By the wheel, beside the text, so that the page moves.
+            for _ in 0..60 {
+                let wheel = vec![egui::Event::PointerMoved(egui::pos2(4.0, 200.0)), egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, -40.0), phase: egui::TouchPhase::Move, modifiers: Default::default() }];
+                let seen = screen_in(&ctx, size, false, vec![wheel, vec![], vec![], vec![]], |ui| body(ui, "room", |ui| page(ui, &mut st)));
+                // Ten lines before it are only in the whole text.
+                high = seen.iter().filter(|s| s.text.text().contains("前60行")).map(|s| s.clip.height()).fold(high, f32::max);
+            }
+            assert!((250.0..=330.0).contains(&high), "{size:?}: the whole text has {high}");
             clean_up(st);
         }
     }

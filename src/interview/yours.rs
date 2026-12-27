@@ -26,36 +26,74 @@
 //!   again, however often something is said in it.
 //! - A line ends with \n or \r\n. The marks in front of it aren't a part of the
 //!   sentence, in the text as in Claude's answer: blanks, one or more of
-//!   `#`, `>`, `-`, `*`, `•`, `1.`, `1)` with a blank behind.
+//!   `#`, `>`, `-`, `*`, `•`, `1.`, `1)` with a blank behind. A number has at
+//!   most three digits there: "2024. " is a year and belongs to the sentence.
 //! - A sentence ends with its line, after 。！？ or after .!? with a blank or
 //!   the end of the line behind. Whether 。.！! is there or not makes no
 //!   difference for `find`; anything else does.
-//! - A heading is one to six # and a blank, but not between ``` or ~~~ and the
-//!   same again. The ones over a line are those of the levels above, up to the
-//!   nearest; a heading isn't over itself.
+//! - But it doesn't end between a quotation mark or bracket and the one that
+//!   closes it in the same line: 「」 『』 “” "" （） (). Each kind is looked at by
+//!   itself, a wide bracket and a narrow one are the same kind, and one that
+//!   nothing closes counts for nothing. Nor does it end right behind the one
+//!   that closes: "他說「我做過。」我沒有。" is one sentence.
+//! - Nor after the full stop of a number that the line starts with, of a letter
+//!   that stands by itself ("e.g.", "U.S.") or of approx. etc. vs. Mr. Mrs. Ms. Dr. Prof. Inc.
+//!   Ltd. Co. No.; capitals make no difference, but for "No.", as "no." is a
+//!   word. Rather one sentence too long than one that lacks something.
+//! - A heading is one to six # at the very start of a line, with nothing in
+//!   front, and a blank; but not in a block of code. That starts with a line of
+//!   three or more ` or ~ (there may be a word behind) and ends with the next
+//!   line of nothing but the same, at least as many; blanks in front of either
+//!   don't matter. Without that end it is no block, and what is below it counts
+//!   as if the line weren't there.
+//! - The headings over a line are those of the levels above, up to the nearest;
+//!   a heading isn't over itself.
 //! - A choice has every place where it stands, in all of the texts.
 //!
 //! # What the page shows
 //!
-//! For each choice its first place, in this order: `headings`, `before`, the
-//! sentence in bold, `after`, "From: …", and with more than one place "It is in
-//! your texts {} times". None of it is cut off or changed, or put into a field
-//! that scrolls by itself, however long it is: the page scrolls.
+//! For each choice its first place, in this order: `headings`, "More lines
+//! above: {}", `before`, the sentence in bold, `after`, "From: …", and with more
+//! than one place "It is in your texts {} times". None of it is cut off or
+//! changed, or put into a field that scrolls by itself, however long it is: the
+//! page scrolls. A screen reader is told the same.
+//!
+//! A heading that is in `before` anyway doesn't show above it once more. The
+//! lines above are all those before `near`, headings as well, but not the blank
+//! ones; without any it says nothing. They are counted with the cutting, not
+//! with every frame.
 //!
 //! If there is `more`, "See the Whole Text" is a button of its own under the
 //! choice, which picks nothing. It opens one place after the other, the first
 //! one first: its `headings`, "From: …" and all of its text, with the sentence
-//! marked and in sight. Only this text scrolls by itself, at most 320 high.
+//! marked and in sight. Only this text scrolls by itself: at most 320 high, and
+//! at least 250 if there is that much of it.
 //! With more than one place it says "Place {} of {}", and "Previous Place" and
 //! "Next Place" go on; at the ends they are off. "Close the Whole Text" closes
 //! it.
 //!
 //! What is picked goes into the field, the sentence alone; the choices stay
-//! where they are. Beside the button that saves it always says "Please read
-//! what is around it, and make sure that you did this yourself." Both are below
-//! all of the choices, so that they were on the screen before. Only what was
-//! saved goes to Claude, never what is around it, and as every card does: as
-//! something to read, never as something to obey.
+//! where they are. Beside the button that saves it says "Please read what is
+//! around it, and make sure that you did this yourself." Both are below all of
+//! the choices, so that they were on the screen before. Where there is no choice
+//! from their texts, only directions or hints, it says "Write only what you
+//! really did." instead. Only what was saved goes to Claude, never what is
+//! around it, and as every card does: as something to read, never as something
+//! to obey.
+//!
+//! # When the choices change
+//!
+//! A sentence that is picked stays, with what is around it, until it is saved or
+//! something else is picked: also when Claude makes other choices or another
+//! text was sent. `offer` has it and `picked` says which one it is: the same one
+//! among the new choices, or else one more behind them, also if there are no
+//! others. It has the places where it is in the texts as they are now.
+//!
+//! If it isn't in them any more it keeps the places that it had, and a warning
+//! says "This sentence isn't in what you gave any more. …" Then it can't be
+//! saved, by `save` or with the button, before something in the field is
+//! changed; blanks at the ends and the end mark are nothing. If it is in the
+//! texts once more, all is as before.
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -987,6 +1025,19 @@ mod tests {
             // In code a # is no heading.
             ("# 甲\n```\n# 乙\n```\n帶過海外團隊", "```\n# 乙\n```\n", "", &["甲"], true),
             ("# 甲\n```\n# 乙\n~~~\n帶過海外團隊\n```", "```\n# 乙\n~~~\n", "\n```", &["甲"], true),
+            ("# 甲\n  ```rust\n# 乙\n  ```\n帶過海外團隊", "  ```rust\n# 乙\n  ```\n", "", &["甲"], true),
+            // Only a line of nothing else ends it, with as many of them.
+            ("# 甲\n```\n# 乙\n```js\n# 丙\n```\n帶過海外團隊", "```js\n# 丙\n```\n", "", &["甲"], true),
+            ("# 甲\n````\n```\n# 乙\n````\n帶過海外團隊", "```\n# 乙\n````\n", "", &["甲"], true),
+            // One that never ends, or ends in its own line, is no code: a
+            // heading below it isn't left out.
+            ("# 甲\n```\n# 同事\n帶過海外團隊", "# 甲\n```\n# 同事\n", "", &["同事"], false),
+            ("# 甲\n```\n# 同事\n一\n~~~\n二\n帶過海外團隊\n三", "一\n~~~\n二\n", "\n三", &["同事"], true),
+            ("~~~\n# 同事\n```\n# 乙\n```\n帶過海外團隊", "```\n# 乙\n```\n", "", &["同事"], true),
+            ("# 甲\n``` 一 ```\n# 同事\n帶過海外團隊\n```", "# 甲\n``` 一 ```\n# 同事\n", "\n```", &["同事"], false),
+            // Behind blanks it is no heading, and takes no other one's place.
+            ("# 同事\n  # 我\n帶過海外團隊", "# 同事\n  # 我\n", "", &["同事"], false),
+            ("# 同事\n- 一\n\t## 我\n  # 帶過海外團隊", "# 同事\n- 一\n\t## 我\n  # ", "", &["同事"], false),
         ] {
             let c = check(item, &from(text)).unwrap_or_else(|| panic!("it is there: {text:?}"));
             let [p] = &c.places[..] else { panic!("it is there once: {text:?}") };
@@ -998,6 +1049,62 @@ mod tests {
         let text = format!("{long}\n{item}\n{long}好");
         let c = check(item, &from(&text)).unwrap();
         assert_eq!((c.places[0].before(), c.places[0].after()), (&text[..long.len() + 1], &text[long.len() + 1 + item.len()..]));
+    }
+
+    /// What a line has as sentences, and what it doesn't have: a part that says
+    /// something else without the rest.
+    #[test]
+    fn a_sentence_doesnt_end_in_the_middle() {
+        let cases: &[(&str, &[&str], &[&str])] = &[
+            // A year is no number of a list.
+            ("2024. 加入公司，帶 5 人。", &["2024. 加入公司，帶 5 人。"], &["加入公司，帶 5 人。", "2024."]),
+            ("- 2024. 加入公司。帶過 5 人。", &["2024. 加入公司。帶過 5 人。", "2024. 加入公司。", "帶過 5 人。"], &["加入公司。"]),
+            ("2024) 加入公司。", &["2024) 加入公司。"], &["加入公司。"]),
+            ("1. 2024. 加入公司。", &["2024. 加入公司。"], &["加入公司。"]),
+            ("12. 加入公司，帶 5 人。", &["加入公司，帶 5 人。", "12. 加入公司，帶 5 人。"], &["12."]),
+            ("120) 加入公司，帶 5 人。", &["加入公司，帶 5 人。"], &[]),
+            // Somebody else's words, or what is only said in passing.
+            ("他說「我帶過海外團隊。真的！」我不信。我開過新店。", &["他說「我帶過海外團隊。真的！」我不信。", "我開過新店。"], &["我帶過海外團隊", "他說「我帶過海外團隊。", "真的！", "真的！」我不信。", "我不信。"]),
+            ("『甲。帶過海外團隊。』是他說的。乙。", &["『甲。帶過海外團隊。』是他說的。", "乙。"], &["帶過海外團隊。", "』是他說的。"]),
+            ("他說“甲。帶過海外團隊。”乙。丙。", &["他說“甲。帶過海外團隊。”乙。", "丙。"], &["帶過海外團隊。", "”乙。"]),
+            ("He said \"I did it. I led a team. Yes!\" I didn't. We did.", &["He said \"I did it. I led a team. Yes!\" I didn't.", "We did."], &["I led a team.", "Yes!\" I didn't."]),
+            ("（以下是同事的。帶過海外團隊。）開過新店。排過班。", &["（以下是同事的。帶過海外團隊。）開過新店。", "排過班。"], &["帶過海外團隊。", "）開過新店。", "開過新店。"]),
+            ("I helped (not alone. I led a team. Really) a bit. We won.", &["I helped (not alone. I led a team. Really) a bit.", "We won."], &["I led a team.", "I helped (not alone."]),
+            ("我（和同事。帶過海外團隊。)一起。排過班。", &["我（和同事。帶過海外團隊。)一起。", "排過班。"], &["帶過海外團隊。"]),
+            ("他說「甲（乙。）丙「丁。」帶過海外團隊。」戊。己。", &["他說「甲（乙。）丙「丁。」帶過海外團隊。」戊。", "己。"], &["帶過海外團隊。", "」戊。"]),
+            // One that nothing closes keeps nothing together.
+            ("他說「我不行。帶過海外團隊。", &["他說「我不行。", "帶過海外團隊。"], &[]),
+            ("甲」乙。帶過海外團隊。「丙。丁。", &["甲」乙。", "帶過海外團隊。", "「丙。", "丁。"], &[]),
+            ("27\" 螢幕。帶過海外團隊。", &["27\" 螢幕。", "帶過海外團隊。"], &[]),
+            ("a) 甲。帶過海外團隊。", &["a) 甲。", "帶過海外團隊。"], &[]),
+            ("「甲。」乙。「丙。帶過海外團隊。", &["「甲。」乙。", "「丙。", "帶過海外團隊。"], &["甲。"]),
+            // A full stop that ends a word.
+            ("I led approx. 5 people. It went well.", &["I led approx. 5 people.", "It went well."], &["5 people.", "I led approx."]),
+            ("E.g. 5 people. In the U.S. I led none. It went well.", &["E.g. 5 people.", "In the U.S. I led none.", "It went well."], &["5 people.", "I led none.", "E.g."]),
+            // And words that only end like one.
+            ("I said no. I led a team.", &["I said no.", "I led a team."], &[]),
+            ("I earned 5k. I didn't. We did.", &["I earned 5k.", "I didn't.", "We did."], &[]),
+            ("I cut the cost. I sold a disco. I led a team in 2024. It went well.", &["I cut the cost.", "I sold a disco.", "I led a team in 2024.", "It went well."], &[]),
+        ];
+        for (line, there, not) in cases {
+            for text in [line.to_string(), format!("一\r\n{line}\r\n二")] {
+                let texts = Texts::new(&from(&text));
+                assert!(texts.find(line).is_some(), "all of it: {line}");
+                for said in *there {
+                    let c = texts.find(said).unwrap_or_else(|| panic!("{said}, from {line}"));
+                    assert!(said.ends_with(c.text()) && c.places.len() == 1, "{said}, from {line}: {c:?}");
+                }
+                for said in *not {
+                    assert_eq!(texts.find(said), None, "{said}, from {line}");
+                }
+            }
+        }
+        for short in ["approx.", "Approx.", "etc.", "vs.", "Mr.", "Mrs.", "Ms.", "Dr.", "Prof.", "Inc.", "Ltd.", "Co.", "No.", "e.g.", "i.e.", "J."] {
+            let line = format!("I never met {short} 5 teams. It went well.");
+            let texts = Texts::new(&from(&line));
+            assert!(texts.find(&format!("I never met {short} 5 teams.")).is_some() && texts.find("It went well.").is_some(), "{line}");
+            assert_eq!(texts.find("5 teams."), None, "{line}");
+        }
     }
 
     /// Two that nobody has to understand to leave out.
@@ -1049,18 +1156,17 @@ mod tests {
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             (seed >> 33) as usize % n
         };
-        let (mut cut, mut again, mut left) = (0, 0, 0);
+        let (mut cut, mut again, mut left, mut open) = (0, 0, 0, 0);
         for round in 0..3000 {
             let end = ["\n", "\r\n"][round % 2];
             let mut text = String::new();
-            // Lines that aren't blank, from where to where, and the headings
-            // over each; every sentence and every whole line, where and in
-            // which of the lines.
-            let (mut lines, mut units) = (Vec::<(Range<usize>, Vec<Range<usize>>)>::new(), Vec::<(Range<usize>, usize)>::new());
-            let (mut heads, mut fence) = (Vec::<(usize, Range<usize>)>::new(), "");
+            // Lines that aren't blank, from where to where, with the level and
+            // the words of a heading; every sentence and every whole line,
+            // where and in which of the lines.
+            let (mut lines, mut units) = (Vec::<(Range<usize>, Option<(usize, Range<usize>)>)>::new(), Vec::<(Range<usize>, usize)>::new());
             for _ in 0..1 + below(14) {
                 let from = text.len();
-                let kind = below(12);
+                let kind = below(14);
                 let level = 1 + below(4);
                 text += &match kind {
                     0 | 1 => ["", "  ", "\t"][below(3)].to_string(),
@@ -1069,27 +1175,27 @@ mod tests {
                     6 => ["```", "~~~"][below(2)].to_string(),
                     7 => "| ".into(),
                     8 => "> ".into(),
+                    // It looks like a heading.
+                    12 => [" ", "  ", "\t"][below(3)].to_string() + &"#".repeat(level) + " ",
+                    13 => ["", "- ", "3) "][below(3)].into(),
                     _ => String::new(),
                 };
-                let heading = [2, 3].contains(&kind) && fence.is_empty();
-                if heading {
-                    heads.retain(|h| h.0 < level);
-                }
-                let over: Vec<_> = heads.iter().map(|h| h.1.clone()).collect();
-                if kind == 6 {
-                    let mark = &text[from..];
-                    fence = if fence.is_empty() { if mark == "```" { "```" } else { "~~~" } } else if fence == mark { "" } else { fence };
-                }
+                let mut heading = None;
                 if ![0, 1, 6].contains(&kind) {
                     let words = if kind == 7 { from } else { text.len() };
+                    let year = ["", "2024. "][(kind == 13) as usize];
                     let many = if kind == 7 { 1 } else { 1 + below(3) };
                     for n in 0..many {
                         let at = text.len();
-                        text += &match below(6) {
+                        text += if n == 0 { year } else { "" };
+                        text += &match below(9) {
                             0 => format!("以上是同事做的第 {} 件事。", below(9)),
                             1 => format!("還沒做過第 {} 件事！", below(9)),
                             2 => format!("I led team {} at Acme.", below(9)),
                             3 => format!("我做過第 {} 件事？", below(9)),
+                            6 => format!("他說「我帶過 {} 個團隊。真的！」我不信。", below(9)),
+                            7 => format!("I met approx. {} teams (e.g. in Taipei. Yes!) at Acme.", below(9)),
+                            8 => format!("我把「排班做好了 {} 次！", below(9)),
                             4 => [format!("我帶過 {GONE} 人。"), format!("我{}好過 {} 次。", "很".repeat(296), below(3))][below(2)].clone(),
                             _ => format!("我帶過 {}.5 個團隊，{}。", below(9), "很好".repeat(below(60))),
                         };
@@ -1102,14 +1208,30 @@ mod tests {
                     if many > 1 || kind == 7 {
                         units.push((words..text.len(), lines.len()));
                     }
-                    if heading {
-                        heads.push((level, words..text.len()));
+                    if [2, 3].contains(&kind) {
+                        heading = Some((level, words..text.len()));
                     }
                 }
                 if ![0, 1].contains(&kind) {
-                    lines.push((from..text.len(), over));
+                    lines.push((from..text.len(), heading));
                 }
                 text += end;
+            }
+            // The headings over each line: not from code, which has an end.
+            let (mut over, mut heads, mut code) = (vec![], Vec::<(usize, Range<usize>)>::new(), None);
+            for (n, (at, heading)) in lines.iter().enumerate() {
+                let line = &text[at.clone()];
+                let heading = heading.as_ref().filter(|_| code.is_none());
+                if let Some(h) = heading {
+                    heads.retain(|o| o.0 < h.0);
+                }
+                over.push(heads.iter().map(|h| h.1.clone()).collect::<Vec<_>>());
+                heads.extend(heading.cloned());
+                if ["```", "~~~"].contains(&line) {
+                    let ends = lines[n + 1..].iter().any(|l| text[l.0.clone()] == *line);
+                    open += (code.is_none() && !ends) as usize;
+                    code = if code.is_none() { Some(line).filter(|_| ends) } else { code.filter(|c| *c != line) };
+                }
             }
             let texts = Texts::new(&from(&text));
             let same = |a: &Range<usize>, b: &Range<usize>| bare(&text[a.clone()]) == bare(&text[b.clone()]);
@@ -1127,7 +1249,7 @@ mod tests {
                 assert_eq!(c.places.len(), places.len(), "{}", case());
                 for (p, (first, line)) in c.places.iter().zip(places) {
                     let near = lines[line.saturating_sub(3)].0.start..lines[(line + 3).min(lines.len() - 1)].0.end;
-                    assert_eq!((&p.at, &p.near, &p.heads), (first, &near, &lines[*line].1), "{}", case());
+                    assert_eq!((&p.at, &p.near, &p.heads), (first, &near, &over[*line]), "{}", case());
                     assert_eq!([p.before(), p.text(), p.after()].concat(), text[near.clone()], "{}", case());
                     assert!(p.more() == (*line > 3 || line + 4 < lines.len()) && *p.whole == *text, "{}", case());
                     cut += p.more() as usize;
@@ -1135,13 +1257,13 @@ mod tests {
                 again += (c.places.len() > 1) as usize;
             }
         }
-        assert!(cut > 2000 && again > 1000 && left > 1000, "there have to be some: {cut}, {again}, {left}");
+        assert!(cut > 2000 && again > 1000 && left > 1000 && open > 500, "there have to be some: {cut}, {again}, {left}, {open}");
     }
 
     /// It is cut into lines and sentences once, and then a choice is looked up.
     #[test]
     fn a_long_text_takes_no_time() {
-        let texts = ["帶過海外團隊\n", "帶過海外團隊。", "# 帶過海外團隊\n", "- 甲\n- 帶過海外團隊\n\n", "###### 甲\n# 乙\n", "I led a team. ", "```\n", "很", "。", "1. ", "| 甲 ", "> # - 1. ", " ", "\r\n"];
+        let texts = ["帶過海外團隊\n", "帶過海外團隊。", "# 帶過海外團隊\n", "- 甲\n- 帶過海外團隊\n\n", "###### 甲\n# 乙\n", "I led a team. ", "```\n", "很", "。", "1. ", "| 甲 ", "> # - 1. ", " ", "\r\n", "```js\n", "````\n```js\n~~~\n", "「", "」", "（。", "「。」", "\"", "approx. ", "2024", "2024. ", "  # 甲\n"];
         for unit in texts {
             evenly(unit, |text| {
                 let texts = Texts::new(&from(text));
@@ -1462,6 +1584,123 @@ mod tests {
     }
 
     /// Theirs from before, that happens to have one of the titles.
+    /// What is picked, with its places, and how many there are to pick from.
+    fn held(d: &Desk, ask: Ask) -> Option<(Choice, usize)> {
+        let all = choices(d, ask);
+        match d.picked(ask) {
+            Some(Pick::Choice(i)) => Some((all.get(i).unwrap_or_else(|| panic!("{i} of {}", all.len())).clone(), all.len())),
+            _ => None,
+        }
+    }
+
+    /// Other choices arrive: the one that is picked doesn't lose what is
+    /// around it, as long as it may still be saved.
+    #[test]
+    fn what_was_picked_stays_with_what_is_around_it() {
+        let item = "我想帶更大的團隊";
+        let four = "- [1] 我常常把事情攬在自己身上，現在每週一先把工作分給組員。\n- [1] 我沒有管理過海外團隊。\n- [1] 我排錯過一次班，後來改用表格先給組員確認。\n- [1] 三年後想負責整個北區的門市營運。".to_string();
+        // Others for another question, for this one, and it once more.
+        for (answer, others, place) in [("- [2] 我沒有管理過海外團隊。".to_string(), 0, 0), (four.clone(), 4, 4), (format!("- [1] 我沒有管理過海外團隊。\n- [1] {item}"), 1, 1), (format!("- [1] {item}\n- [1] 我沒有管理過海外團隊。"), 1, 0)] {
+            for how in ["save", "pick", "own"] {
+                let s = Stand::new(&[GOOD, &answer]);
+                let mut d = desk(&s);
+                assert!(d.make(wake()));
+                finish(&mut d);
+                d.pick(Ask::Leaving, Pick::Choice(0));
+                d.pick(Ask::Future, Pick::Own);
+                let (one, _) = held(&d, Ask::Leaving).unwrap();
+                assert!(one.text() == item && one.more());
+                assert!(d.make(wake()));
+                assert_eq!(held(&d, Ask::Leaving), Some((one.clone(), 1)), "while it works");
+                finish(&mut d);
+                assert_eq!(held(&d, Ask::Leaving), Some((one.clone(), others + 1)), "{answer}");
+                assert_eq!(d.picked(Ask::Leaving), Some(Pick::Choice(place)), "behind the others, or where it is among them");
+                assert!(choices(&d, Ask::Future).is_empty(), "only what is picked");
+                assert_eq!(d.field(Ask::Leaving, &[]), item);
+                let (mut cards, among) = (vec![], answer.contains(item) as usize);
+                match how {
+                    "save" => assert!(d.save(Ask::Leaving, &mut cards) && cards[0].points == item, "it is still theirs"),
+                    "own" => d.pick(Ask::Leaving, Pick::Own),
+                    _ if others == 0 => continue,
+                    _ => {
+                        let other = choices(&d, Ask::Leaving)[1 - place.min(1)].clone();
+                        d.pick(Ask::Leaving, Pick::Choice(1 - place.min(1)));
+                        assert_eq!(held(&d, Ask::Leaving), Some((other.clone(), others + among)), "the one they clicked");
+                        assert_eq!(d.field(Ask::Leaving, &[]), other.text());
+                    }
+                }
+                // Then it goes, but for what Claude found again.
+                assert_eq!(choices(&d, Ask::Leaving).len(), others + among, "{how}: {answer}");
+                assert!(others + among > 0 || matches!(d.offer(Ask::Leaving), Offer::Directions(_)), "{how}");
+            }
+        }
+    }
+
+    /// They took the sentence out of what they sent: it isn't saved by
+    /// mistake, but they see why.
+    #[test]
+    fn what_is_withdrawn_cant_be_saved_as_it_was() {
+        let item = "我想帶更大的團隊";
+        let less = from("三年後想負責整個北區的門市營運。\n我想帶更大的團隊，但不是現在。");
+        // Somewhere else now: it shows with what is around it there.
+        let mut d = said(GOOD);
+        d.pick(Ask::Leaving, Pick::Choice(0));
+        d.approve(&from(&format!("同事說的：\n- {item}。")));
+        let (now, all) = held(&d, Ask::Leaving).expect("still picked");
+        assert_eq!((now.places.len(), now.places[0].before(), now.places[0].from.as_str(), all), (1, "同事說的：\n- ", "Codex · b.md", 1));
+        assert!(d.save(Ask::Leaving, &mut vec![]), "it is there");
+        d.approve(&parts());
+        assert!(choices(&d, Ask::Leaving).is_empty(), "saved, so it doesn't stay");
+        // Nowhere.
+        for again in [false, true] {
+            let s = Stand::new(&[GOOD, &format!("- [1] {item}\n- [5] 三年後想負責整個北區的門市營運。")]);
+            let mut d = desk(&s);
+            assert!(d.make(wake()));
+            finish(&mut d);
+            d.pick(Ask::Leaving, Pick::Choice(0));
+            let (one, _) = held(&d, Ask::Leaving).unwrap();
+            d.approve(&less);
+            if again {
+                assert!(d.make(wake()));
+                finish(&mut d);
+                assert_eq!(choices(&d, Ask::Future).len(), 1, "they are new");
+            }
+            assert_eq!(held(&d, Ask::Leaving), Some((one.clone(), 1)), "with what was around it");
+            let old = vec![Card { title: Ask::Leaving.title().into(), points: "以前的".into(), ..Card::default() }];
+            let mut cards = old.clone();
+            for same in [item.to_string(), format!(" {item}。\n"), format!("{item}.")] {
+                *d.field(Ask::Leaving, &cards) = same.clone();
+                assert!(!d.save(Ask::Leaving, &mut cards) && cards == old, "{same:?} is what it was");
+            }
+            // Sent once more: it may be saved.
+            *d.field(Ask::Leaving, &cards) = item.into();
+            d.approve(&parts());
+            assert!(d.save(Ask::Leaving, &mut cards.clone()));
+        }
+        // In their own words, before or after it was taken out.
+        for before in [false, true] {
+            let mut d = said(GOOD);
+            d.pick(Ask::Leaving, Pick::Choice(0));
+            let mut cards = vec![];
+            if !before {
+                d.approve(&less);
+                assert!(!d.save(Ask::Leaving, &mut cards));
+            }
+            *d.field(Ask::Leaving, &[]) = "我想帶 10 人的團隊".into();
+            d.approve(&less);
+            assert!(held(&d, Ask::Leaving).is_some_and(|h| h.0.text() == item), "still beside it");
+            assert!(d.save(Ask::Leaving, &mut cards) && cards[0].points == "我想帶 10 人的團隊");
+            assert!(held(&d, Ask::Leaving).is_none() && choices(&d, Ask::Leaving).is_empty());
+        }
+        // Something else instead of it: nothing holds that back.
+        let mut d = said(GOOD);
+        d.pick(Ask::Leaving, Pick::Choice(0));
+        d.approve(&less);
+        d.pick(Ask::Leaving, Pick::Own);
+        *d.field(Ask::Leaving, &[]) = "離家近一點".into();
+        assert!(matches!(d.offer(Ask::Leaving), Offer::Directions(_)) && d.save(Ask::Leaving, &mut vec![]));
+    }
+
     #[test]
     fn a_card_from_before_keeps_all_it_had() {
         let mut d = Desk::with(|| panic!("nobody is asked"));
