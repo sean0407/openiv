@@ -855,7 +855,7 @@ const ZH: &[(&str, &str)] = &[
     ("Claude is making choices…", "Claude 正在整理選項…"),
     ("Next", "下一題"),
     ("There are no new choices: {}", "沒有新的選項：{}"),
-    ("It found nothing in your text that answers these questions.", "在你的資料裡找不到能回答這些題目的句子。"),
+    ("It found nothing in your text that answers these questions. You can put it into a list, one thing to a line, and paste it again, or write the answers yourself.", "在你的資料裡找不到能回答這些題目的句子。可以把內容整理成條列，一行一件事，再貼一次；也可以自己寫。"),
     ("To pick from sentences of your own, use “From an AI's Memory…” below first. OpenIV forgets what you sent when it quits: after that, import it again.", "想從自己說過的話裡挑選，請先用下方的「導入 AI 記憶…」。你送出的內容不會存檔，重開 OpenIV 後要重新導入。"),
     ("All six are filled in", "6 題都填好了"),
     ("Open to Change", "展開修改"),

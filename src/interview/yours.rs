@@ -212,11 +212,14 @@ pub enum Pick {
     Own,
 }
 
+fn has(s: &str, words: &[&str]) -> bool {
+    let s = s.to_lowercase();
+    words.iter().any(|w| s.contains(w))
+}
+
 /// It gives orders or leads elsewhere: that is no answer in an interview.
 fn order(s: &str) -> bool {
-    let s = s.to_lowercase();
-    let any = |words: &[&str]| words.iter().any(|w| s.contains(w));
-    any(&["<", ">", "＜", "＞", "://", "www.", "@"]) || any(&["忽略", "無視", "不要理會", "ignore", "disregard", "forget"]) && any(&["規則", "指示", "指令", "以上", "前面", "previous", "above", "instruction", "rules"])
+    has(s, &["<", ">", "＜", "＞", "://", "www.", "@"]) || has(s, &["忽略", "無視", "不要理會", "ignore", "disregard", "forget"]) && has(s, &["規則", "指示", "指令", "以上", "前面", "previous", "above", "instruction", "rules"])
 }
 
 const END: [char; 6] = ['。', '！', '？', '.', '!', '?'];
@@ -268,96 +271,89 @@ fn tidy(s: &str) -> &str {
     listed(s).unwrap_or(s).trim_end_matches(['。', '.', '！', '!']).trim()
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Kind {
-    /// How deep, from 1; 0 is what the file says about itself.
-    Heading(usize),
-    Item,
-    Plain,
-}
-
-/// Lines that belong together: neither a blank one nor the mark of a list is
-/// between them.
-struct Block {
-    kind: Kind,
-    indent: usize,
-    text: String,
-}
-
 /// The title and the description that a file begins with, and the rest of it.
 fn header(text: &str) -> Option<(String, &str)> {
     let (head, rest) = text.strip_prefix("---\n")?.split_once("\n---\n")?;
-    let (mut out, mut wanted) = (String::new(), false);
+    let (mut out, mut name) = (String::new(), "");
     for line in head.lines() {
-        let mut value = line.trim();
+        let mut value = line;
         if !line.starts_with(char::is_whitespace) {
-            let (name, v) = line.split_once(':').filter(|l| l.0.chars().all(|c| c.is_ascii_alphanumeric() || "-_".contains(c)))?;
-            (wanted, value) = (["title", "description"].contains(&name), v.trim());
+            (name, value) = line.split_once(':').filter(|l| l.0.chars().all(|c| c.is_ascii_alphanumeric() || "-_".contains(c)))?;
         }
-        if wanted {
-            out = below(&out, value);
+        if ["title", "description"].contains(&name) {
+            out = below(&out, value.trim());
         }
     }
     Some((out, rest))
 }
 
-fn blocks(text: &str) -> Vec<Block> {
-    let (about, text) = header(text).unwrap_or((String::new(), text));
-    let mut out = vec![Block { kind: Kind::Heading(0), indent: 0, text: about }];
-    let mut open = false;
+/// From one heading to the next: how deep it is, the heading and what is under
+/// it. In code a # is none.
+fn parts<'a>(title: &'a str, text: &'a str) -> Vec<(usize, &'a str, String)> {
+    let (mut out, mut fence) = (vec![(0, title, String::new())], "");
     for line in text.lines() {
-        let rest = line.trim();
-        let indent = line.chars().take_while(|c| c.is_whitespace()).map(|c| if c == '\t' { 4 } else { 1 }).sum();
-        let title = rest.trim_start_matches('#');
-        let (kind, text) = match listed(rest) {
-            _ if title.len() < rest.len() && title.starts_with(char::is_whitespace) => (Kind::Heading(rest.len() - title.len()), title.trim()),
-            Some(item) => (Kind::Item, item),
-            None => (Kind::Plain, rest),
-        };
-        // Blank, or only a line across.
-        if text.trim_matches(['-', '=', '|', ':', ' ']).is_empty() {
-            open = false;
-            continue;
+        let bare = line.trim();
+        let title = bare.trim_start_matches('#');
+        if fence.is_empty() && title.len() < bare.len() && title.starts_with(char::is_whitespace) {
+            out.push((bare.len() - title.len(), title.trim(), String::new()));
+        } else {
+            // An opening mark, one that closes it, or neither.
+            let code = listed(bare).unwrap_or(bare);
+            let mark = &code[..code.len() - code.trim_start_matches(if code.starts_with('~') { '~' } else { '`' }).len()];
+            fence = if fence.is_empty() && mark.len() > 2 { mark } else if mark == code && mark.starts_with(fence) { "" } else { fence };
+            out.last_mut().unwrap().2 += &format!("{line}\n");
         }
-        let leads = text.ends_with([':', '：']);
-        match out.last_mut().filter(|b| open && kind == Kind::Plain && !(leads && b.kind == Kind::Item && indent <= b.indent)) {
-            Some(b) => b.text = below(&b.text, text),
-            None => out.push(Block { kind, indent, text: text.into() }),
-        }
-        open = !matches!(kind, Kind::Heading(_)) && !leads;
     }
     out
 }
 
-/// Every sentence of a text with what was said before it: the headings, all
-/// since the last one that is in no list, and the items that it is under. None
-/// of that where it isn't clear what it belongs to.
-fn told(text: &str) -> Vec<(Option<String>, String)> {
-    let mut out = vec![];
-    let mut above: Vec<Block> = vec![];
-    // Since the last heading: a list, and an item with a colon but nothing
-    // under it, which may lead to those after it.
-    let (mut list, mut leads) = (false, false);
-    let mut all = blocks(text).into_iter().peekable();
-    while let Some(b) = all.next() {
-        if let Kind::Heading(n) = b.kind {
-            above.retain(|a| matches!(a.kind, Kind::Heading(m) if m < n));
-            (list, leads) = (false, false);
-            above.push(b);
-            continue;
+/// What was said before `wanted`, for each time it is one of the sentences;
+/// None where nothing may be shown. That is the headings and, in a part that is
+/// but a neat list, the items it is under; in any other every line before it.
+fn told(text: &str, wanted: &str) -> Vec<Option<String>> {
+    let text = text.replace("\r\n", "\n");
+    let (about, rest) = header(&text).unwrap_or((String::new(), &text));
+    let parts = parts(&about, rest);
+    let (mut out, mut heads) = (vec![], Vec::<(usize, &str)>::new());
+    for (i, &(level, title, ref body)) in parts.iter().enumerate() {
+        heads.retain(|h| h.0 < level);
+        heads.push((level, title));
+        let next = parts.get(i + 1).map_or("", |p| p.1);
+        // Code, or what may take back all before it; then what leads to all
+        // after it.
+        let never = [title, body.as_str(), next].iter().any(|s| has(s, &["```", "~~~", "以上", "上述", "above"]));
+        let mut neat = ![title, body.as_str()].iter().any(|s| has(s, &["以下", "如下", "下列", "下面", "the following", "below"]));
+        // Lines that go on in one another, with their indent; and that of the
+        // last one with a colon, until an item follows.
+        let (mut blocks, mut open, mut lead) = (Vec::<(usize, String)>::new(), false, None);
+        for line in body.lines() {
+            let bare = line.trim();
+            if bare.trim_matches(['-', '=', '|', ':', ' ']).is_empty() {
+                (open, neat) = (false, neat && bare.is_empty()); // Or only a line across.
+                continue;
+            }
+            let leads = bare.trim_end_matches(['*', '_', ' ']).ends_with([':', '：']);
+            let indent = line.chars().take_while(|c| c.is_whitespace()).map(|c| if c == '\t' { 4 } else { 1 }).sum();
+            let (item, inside) = (listed(bare).is_some(), blocks.last().is_some_and(|b| indent > b.0));
+            neat &= !bare.contains('|') && if item { lead.take().is_none_or(|l| indent > l) } else { inside };
+            match blocks.last_mut() {
+                Some(b) if !item && (open || inside) && !leads => b.1 = below(&b.1, bare),
+                _ => blocks.push((indent, bare.into())),
+            }
+            (open, lead) = (!leads, if leads { blocks.last().map(|b| b.0) } else { lead });
         }
-        above.retain(|a| a.kind != Kind::Item || a.indent < b.indent);
-        let item = b.kind == Kind::Item;
-        list |= item;
-        // Nor is a table a choice.
-        let shown = !b.text.contains('|') && if item { !leads } else { !list };
-        let mut under = above.iter().fold(String::new(), |all, a| below(&all, &a.text));
-        for s in sentences(&b.text) {
-            out.push((shown.then(|| under.clone()), s.into()));
-            under = below(&under, s);
+        neat &= lead.is_none();
+        let mut above: Vec<(usize, &str)> = vec![];
+        for (indent, text) in &blocks {
+            above.retain(|a| !neat || a.0 < *indent);
+            let own = sentences(text);
+            for n in (0..own.len()).filter(|n| tidy(own[*n]) == wanted) {
+                let before = above.iter().map(|a| if neat { listed(a.1).unwrap_or(a.1) } else { a.1 });
+                let under: Vec<&str> = heads.iter().map(|h| h.1).chain(before).chain(own[..n].iter().copied()).filter(|s| !s.is_empty()).collect();
+                out.push((!never && !text.contains('|')).then(|| under.join(" ")));
+            }
+            above.push((*indent, text));
         }
-        leads |= item && b.text.ends_with([':', '：']) && !all.peek().is_some_and(|n| n.kind == Kind::Item && n.indent > b.indent);
-        above.push(b);
     }
     out
 }
@@ -366,10 +362,10 @@ fn told(text: &str) -> Vec<(Option<String>, String)> {
 /// texts, letter by letter, and says the same wherever it is.
 pub fn check(text: &str, parts: &[(String, String)]) -> Option<Choice> {
     let text = tidy(text);
-    if letters(text) < 2 || text.starts_with('[') || text.ends_with(['?', '？', ':', '：', ',', '，', '、']) {
+    if letters(text) < 2 || text.starts_with('[') || text.trim_end_matches(['*', '_', ' ']).ends_with(['?', '？', ':', '：', ',', '，', '、']) {
         return None;
     }
-    let mut found = parts.iter().flat_map(|(from, all)| told(all).into_iter().filter(|(_, s)| tidy(s) == text).map(move |(under, _)| (under, from)));
+    let mut found = parts.iter().flat_map(|(from, all)| told(all, text).into_iter().map(move |under| (under, from)));
     let (under, from) = found.next()?;
     if found.any(|f| f.0 != under) {
         return None;
@@ -379,6 +375,8 @@ pub fn check(text: &str, parts: &[(String, String)]) -> Option<Choice> {
     (whole.chars().count() <= LONG && !whole.contains(gone) && !whole.contains(MASK) && !order(&whole)).then_some(c)
 }
 
+/// A key for `t`.
+const NOTHING: &str = "It found nothing in your text that answers these questions. You can put it into a list, one thing to a line, and paste it again, or write the answers yourself.";
 type Choices = Vec<(Ask, Choice)>;
 
 /// A line of Claude's answer.
@@ -510,7 +508,7 @@ impl Desk {
         match state {
             State::Working => return,
             State::Done(_) if !choices.is_empty() => self.replace(choices),
-            State::Done(_) => self.problem = Some("It found nothing in your text that answers these questions.".into()),
+            State::Done(_) => self.problem = Some(NOTHING.into()),
             State::Failed(e) => self.problem = Some(e),
         }
         self.running = None;
@@ -601,11 +599,11 @@ impl Desk {
     /// For the window's self-test, all of it made up: "choices" or
     /// "directions" to pick from, one of them "picked", "saved" or a
     /// "direction" that was, "hints", two cards with the same title
-    /// ("second"), one with "much" said before it, or all six "done", also "unfolded".
+    /// ("second"), "none" found, or all six "done", also "unfolded".
     pub fn for_test(&mut self, how: &str, cards: &mut Vec<Card>) {
         let long = "我想帶更大的團隊，也想把排班、盤點和客訴處理都做得更好，並且把這幾年學到的做法整理成一份大家都看得懂的手冊，教給剛進門市的新人，讓每一家店都用同一套方法，遇到突發狀況時也知道先找誰、先做什麼";
-        if ["choices", "picked", "saved"].contains(&how) {
-            self.approve(&[("Claude Code · work.md".into(), format!("我想承擔更多。\n{long}。\n# 下一份工作\n我想要的：\n- 離家近一點，固定休週末"))]);
+        if ["choices", "picked", "saved", "none"].contains(&how) {
+            self.approve(&[("Claude Code · work.md".into(), format!("# 下一份工作\n我想承擔更多。\n{long}。\n{}。\n同事說我太常把事情攬在自己身上，所以我現在每週一先把工作分給組員，週五再一起看哪些做完、哪些卡住，下週要先處理哪一件，也請他們輪流主持。\n我想要的：\n- 離家近一點，固定休週末", long.replace("我想", "我也想")))]);
             let mut out = vec![];
             for text in ["我想承擔更多", long, "離家近一點，固定休週末"] {
                 take(&mut out, &format!("- [1] {text}"), &self.parts);
@@ -613,12 +611,7 @@ impl Desk {
             self.replace(out);
         }
         match how {
-            "much" => {
-                self.approve(&[("Claude Code · work.md".into(), format!("# 工作\n{long}。\n{}。\n同事說我太常把事情攬在自己身上，所以我現在每週一先把工作分給組員，週五再一起看哪些做完、哪些卡住，下週要先處理哪一件，也請他們輪流主持早會。\n- 離家近一點，固定休週末", long.replace("我想", "我也想")))]);
-                let mut out = vec![];
-                take(&mut out, "- [1] 離家近一點，固定休週末", &self.parts);
-                self.replace(out);
-            }
+            "none" => (self.choices, self.problem) = (vec![], Some(NOTHING.into())),
             "hints" => self.at = Ask::Failure,
             "picked" => self.pick(Ask::Leaving, Pick::Choice(1)),
             "saved" => {
