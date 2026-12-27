@@ -637,7 +637,7 @@ fn parts(points: &str) -> Vec<(usize, usize)> {
     let (mut out, mut from, mut long) = (vec![], 0, (0, false));
     for (i, c) in points.char_indices() {
         let next = i + c.len_utf8();
-        let stop = "\n，。；！？;／".contains(c) || (",.!?".contains(c) && !points[next..].starts_with(|c: char| c.is_ascii_digit()));
+        let stop = "\n，。；！？;".contains(c) || (",.!?".contains(c) && !points[next..].starts_with(|c: char| c.is_ascii_digit()));
         long = longer(long, c);
         if stop || long.0 > QUOTE {
             out.push((from, i));
@@ -759,59 +759,21 @@ fn beginning(card: &Card) -> &str {
     &line[..end.map_or(line.len(), |(i, _)| i)]
 }
 
-/// What to show of a text that is too long for a line; places are bytes in it.
-#[derive(Debug, Default)]
-pub struct Near {
-    /// Where to begin, the first the best, so that what matters shows: the
-    /// part with the most of the sentence's numbers, or else of its words.
-    pub starts: Vec<usize>,
-    /// Where that ends, and how far it has to show.
-    pub end: usize,
-    pub least: usize,
-    /// What limits it, before that: the words, and the most and the least to
-    /// show with them.
-    pub limits: Vec<(usize, usize, usize)>,
-}
-
-pub fn near(s: &str, text: &str) -> Near {
-    let (parts, common) = (parts(text), common(s));
+/// Which of these lines of a card `s` is about: the one with the most of its
+/// numbers, or else of its words.
+pub fn near(s: &str, lines: &[&str]) -> usize {
+    let common = common(s);
     let mut said: Vec<_> = numbers(&shares(s)).into_iter().filter(tells).collect();
     said.dedup();
-    let rank = |a: usize, b: usize| {
-        let known = numbers(&shares(&text[a..b]));
+    let rank = |i: usize| {
+        let known = numbers(&shares(lines[i]));
         let shared: Vec<_> = said.iter().filter(|n| known.iter().any(|k| same(n, k))).collect();
         // "1.2%" and "14" say more than "三季".
         let exact = shared.iter().filter(|(n, unit)| *unit == Unit::Measure('%') || n.len() > 1).count();
-        let place = if shared.is_empty() { -(a as i64) } else { a as i64 };
-        (exact, shared.iter().filter(|(_, unit)| *unit != Unit::Plain).count(), shared.len(), common(&text[a..b]).values().sum::<usize>(), place)
+        let place = if shared.is_empty() { -(i as i64) } else { i as i64 };
+        (exact, shared.iter().filter(|(_, unit)| *unit != Unit::Plain).count(), shared.len(), common(lines[i]).values().sum::<usize>(), place)
     };
-    let Some(&(from, to)) = parts.iter().max_by_key(|(a, b)| rank(*a, *b)) else { return Near::default() };
-    let part = &text[from..to];
-    let word = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | ',' | '%');
-    // Each of them in digits, with its "%" or " 萬元".
-    let digits = part.char_indices().filter(|(i, c)| c.is_ascii_digit() && !part[..*i].ends_with(word)).map(|(i, _)| i);
-    let found: Vec<usize> = digits.filter(|i| numbers(&part[*i..]).first().is_some_and(|k| said.iter().any(|n| same(n, k)))).collect();
-    let ends = |i: usize| {
-        let b = i + part[i..].find(|c| !word(c)).unwrap_or(part.len() - i);
-        if part[..b].ends_with('%') { b } else { b + part[b..].char_indices().nth(3).map_or(part.len() - b, |(n, _)| n) }
-    };
-    let (begin, end) = found.first().zip(found.last()).map_or((from, to), |(a, b)| (from + a, from + ends(*b)));
-    let line = text[..begin].rfind('／').map_or(0, |i| i + '／'.len_utf8());
-    let some = |i: usize, n: usize| text[i..].char_indices().nth(n).map_or(text.len(), |(n, _)| i + n);
-    let least = if found.is_empty() { some(begin, 8).min(end) } else { end };
-    let small = text.to_ascii_lowercase();
-    let mut limits: Vec<_> = LIMITS.iter().flat_map(|w| small[line..begin].match_indices(w).map(|(i, w)| (line + i, line + i + w.len()))).map(|(a, b)| {
-        // All of "don't".
-        let a = if text[a..].starts_with(' ') { a + 1 } else { text[..a].rfind(|c: char| !c.is_ascii_alphabetic()).map_or(0, |i| i + text[i..].chars().next().map_or(1, char::len_utf8)) };
-        let most = parts.iter().map(|p| p.1).find(|e| *e >= b).unwrap_or(b);
-        (a, most, some(b, 4).min(most))
-    }).collect();
-    limits.sort();
-    let mut starts: Vec<usize> = parts.iter().map(|p| p.0).filter(|a| *a <= begin).collect();
-    // Not in the middle of a word.
-    let last = starts.last().copied().unwrap_or(0);
-    starts.extend(text[last..].char_indices().map(|(i, _)| last + i).filter(|i| (last + 1..=begin).contains(i) && !text[..*i].ends_with(word)));
-    Near { starts, end, least, limits }
+    (0..lines.len()).max_by_key(|i| rank(*i)).unwrap_or(0)
 }
 
 /// Names who they are in a way the card doesn't.
@@ -1742,14 +1704,6 @@ mod tests {
         let mut r = Reading::default();
         r.add("- [1] 我帶 12 個人重排動線\n", &[Card { title: "12 人小組".into(), points: "重排倉庫動線".into(), ..Card::default() }]);
         assert_eq!(r.answer.quotes.iter().map(|q| (q.text.as_str(), q.missing)).collect::<Vec<_>>(), [("重排倉庫動線", false), ("12 人小組", false)]);
-    }
-
-    #[test]
-    fn what_limits_a_line_is_known() {
-        for (said, text, limit) in [("我讓退貨率降到 3%", "不是我主導的專案，退貨率降到 3%", "不是"), ("我讓退貨率降到 3%", "每週開會／協助主管把退貨率降到 3%", "協助"), ("達成率 80%", "旺季的達成率還沒有達到 80%", "沒有")] {
-            let n = near(said, text);
-            assert!(n.limits.iter().any(|l| text[l.0..].starts_with(limit)) && text[..n.end].ends_with('%'), "{text}: {n:?}");
-        }
     }
 
     #[test]
