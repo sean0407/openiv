@@ -1967,11 +1967,9 @@ mod tests {
 
     #[test]
     fn a_long_text_takes_no_time() {
-        let at = std::time::Instant::now();
-        for t in ["負責 password 與 token 用量 Ab12cd34 | x, y https://example.com/a?b=c\n    key: value1234\n", "://a:", "密碼 ", "password,", "sshpass ", "-----BEGIN PRIVATE KEY"] {
-            take_out(&t.repeat(30_000 / t.chars().count()));
+        for unit in ["負責 password 與 token 用量 Ab12cd34 | x, y https://example.com/a?b=c\n    key: value1234\n", "://a:", "密碼 ", "password,", "sshpass ", "-----BEGIN PRIVATE KEY"] {
+            crate::interview::work::evenly(unit, |text| drop(take_out(text)));
         }
-        assert!(at.elapsed() < std::time::Duration::from_secs(20), "{:?}", at.elapsed());
     }
 
     #[test]

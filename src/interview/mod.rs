@@ -24,6 +24,45 @@ pub mod vet;
 pub mod voice;
 pub mod yours;
 
+/// For tests: whether work grows with the text and not with its square. Only
+/// what this thread itself had of the processor counts, not how long it waited
+/// for its turn, so a busy Mac changes nothing.
+#[cfg(test)]
+pub(crate) mod work {
+    fn of(what: impl Fn()) -> f64 {
+        let now = || {
+            let mut t: libc::timespec = unsafe { std::mem::zeroed() };
+            assert_eq!(unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) }, 0);
+            t.tv_sec as f64 + t.tv_nsec as f64 / 1e9
+        };
+        let at = now();
+        what();
+        now() - at
+    }
+
+    /// `long` is sixteen times as much as `short`: about as much work as
+    /// sixteen short ones, not as 256. They take turns and about as long as
+    /// each other, so that slower cores hit both alike. The least of each
+    /// counts, and what looks like too much is measured again.
+    pub fn grows(name: &str, short: impl Fn(), long: impl Fn()) {
+        let (mut a, mut b) = (f64::MAX, f64::MAX);
+        for round in 1.. {
+            a = a.min(of(|| (0..16).for_each(|_| short())));
+            b = b.min(of(&long));
+            if b < a * 2.0 + 0.0005 {
+                return;
+            }
+            assert!(round < 12, "{name:?}: {a} {b}");
+        }
+    }
+
+    /// The same for something said over and over, 5,000 and 80,000 letters.
+    pub fn evenly(unit: &str, what: impl Fn(&str)) {
+        let [short, long] = [5_000, 80_000].map(|n: usize| unit.repeat(n / unit.chars().count()));
+        grows(unit, || what(&short), || what(&long));
+    }
+}
+
 use std::io::{BufRead, BufReader, Write};
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;

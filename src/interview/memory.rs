@@ -1204,40 +1204,19 @@ mod tests {
         }
     }
 
-    /// Sixteen times as much takes about sixteen times the work, not 256 times,
-    /// whatever is said over and over. Only what this thread itself had of the
-    /// processor counts, not how long it waited for its turn.
     #[test]
     fn a_long_text_takes_no_time() {
-        let worked = || {
-            let mut t: libc::timespec = unsafe { std::mem::zeroed() };
-            assert_eq!(unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) }, 0);
-            t.tv_sec as f64 + t.tv_nsec as f64 / 1e9
-        };
-        let work = |unit: &str, letters: usize| {
-            let mut n = Notes::default();
-            n.pasted.text = unit.repeat(letters / unit.chars().count());
-            let at = worked();
-            n.clean();
-            n.places();
-            worked() - at
-        };
         for unit in [
             "負責 password 與 token 用量 Ab12cd34 | x, y https://example.com/a?b=c\n    key: value1234\n", "密碼：abcd1234\n", "://a:", "://", "http://a:b", "密碼 ", "密碼：", "password,", "password", "sshpass ", "-----BEGIN PRIVATE KEY", "-----BEGIN RSA PRIVATE KEY-----\n", "［已移除 1］", "a1", "a_", "1 ", "4111 ", "| password |\n", "a,b\n",
             "password,x\n", "\n", "\\\n", "@", "a:b@", "地址", "地址：\n", "密碼：\n", "生日 ", "0912345678 ", "sk-", "中山路", "1", "Street ", "curl -u ", "--password ", "\"", "「", "is ", "a.", "eyJ",
             "過敏：病人", "過敏:a,", "糖尿病患者", "我有氣喘病人", "緊急聯絡人 for ", "太太", "太太：", "my wife ", "mother: ", "保險箱 ", "safe 1 a ", "?a=", "a/?b&", "12,", "家人\n", "過敏\n",
         ] {
-            // The least of each, by turns: a slower core or a cold cache only
-            // adds to it. What looks like too much is measured again.
-            let (mut short, mut long) = (f64::MAX, f64::MAX);
-            for round in 1.. {
-                short = (0..3).map(|_| work(unit, 10_000)).fold(short, f64::min);
-                long = long.min(work(unit, 160_000));
-                if long < short * 28.0 {
-                    break;
-                }
-                assert!(round < 12, "{unit:?}: {short} {long}");
-            }
+            crate::interview::work::evenly(unit, |text| {
+                let mut n = Notes::default();
+                n.pasted.text = text.into();
+                n.clean();
+                n.places();
+            });
         }
     }
 

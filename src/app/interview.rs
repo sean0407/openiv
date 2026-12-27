@@ -1812,7 +1812,7 @@ fn only_you(ui: &mut Ui, st: &mut State) -> bool {
         match st.yours.offer(ask) {
             Offer::Choices(all) => {
                 for (i, c) in all.iter().enumerate() {
-                    choose(ui, Pick::Choice(i), &c.text, &c.under, &c.from);
+                    choose(ui, Pick::Choice(i), c.text(), "", &c.from);
                 }
             }
             Offer::Directions(all) => {
@@ -3653,7 +3653,12 @@ mod tests {
     }
 
     /// The same after a click on this text, if any.
-    fn pressed(width: f32, press: &str, mut add: impl FnMut(&mut Ui)) -> String {
+    fn pressed(width: f32, press: &str, add: impl FnMut(&mut Ui)) -> String {
+        clicked(width, press, |text| text == press, add)
+    }
+
+    /// The same after a click on the first text that is the one.
+    fn clicked(width: f32, press: &str, is: impl Fn(&str) -> bool, mut add: impl FnMut(&mut Ui)) -> String {
         crate::i18n::CHINESE_HERE.set(true);
         let ctx = egui::Context::default();
         theme::install_fonts(&ctx);
@@ -3662,7 +3667,7 @@ mod tests {
         for n in 0..9 {
             let mut events = vec![];
             if let (3..=5, false) = (n, press.is_empty()) {
-                let pos = found.iter().find(|(_, g): &&(egui::Rect, Arc<egui::Galley>)| g.text() == press).unwrap_or_else(|| panic!("no {press}")).0.center();
+                let pos = found.iter().find(|(_, g): &&(egui::Rect, Arc<egui::Galley>)| is(g.text())).unwrap_or_else(|| panic!("no {press}")).0.center();
                 events.push(if n == 3 { egui::Event::PointerMoved(pos) } else { egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: n == 4, modifiers: Default::default() } });
             }
             let input = egui::RawInput { screen_rect: Some(screen), time: Some(n as f64 * 0.3), events, ..Default::default() };
@@ -3674,7 +3679,9 @@ mod tests {
         for (rect, g) in found.iter().filter(|(_, g)| !g.text().is_empty()) {
             let text = g.text();
             assert!(rect.left() >= 0.0 && rect.right() <= width - 16.0 + 1.0, "sticks out at {rect:?}: {text}");
-            assert!(g.rows.len() < 3 || text.chars().count() / g.rows.len() >= 8, "squeezed into {} rows: {text}", g.rows.len());
+            // The lines that it has itself aside.
+            let rows = g.rows.len() - text.matches('\n').count();
+            assert!(rows < 3 || text.chars().count() / rows >= 8, "squeezed into {rows} rows: {text}");
         }
         found.iter().map(|(_, g)| g.text().to_string() + "\n").collect()
     }
@@ -4769,6 +4776,9 @@ mod tests {
     const FROM: &str = "來源：Claude Code · a.md";
     const MINE: &str = "- 我想帶更大的團隊\n\n# 工作\n我在門市帶過 25 人的團隊，想帶更大的團隊。\n三年後想負責整個北區的門市營運。\n我想離家近一點，也想固定休週末。";
     const ANSWER: &str = "- [1] 我想帶更大的團隊\n- [1] 我想離家近一點，也想固定休週末。\n- [5] 三年後想負責整個北區的門市營運。";
+    const LOOK: &str = "請看前後文，確認是你自己做過的事";
+    const SEE_ALL: &str = "看完整原文";
+    const CLOSE: &str = "收起完整原文";
     /// All six in one line, the button that opens it, and the one that closes it.
     const DONE: &str = "6 題都填好了";
     const OPEN_UP: &str = "展開修改";
@@ -4819,15 +4829,25 @@ mod tests {
         on: Color32,
     }
 
-    /// Draws a page in a window of its own, a frame for each of the events.
-    fn screen(size: egui::Vec2, dark: bool, events: Vec<Vec<egui::Event>>, mut add: impl FnMut(&mut Ui)) -> Vec<OnScreen> {
+    fn window(dark: bool) -> egui::Context {
         crate::i18n::CHINESE_HERE.set(true);
         let ctx = egui::Context::default();
         theme::apply(&ctx);
         ctx.options_mut(|o| o.theme_preference = if dark { egui::ThemePreference::Dark } else { egui::ThemePreference::Light });
+        ctx
+    }
+
+    /// Draws a page in a window of its own, a frame for each of the events.
+    fn screen(size: egui::Vec2, dark: bool, events: Vec<Vec<egui::Event>>, add: impl FnMut(&mut Ui)) -> Vec<OnScreen> {
+        screen_in(&window(dark), size, dark, events, add)
+    }
+
+    /// The same in a window that may have been there before.
+    fn screen_in(ctx: &egui::Context, size: egui::Vec2, dark: bool, events: Vec<Vec<egui::Event>>, mut add: impl FnMut(&mut Ui)) -> Vec<OnScreen> {
+        let start = ctx.input(|i| i.time) + 0.3;
         let mut out = vec![];
         for (n, events) in vec![vec![]; 3].into_iter().chain(events).chain(vec![vec![]; 2]).enumerate() {
-            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)), time: Some(n as f64 * 0.3), events, focused: true, ..Default::default() };
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)), time: Some(start + n as f64 * 0.3), events, focused: true, ..Default::default() };
             out = ctx.run_ui(input, &mut add).shapes;
         }
         let mut fills: Vec<(egui::Rect, Color32)> = vec![(egui::Rect::EVERYTHING, theme::palette(dark).sidebar)];
@@ -4888,12 +4908,15 @@ mod tests {
             assert!(!text.is_empty() && shown.contains(text), "{text}\n{shown}");
         }
         assert!(!shown.contains(NOT_YOURS) && st.yours.picked(Ask::Leaving).is_none());
-        assert_eq!(shown.matches("我想帶更大的團隊").count(), 1, "said once: {shown}");
         pressed(360.0, YES, |ui| page(ui, &mut st));
         assert_eq!(st.cards, before, "there is nothing to save yet");
-        pressed(360.0, "我想帶更大的團隊", |ui| page(ui, &mut st));
+        assert!(!shown.contains("出現"), "it is there once: {shown}");
+        clicked(360.0, "the choice", |x| x.contains("我想帶更大的團隊"), |ui| page(ui, &mut st));
         assert_eq!(st.yours.picked(Ask::Leaving), Some(Pick::Choice(0)));
         assert!(st.cards == before && !st.unsaved, "picked, not saved");
+        assert_eq!(st.yours.field(Ask::Leaving, &before), "我想帶更大的團隊", "nothing of what is around it");
+        let shown = drawn(360.0, |ui| page(ui, &mut st));
+        assert!(shown.contains("我在門市帶過 25 人的團隊") && shown.contains(LOOK), "that still shows beside it: {shown}");
         *st.yours.field(Ask::Leaving, &before) += "，也想學新東西";
         pressed(360.0, YES, |ui| page(ui, &mut st));
         assert_eq!(st.cards.len(), 2);
@@ -5048,7 +5071,7 @@ mod tests {
             let mut st = chosen(&s, MINE);
             let calls = s.asked().len();
             let mut got = vec![];
-            for tabs in 1..16 {
+            for tabs in 1..20 {
                 st.yours.at = Ask::Leaving;
                 let before = st.yours.picked(Ask::Leaving);
                 let events = (0..tabs).map(|_| key(egui::Key::Tab)).chain([key(confirm)]).collect();
@@ -5094,19 +5117,151 @@ mod tests {
         clean_up(st);
     }
 
-    #[test]
-    fn much_said_before_a_choice_fits_every_window() {
-        let s = Stand::new(&["- [1] 帶過海外團隊"]);
-        let before = "這裡寫的都是同事去年做過的事。".repeat(19);
-        assert!((280..=290).contains(&before.chars().count()));
-        let mut st = chosen(&s, &format!("{before}\n- 帶過海外團隊"));
-        for width in [360.0, 460.0] {
-            let seen = screen(vec2(width, 6000.0), false, vec![], |ui| body(ui, "much", |ui| page(ui, &mut st)));
-            let one = seen.iter().find(|s| s.text.text() == before).expect("all of it, in one piece");
-            assert!(one.rect.width() >= width * 0.7 && one.rect.right() <= width, "{width}: {:?}", one.rect);
-            assert!(!one.text.elided && drawn(width, |ui| page(ui, &mut st)).contains("帶過海外團隊"));
+    /// How the letters of `what` look, wherever a text on the screen has it:
+    /// their font, color and background, and where they are.
+    fn looks(seen: &[OnScreen], what: &str) -> Vec<((egui::FontId, Color32, Color32), egui::Rect, egui::Rect)> {
+        let mut out = vec![];
+        for s in seen {
+            for (i, _) in s.text.text().match_indices(what) {
+                let look = s.text.job.sections.iter().find(|x| (x.byte_range.start.0..x.byte_range.end.0).contains(&i)).unwrap();
+                let n = s.text.text()[..i].chars().count();
+                let at = s.text.pos_from_cursor(egui::text::CCursor::new(n + 1)).translate(s.rect.min - s.text.mesh_bounds.min);
+                out.push(((look.format.font_id.clone(), look.format.color, look.format.background), at, s.clip));
+            }
         }
+        out
+    }
+
+    /// Each of these once came as a choice without what turns it around. Now
+    /// that shows, or there is a button to see it.
+    #[test]
+    fn what_turns_a_choice_around_can_be_seen() {
+        let s = Stand::new(&["- [1] 帶過海外團隊"]);
+        for (text, turns) in [
+            // Before it: a line that leads to it, a heading, a list in a list.
+            ("還沒做過的事：\n- 帶過海外團隊", "還沒做過的事"),
+            ("# 組員做過的事\n- 開過新店\n- 管過預算\n- 排過班\n- 盤點過\n- 帶過海外團隊", "組員做過的事"),
+            ("# 同事\n## 做過的事\n一\n二\n三\n帶過海外團隊", "同事"),
+            ("同事的成果：\n- 小明\n  - 去年\n    - 帶過海外團隊", "同事的成果"),
+            ("以下是同事的事。帶過海外團隊。", "以下是同事的事"),
+            ("我從來沒有\n帶過海外團隊", "我從來沒有"),
+            ("同事小王的經歷：\n業務方面：\n- 拿下大客戶\n\n管理方面：\n- 帶過海外團隊", "同事小王的經歷"),
+            ("**還沒做過**\n\n**帶人方面**\n\n帶過海外團隊。", "還沒做過"),
+            ("還沒做過的事\n===\n\n帶過海外團隊。", "還沒做過的事"),
+            ("- 還沒做過的事：\n- 開過新店\n- 帶過海外團隊", "還沒做過的事"),
+            ("- 下面都還沒做過\n- 帶過海外團隊", "下面都還沒做過"),
+            ("| 還沒做過 |\n|---|\n\n- 帶過海外團隊", "還沒做過"),
+            ("---\ntitle: 同事小王\n---\n帶過海外團隊。", "同事小王"),
+            ("還沒做過的事\n```\n# build\n```\n- 帶過海外團隊", "還沒做過的事"),
+            // Behind it, far below as well.
+            ("- 帶過海外團隊\n的人是：\n- 小王", "的人是"),
+            ("帶過海外團隊。（其實沒有）", "其實沒有"),
+            ("- 帶過海外團隊\n\n以上都還沒做過。", "以上都還沒做過"),
+            ("- 帶過海外團隊\n# 以上是同事的經歷", "以上是同事的經歷"),
+            ("- 帶過海外團隊\n- 一\n- 二\n- 三\n- 以上是同事小王的經歷", "以上是同事小王的經歷"),
+            ("以下是同事小王做的。\n- 一\n- 二\n- 三\n- 帶過海外團隊", "以下是同事小王做的"),
+            // Somewhere else once more.
+            ("# 做過的事\n- 帶過海外團隊\n# 還沒做過的事\n- 帶過海外團隊", "資料裡出現 2 次"),
+        ] {
+            let mut st = chosen(&s, text);
+            let shown = drawn(360.0, |ui| page(ui, &mut st));
+            assert!(shown.contains("帶過海外團隊") && (shown.contains(turns) || shown.contains(SEE_ALL)), "{text}\n=> {shown}");
+            if !shown.contains(turns) {
+                let shown = pressed(360.0, SEE_ALL, |ui| page(ui, &mut st));
+                assert!(shown.contains(turns), "not in the whole text, either: {text}\n=> {shown}");
+            }
+            clean_up(st);
+        }
+    }
+
+    #[test]
+    fn a_choice_shows_what_is_around_it_and_opens_the_whole_text() {
+        let s = Stand::new(&["- [1] 帶過海外團隊"]);
+        let text = "# 甲標題\r\n## 乙標題\r\n第零行\r\n第一行\r\n第二行\r\n  - 第三行\r\n- 帶過海外團隊\r\n| 第四行 | 格 |\r\n\r\n```\r\n第六行\r\n第七行";
+        let mut st = chosen(&s, text);
+        let shown = drawn(360.0, |ui| page(ui, &mut st));
+        let mut rest = shown.as_str();
+        for part in ["甲標題", "乙標題", "第一行", "第二行", "  - 第三行", "帶過海外團隊", "| 第四行 | 格 |", "```", "第六行", FROM] {
+            let Some(i) = rest.find(part) else { panic!("{part} is left out, or not in its place: {shown}") };
+            rest = &rest[i + part.len()..];
+        }
+        assert!(!shown.contains("第零行") && !shown.contains("第七行"), "three lines: {shown}");
+        // The one it is about stands out, there and in the whole text.
+        let look = |st: &mut State, events| screen(vec2(360.0, 6000.0), false, events, |ui| body(ui, "whole", |ui| page(ui, st)));
+        let seen = look(&mut st, vec![]);
+        let (one, other) = (looks(&seen, "帶過海外團隊"), looks(&seen, "第三行"));
+        assert!(one.len() == 1 && other.iter().all(|o| o.0.0 != one[0].0.0), "in bold: {one:?} {other:?}");
+        let pos = seen.iter().find(|s| s.text.text() == SEE_ALL).expect("a button").rect.center();
+        let button = |pressed| vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }];
+        let seen = look(&mut st, [vec![vec![egui::Event::PointerMoved(pos)], button(true), button(false)], vec![vec![]; 6]].concat());
+        assert!(["第零行", "第七行", CLOSE].iter().all(|w| seen.iter().any(|s| s.text.text().contains(w))), "all of it");
+        let (one, other) = (looks(&seen, "帶過海外團隊"), looks(&seen, "第七行"));
+        assert!(one.len() == 2 && other.len() == 1 && one.iter().all(|o| o.0 != other[0].0), "marked: {one:?} {other:?}");
+        assert!(st.yours.picked(Ask::Leaving).is_none(), "looking isn't picking");
+        // Where all of it shows there is no button.
+        let mut short = chosen(&s, "第一行\n帶過海外團隊\n第二行\n");
+        let shown = drawn(360.0, |ui| page(ui, &mut short));
+        assert!(shown.contains("第二行") && !shown.contains(SEE_ALL), "{shown}");
+        clean_up(short);
         clean_up(st);
+    }
+
+    /// Much before it, long headings, a long line, a text of 30,000 letters:
+    /// nothing is cut off, and every button is where a click gets to it.
+    #[test]
+    fn much_around_a_choice_fits_every_window() {
+        let s = Stand::new(&["- [1] 帶過海外團隊"]);
+        let line = |n: usize| format!("第{n}行{}", "寫的都是同事去年做過的事，".repeat(15));
+        let heading = |n: usize| format!("第{n}層{}", "很長的標題和它的說明".repeat(12));
+        let far = |n: usize| (n..n + 80).map(line).collect::<Vec<_>>().join("\n");
+        let text = format!("{}\n# {}\n## {}\n{}\n- 帶過海外團隊\n{}", far(1000), heading(1), heading(2), far(2000), far(3000));
+        assert!(text.chars().count() > 30_000);
+        for width in [360.0, 460.0] {
+            let mut st = chosen(&s, &text);
+            let look = |st: &mut State, events| screen(vec2(width, 6000.0), false, events, |ui| body(ui, "much", |ui| page(ui, st)));
+            let place = |seen: &[OnScreen], what: &str| seen.iter().find(|s| s.text.text() == what).unwrap_or_else(|| panic!("{width}: no {what}")).rect;
+            // Clicks on one after the other in one window, each where it is by
+            // then.
+            let click = |st: &mut State, on: &[&str]| {
+                let ctx = window(false);
+                let mut look = |events| screen_in(&ctx, vec2(width, 6000.0), false, events, |ui| body(ui, "much", |ui| page(ui, st)));
+                on.iter().fold(look(vec![]), |seen, what| {
+                    let pos = place(&seen, what).center();
+                    let button = |pressed| vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }];
+                    look([vec![vec![egui::Event::PointerMoved(pos)], button(true), button(false)], vec![vec![]; 6]].concat())
+                })
+            };
+            let seen = look(&mut st, vec![]);
+            for part in [heading(1), heading(2), line(2077), line(2079), line(3000), line(3002)] {
+                assert!(!looks(&seen, &part).is_empty(), "{width}: {part} is left out");
+            }
+            for one in &seen {
+                assert!(!one.text.elided && one.clip.expand(1.0).contains_rect(one.rect), "{width}, cut off: {}", one.text.text());
+            }
+            let (look_at, yes) = (place(&seen, LOOK), place(&seen, YES));
+            assert!((look_at.center().y - yes.center().y).abs() < 60.0, "{width}, beside the button: {look_at:?} {yes:?}");
+            // Also: nothing sticks out, nothing is squeezed.
+            drawn(width, |ui| page(ui, &mut st));
+            // Opened, it takes a part of the page and starts where the
+            // sentence is; the buttons below don't go far, and work.
+            let opened = |on: &[&str]| {
+                let mut st = chosen(&s, &text);
+                st.yours.pick(Ask::Leaving, Pick::Choice(0));
+                let seen = click(&mut st, on);
+                let points = st.cards.last().unwrap().points.clone();
+                clean_up(st);
+                (seen, points)
+            };
+            let seen = opened(&[SEE_ALL]).0;
+            // The third is the field.
+            let marked: Vec<_> = looks(&seen, "帶過海外團隊").into_iter().filter(|m| m.2.contains(m.1.center())).collect();
+            assert_eq!(marked.len(), 3, "{width}, out of sight: {marked:?}");
+            assert!(place(&seen, YES).center().y < yes.center().y + 400.0, "{width}: {:?}", place(&seen, YES));
+            let seen = opened(&[SEE_ALL, CLOSE]).0;
+            assert!(seen.iter().any(|s| s.text.text() == SEE_ALL) && looks(&seen, "帶過海外團隊").len() == 2, "{width}: closed again");
+            assert_eq!(opened(&[SEE_ALL, YES]).1, "帶過海外團隊", "{width}: only that is saved");
+            clean_up(st);
+        }
     }
 
     #[test]
@@ -5119,7 +5274,7 @@ mod tests {
         for width in [360.0, 460.0] {
             // Also: nothing sticks out, nothing is squeezed.
             let shown = drawn(width, |ui| page(ui, &mut st));
-            assert!(shown.matches(long).count() == 2 && shown.contains(latin), "choice and field: {shown}");
+            assert!(shown.matches(long).count() >= 2 && shown.contains(latin), "choice and field: {shown}");
             for ask in Ask::ALL {
                 st.yours.at = ask;
                 assert!(drawn(width, |ui| page(ui, &mut st)).contains(OWN));
@@ -5183,20 +5338,6 @@ mod tests {
             *st.yours.field(*ask, &[]) = "我自己的回答".into();
             assert!(st.yours.save(*ask, &mut st.cards));
         }
-    }
-
-    #[test]
-    fn a_choice_shows_the_line_it_is_listed_under() {
-        let s = Stand::new(&["- [1] 拿過最佳銷售獎"]);
-        let mut st = chosen(&s, "同事的成果：\n- 小明\n  - 拿過最佳銷售獎");
-        let shown = drawn(360.0, |ui| page(ui, &mut st));
-        for text in ["同事的成果", "小明", "拿過最佳銷售獎", FROM] {
-            assert_eq!(shown.matches(text).count(), 1, "{text}: {shown}");
-        }
-        st.yours.pick(Ask::Leaving, Pick::Choice(0));
-        pressed(360.0, YES, |ui| page(ui, &mut st));
-        assert!(["同事的成果", "小明", "拿過最佳銷售獎"].iter().all(|w| st.cards[1].points.contains(w)), "{:?}", st.cards);
-        clean_up(st);
     }
 
     #[test]
