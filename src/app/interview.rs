@@ -1780,7 +1780,7 @@ fn only_you(ui: &mut Ui, st: &mut State) -> bool {
             Offer::Choices(all) => {
                 for (i, c) in all.iter().enumerate() {
                     choose(ui, Pick::Choice(i), &c.text, &|ui| {
-                        ui.add(Label::new(RichText::new(tf("In your own text: {}", &[&c.quote])).size(SECONDARY + 1.0).color(p.text)).selectable(false).wrap());
+                        ui.add(Label::new(RichText::new(tf("In your own text: {}", &[&c.text])).size(SECONDARY + 1.0).color(p.text)).selectable(false).wrap());
                         ui.add(Label::new(RichText::new(tf("From: {}", &[&c.from])).size(SECONDARY).color(p.secondary)).selectable(false).truncate());
                     });
                 }
@@ -4263,8 +4263,13 @@ mod tests {
     const TITLE: &str = "只有你知道的 6 題";
     const NOT_YOURS: &str = "不是從你的資料來的";
     const GOES: &str = "填了的內容，面試和練習時會送給 Claude";
-    const MINE: &str = "我在門市帶過 25 人的團隊，想帶更大的團隊。\n三年後想負責整個北區的門市營運。\n我想離家近一點，也想固定休週末。";
-    const ANSWER: &str = "- [1] 我想帶更大的團隊 || 想帶更大的團隊\n- [1] 我想離家近一點 || 我想離家近一點，也想固定休週末\n- [5] 三年後想負責整個北區的門市營運 || 三年後想負責整個北區的門市營運";
+    const FROM: &str = "來源：Claude Code · a.md";
+    const MINE: &str = "- 我想帶更大的團隊\n\n我在門市帶過 25 人的團隊，想帶更大的團隊。\n三年後想負責整個北區的門市營運。\n我想離家近一點，也想固定休週末。";
+    const ANSWER: &str = "- [1] 我想帶更大的團隊\n- [1] 我想離家近一點，也想固定休週末。\n- [5] 三年後想負責整個北區的門市營運。";
+    /// All six in one line, the button that opens it, and the one that closes it.
+    const DONE: &str = "6 題都填好了";
+    const OPEN_UP: &str = "展開修改";
+    const FOLD: &str = "收合";
 
     /// A window whose cards may be saved: in a folder of its own.
     fn asked(s: &Stand) -> State {
@@ -4387,10 +4392,11 @@ mod tests {
         let mut st = chosen(&s, MINE);
         let before = st.cards.clone();
         let shown = drawn(360.0, |ui| page(ui, &mut st));
-        for text in [TITLE, GOES, "第 1 題，共 6 題", t(Ask::Leaving.question()), "我想帶更大的團隊", "根據你的資料：", "我在門市帶過 25 人的團隊，想帶更大的團隊", OWN, YES] {
+        for text in [TITLE, GOES, "第 1 題，共 6 題", t(Ask::Leaving.question()), "我想帶更大的團隊", FROM, OWN, YES] {
             assert!(!text.is_empty() && shown.contains(text), "{text}\n{shown}");
         }
         assert!(!shown.contains(NOT_YOURS) && st.yours.picked(Ask::Leaving).is_none());
+        assert_eq!(shown.matches("我想帶更大的團隊").count(), 1, "said once: {shown}");
         pressed(360.0, YES, |ui| page(ui, &mut st));
         assert_eq!(st.cards, before, "there is nothing to save yet");
         pressed(360.0, "我想帶更大的團隊", |ui| page(ui, &mut st));
@@ -4452,7 +4458,7 @@ mod tests {
             let shown = drawn(360.0, |ui| page(ui, &mut st));
             let (texts, happened) = if ask.happened() { (ask.hints(), true) } else { (ask.directions(), false) };
             assert!(!texts.is_empty() && texts.iter().all(|x| shown.contains(t(x))), "{ask:?}: {shown}");
-            assert!(shown.contains(OWN) && !shown.contains("根據你的資料") && shown.contains(NOT_YOURS) != happened, "{ask:?}: {shown}");
+            assert!(shown.contains(OWN) && !shown.contains("來源：") && shown.contains(NOT_YOURS) != happened, "{ask:?}: {shown}");
             if happened {
                 pressed(360.0, t(texts[0]), |ui| page(ui, &mut st));
                 assert!(st.yours.picked(ask).is_none() && st.yours.field(ask, &[]).is_empty(), "{ask:?}: only to think about");
@@ -4468,7 +4474,7 @@ mod tests {
 
     #[test]
     fn claude_is_only_asked_by_the_button_that_says_what_it_costs() {
-        let s = Stand::slow("", ANSWER, "- [1] 我想離家近一點 || 我想離家近一點，也想固定休週末");
+        let s = Stand::slow("", ANSWER, "- [1] 我想離家近一點，也想固定休週末。");
         let mut st = asked(&s);
         assert!(!drawn(360.0, |ui| page(ui, &mut st)).contains(MAKE), "there is nothing to make them from");
         st.yours.approve(&[("Claude Code · a.md".into(), MINE.into())]);
@@ -4484,7 +4490,7 @@ mod tests {
         assert!(!st.yours.busy() && shown.contains(MAKE) && shown.contains(&price), "{shown}");
         s.go();
         until("the old answer", || s.over() == 1);
-        assert!(!drawn(360.0, |ui| page(ui, &mut st)).contains("根據你的資料"), "what was cancelled doesn't come back");
+        assert!(!drawn(360.0, |ui| page(ui, &mut st)).contains("來源："), "what was cancelled doesn't come back");
         pressed(360.0, MAKE, |ui| page(ui, &mut st));
         answered(&mut st);
         let shown = drawn(360.0, |ui| page(ui, &mut st));
@@ -4572,16 +4578,15 @@ mod tests {
 
     #[test]
     fn long_choices_fit_every_window() {
-        let long = "我想帶更大的團隊，也想把排班、盤點、陳列和客訴處理都做得更好，還想離家近一點、固定休週末，並且把這幾年學到的做法教給剛進門市的新人，讓每一家店都用同一套方法。";
-        assert!(long.chars().count() < crate::interview::yours::LONG);
+        let long = "我想帶更大的團隊，也想把排班、盤點、陳列和客訴處理都做得更好，還想離家近一點、固定休週末，並且把這幾年學到的做法教給剛進門市的新人，讓每一家店都用同一套方法";
         let latin = "I want to lead a larger team and to work with incomprehensibilities-of-a-very-long-word";
-        let s = Stand::new(&[&format!("- [1] {long} || {long}\n- [1] {latin} || {latin}")]);
-        let mut st = chosen(&s, &format!("{long}\n{latin}"));
+        let s = Stand::new(&[&format!("- [1] {long}\n- [1] {latin}")]);
+        let mut st = chosen(&s, &format!("- {long}\n- {latin}"));
         st.yours.pick(Ask::Leaving, Pick::Choice(0));
         for width in [360.0, 460.0] {
             // Also: nothing sticks out, nothing is squeezed.
             let shown = drawn(width, |ui| page(ui, &mut st));
-            assert!(shown.matches(long).count() >= 3 && shown.contains(latin), "choice, quote and field: {shown}");
+            assert!(shown.matches(long).count() == 2 && shown.contains(latin), "choice and field: {shown}");
             for ask in Ask::ALL {
                 st.yours.at = ask;
                 assert!(drawn(width, |ui| page(ui, &mut st)).contains(OWN));
@@ -4627,15 +4632,220 @@ mod tests {
                 assert!(contrast(one.color, one.on) >= 4.5, "{text}, dark: {dark}: {}", contrast(one.color, one.on));
             }
         }
-        // And what a choice is from: its point is that it is read.
-        let mut st = chosen(&s, MINE);
+        // And the line that a choice is listed under: its point is that it is read.
+        let mut st = chosen(&Stand::new(&["- [1] 帶過海外團隊"]), "還沒做過的事：\n- 帶過海外團隊");
         for dark in [false, true] {
             let seen = screen(vec2(360.0, 6000.0), dark, vec![], |ui| body(ui, "colors", |ui| page(ui, &mut st)));
-            for one in seen.iter().filter(|s| s.text.text().contains("根據你的資料") || s.text.text() == "我想帶更大的團隊") {
-                assert!(contrast(one.color, one.on) >= 4.5, "{}, dark: {dark}: {}", one.text.text(), contrast(one.color, one.on));
+            for text in ["還沒做過的事", "帶過海外團隊"] {
+                let one = seen.iter().find(|s| s.text.text().contains(text)).unwrap_or_else(|| panic!("no {text}"));
+                assert!(contrast(one.color, one.on) >= 4.5, "{text}, dark: {dark}: {}", contrast(one.color, one.on));
             }
-            assert!(seen.iter().any(|s| s.text.text().contains("根據你的資料")));
         }
+        clean_up(st);
+    }
+
+    /// Saved as if by hand.
+    fn fill(st: &mut State, asks: &[Ask]) {
+        for ask in asks {
+            *st.yours.field(*ask, &[]) = "我自己的回答".into();
+            assert!(st.yours.save(*ask, &mut st.cards));
+        }
+    }
+
+    #[test]
+    fn a_choice_shows_the_line_it_is_listed_under() {
+        let s = Stand::new(&["- [1] 拿過最佳銷售獎"]);
+        let mut st = chosen(&s, "同事的成果：\n- 小明\n  - 拿過最佳銷售獎");
+        let shown = drawn(360.0, |ui| page(ui, &mut st));
+        for text in ["同事的成果", "小明", "拿過最佳銷售獎", FROM] {
+            assert_eq!(shown.matches(text).count(), 1, "{text}: {shown}");
+        }
+        st.yours.pick(Ask::Leaving, Pick::Choice(0));
+        pressed(360.0, YES, |ui| page(ui, &mut st));
+        assert!(["同事的成果", "小明", "拿過最佳銷售獎"].iter().all(|w| st.cards[1].points.contains(w)), "{:?}", st.cards);
+        clean_up(st);
+    }
+
+    #[test]
+    fn what_didnt_change_cant_be_saved() {
+        let s = Stand::new(&[ANSWER]);
+        let mut st = asked(&s);
+        let old = Card { title: Ask::Failure.title().into(), keywords: "我的關鍵字".into(), points: "排錯過班".into(), missing: vec!["影響多大".into()], from: "Codex · b.md".into() };
+        st.cards.push(old.clone());
+        st.yours.at = Ask::Failure;
+        pressed(360.0, YES, |ui| page(ui, &mut st));
+        assert!(st.cards[1] == old && !st.unsaved, "nothing to save");
+        *st.yours.field(Ask::Failure, &[old.clone()]) = "排錯過一次班".into();
+        pressed(360.0, YES, |ui| page(ui, &mut st));
+        assert!(st.unsaved, "now there is");
+        assert_eq!(st.cards[1], Card { points: "排錯過一次班".into(), ..old });
+        st.unsaved = false;
+        pressed(360.0, YES, |ui| page(ui, &mut st));
+        assert!(!st.unsaved, "and not once more");
+        clean_up(st);
+    }
+
+    #[test]
+    fn a_second_card_with_the_title_doesnt_come_up_unsaid() {
+        let s = Stand::new(&[ANSWER]);
+        let mut st = asked(&s);
+        for points in ["排錯過班", "漏掉過訂單"] {
+            st.cards.push(Card { title: Ask::Failure.title().into(), points: points.into(), ..Card::default() });
+        }
+        st.yours.at = Ask::Failure;
+        let mut delete = || {
+            pressed(360.0, "刪除這題的回答", |ui| page(ui, &mut st));
+            let shown = pressed(360.0, "確定刪除？", |ui| page(ui, &mut st));
+            (shown, st.cards.iter().skip(1).map(|c| c.points.clone()).collect::<Vec<_>>())
+        };
+        let (shown, left) = delete();
+        assert_eq!(left, ["漏掉過訂單"], "one at a time");
+        assert!(shown.contains("還有一張"), "{shown}");
+        let (shown, left) = delete();
+        assert!(left.is_empty() && !shown.contains("還有一張"), "{shown}");
+        clean_up(st);
+    }
+
+    /// Clicking on and on in one place does one thing only.
+    #[test]
+    fn previous_and_next_stay_where_they_are() {
+        for (width, choices, filled) in [(360.0, false, false), (360.0, true, true), (460.0, true, false), (460.0, false, true)] {
+            let case = format!("{width}, choices: {choices}, filled: {filled}");
+            let s = Stand::new(&[ANSWER]);
+            let mut st = if choices { chosen(&s, MINE) } else { asked(&s) };
+            if filled {
+                fill(&mut st, &[Ask::Weakness, Ask::Disagreement, Ask::WhyYou]);
+            }
+            let cards = st.cards.clone();
+            let size = vec2(width, 6000.0);
+            let mut places: Vec<(&str, egui::Pos2)> = vec![];
+            for ask in Ask::ALL {
+                st.yours.at = ask;
+                for one in screen(size, false, vec![], |ui| body(ui, "places", |ui| page(ui, &mut st))) {
+                    let name = match one.text.text() {
+                        "上一題" => "back",
+                        "跳過" | "下一題" => "on",
+                        _ => continue,
+                    };
+                    let at = one.rect.center();
+                    match places.iter().find(|p| p.0 == name) {
+                        // "Next" may be longer than "Skip".
+                        Some(p) => assert!((p.1.y - at.y).abs() < 1.5 && (p.1.x - at.x).abs() < 12.0, "{case}, {ask:?}: {name} went from {:?} to {at:?}", p.1),
+                        None => places.push((name, at)),
+                    }
+                }
+            }
+            for (name, from, way) in [("on", Ask::Leaving, Ask::ALL.to_vec()), ("back", Ask::WhyYou, Ask::ALL.into_iter().rev().collect())] {
+                let pos = places.iter().find(|p| p.0 == name).unwrap().1;
+                let button = |pressed| vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }];
+                let clicks = std::iter::once(vec![egui::Event::PointerMoved(pos)]).chain((0..8).flat_map(|_| [button(true), button(false)])).collect();
+                st.yours.at = from;
+                let mut seen = vec![from];
+                screen(size, false, clicks, |ui| {
+                    body(ui, "places", |ui| page(ui, &mut st));
+                    seen.push(st.yours.at);
+                });
+                seen.dedup();
+                assert_eq!(seen, way, "{case}: {name}");
+            }
+            assert!(st.cards == cards && !st.unsaved && !st.deleting && Ask::ALL.iter().all(|a| st.yours.picked(*a).is_none()), "{case}: something else was clicked");
+            clean_up(st);
+        }
+    }
+
+    /// What a screen reader is told of the buttons: the name, and whether it
+    /// is the one that is picked.
+    fn buttons(st: &mut State) -> Vec<(String, Option<bool>)> {
+        crate::i18n::CHINESE_HERE.set(true);
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        ctx.enable_accesskit();
+        let mut told = None;
+        for n in 0..4 {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(460.0, 6000.0))), time: Some(n as f64 * 0.3), ..Default::default() };
+            told = ctx.run_ui(input, |ui| page(ui, st)).platform_output.accesskit_update;
+        }
+        let picked = |n: &egui::accesskit::Node| n.is_selected().or(n.toggled().map(|t| t == egui::accesskit::Toggled::True));
+        told.expect("told").nodes.iter().filter(|(_, n)| n.role() == egui::accesskit::Role::Button).map(|(_, n)| (n.label().unwrap_or_default().to_string(), picked(n))).collect()
+    }
+
+    #[test]
+    fn a_choice_is_a_button_that_says_whether_it_is_picked() {
+        let s = Stand::new(&[ANSWER]);
+        let mut st = chosen(&s, MINE);
+        let directions = Ask::WhyYou.directions();
+        for (ask, all) in [
+            (Ask::Leaving, vec![(Pick::Choice(0), "我想帶更大的團隊"), (Pick::Choice(1), "我想離家近一點，也想固定休週末"), (Pick::Own, OWN)]),
+            (Ask::WhyYou, vec![(Pick::Direction(0), crate::i18n::translate(true, directions[0])), (Pick::Direction(1), crate::i18n::translate(true, directions[1])), (Pick::Own, OWN)]),
+        ] {
+            st.yours.at = ask;
+            for picked in std::iter::once(None).chain(all.iter().map(|a| Some(a.0))) {
+                if let Some(p) = picked {
+                    st.yours.pick(ask, p);
+                }
+                let told = buttons(&mut st);
+                for (pick, name) in &all {
+                    let one = told.iter().find(|b| b.0.contains(name)).unwrap_or_else(|| panic!("{name} is no button: {told:?}"));
+                    assert_eq!(one.1, Some(picked == Some(*pick)), "{name}, with {picked:?}");
+                }
+            }
+        }
+        clean_up(st);
+    }
+
+    #[test]
+    fn all_six_take_one_line_that_opens_again() {
+        let s = Stand::new(&[ANSWER]);
+        let mut st = chosen(&s, MINE);
+        fill(&mut st, &Ask::ALL[..5]);
+        let shown = drawn(360.0, |ui| page(ui, &mut st));
+        assert!(shown.contains(YES) && !shown.contains(DONE) && !shown.contains(OPEN_UP), "one is open: {shown}");
+        // The last one, on the page.
+        st.yours.at = Ask::WhyYou;
+        *st.yours.field(Ask::WhyYou, &[]) = "我熟悉第一線".into();
+        pressed(360.0, YES, |ui| page(ui, &mut st));
+        assert_eq!(st.cards.len(), 7);
+        for width in [360.0, 460.0] {
+            let shown = drawn(width, |ui| page(ui, &mut st));
+            assert!(shown.contains(DONE) && shown.contains(OPEN_UP), "{shown}");
+            for text in [GOES, OWN, YES, MAKE, AGAIN, "上一題", "共 6 題", FROM] {
+                assert!(!shown.contains(text), "{text} is still there: {shown}");
+            }
+            // The heading and one line.
+            let mut rows: Vec<f32> = vec![];
+            for one in screen(vec2(width, 6000.0), false, vec![], |ui| body(ui, "line", |ui| page(ui, &mut st))) {
+                assert_eq!(one.text.rows.len(), 1, "{}", one.text.text());
+                if !rows.iter().any(|y| (y - one.rect.center().y).abs() < 8.0) {
+                    rows.push(one.rect.center().y);
+                }
+            }
+            assert!(rows.len() <= 2, "{width}: {rows:?}");
+        }
+        // Open, changed, and closed again.
+        let shown = pressed(360.0, OPEN_UP, |ui| page(ui, &mut st));
+        assert!(shown.contains("共 6 題") && shown.contains(YES) && shown.contains(FOLD), "{shown}");
+        st.yours.at = Ask::Future;
+        let cards = st.cards.clone();
+        *st.yours.field(Ask::Future, &cards) = "想管整個北區".into();
+        assert!(drawn(360.0, |ui| page(ui, &mut st)).contains("想管整個北區"), "it stays open");
+        pressed(360.0, YES, |ui| page(ui, &mut st));
+        assert!(st.cards.len() == 7 && st.cards.iter().any(|c| c.points == "想管整個北區"));
+        if drawn(360.0, |ui| page(ui, &mut st)).contains(FOLD) {
+            pressed(360.0, FOLD, |ui| page(ui, &mut st));
+        }
+        assert!(!drawn(360.0, |ui| page(ui, &mut st)).contains(YES));
+        // Without one of them it is open by itself.
+        let gone = st.cards.iter().position(|c| Ask::of(c) == Some(Ask::Failure)).unwrap();
+        st.cards.remove(gone);
+        let shown = drawn(360.0, |ui| page(ui, &mut st));
+        assert!(shown.contains(YES) && !shown.contains(DONE), "{shown}");
+        clean_up(st);
+        // Another day, with all six from the file.
+        let mut st = asked(&s);
+        fill(&mut st, &Ask::ALL);
+        st.yours = Desk::with(s.setup());
+        let shown = drawn(360.0, |ui| page(ui, &mut st));
+        assert!(shown.contains(DONE) && !shown.contains(YES), "{shown}");
         clean_up(st);
     }
 
