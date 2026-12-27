@@ -5069,6 +5069,21 @@ mod tests {
     }
 
     #[test]
+    fn much_said_before_a_choice_fits_every_window() {
+        let s = Stand::new(&["- [1] 帶過海外團隊"]);
+        let before = "這裡寫的都是同事去年做過的事。".repeat(19);
+        assert!((280..=290).contains(&before.chars().count()));
+        let mut st = chosen(&s, &format!("{before}\n- 帶過海外團隊"));
+        for width in [360.0, 460.0] {
+            let seen = screen(vec2(width, 6000.0), false, vec![], |ui| body(ui, "much", |ui| page(ui, &mut st)));
+            let one = seen.iter().find(|s| s.text.text() == before).expect("all of it, in one piece");
+            assert!(one.rect.width() >= width * 0.7 && one.rect.right() <= width, "{width}: {:?}", one.rect);
+            assert!(!one.text.elided && drawn(width, |ui| page(ui, &mut st)).contains("帶過海外團隊"));
+        }
+        clean_up(st);
+    }
+
+    #[test]
     fn long_choices_fit_every_window() {
         let long = "我想帶更大的團隊，也想把排班、盤點、陳列和客訴處理都做得更好，還想離家近一點、固定休週末，並且把這幾年學到的做法教給剛進門市的新人，讓每一家店都用同一套方法";
         let latin = "I want to lead a larger team and to work with incomprehensibilities-of-a-very-long-word";

@@ -33,7 +33,7 @@ const LONG: usize = 300;
 
 /// Goes along wherever Claude gets the cards.
 pub const NO_MERITS: &str = "\
-標題是「我的缺點和怎麼改」「一次失敗和後來的改變」「一次意見不同和最後的決定」的經歷卡，只有真的問到缺點、失敗或意見不同時才用。不要當成優點或成就，不要拿來證明符合職缺，也不要要求補數字或成果。";
+經歷卡「我的缺點和怎麼改」「一次失敗和後來的改變」只在問缺點、失敗時用，「一次意見不同和最後的決定」只在問意見不同、衝突、合作時用。不當優點，不證明符合職缺，不要求補數字。";
 
 const RULES: &str = "\
 你幫求職者從自己的資料裡，挑出能回答六個面試問題的句子，由求職者自己選用和修改。
@@ -172,8 +172,8 @@ pub fn open(cards: &[Card]) -> Vec<Ask> {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Choice {
     pub text: String,
-    /// The headings and the lines that it is listed under, from the top:
-    /// without them it may say something else. Empty if there are none.
+    /// All that was said before it, as far as it may belong to it: without
+    /// that it may say something else. Empty if there is nothing.
     pub under: String,
     /// Which of the texts that is in.
     pub from: String,
@@ -187,10 +187,10 @@ impl Choice {
     }
 }
 
-/// `text` with what it is listed under before it.
+/// `text` with what was said before it, word for word: a blank stands for the
+/// end of a line.
 fn below(under: &str, text: &str) -> String {
-    let colon = if under.is_ascii() { ": " } else { "：" };
-    if under.is_empty() { text.into() } else { format!("{under}{colon}{text}") }
+    if under.is_empty() { text.into() } else { format!("{under} {text}") }
 }
 
 /// What the page has to offer for a question.
@@ -270,11 +270,9 @@ fn tidy(s: &str) -> &str {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
-    /// How deep, from 1.
+    /// How deep, from 1; 0 is what the file says about itself.
     Heading(usize),
     Item,
-    /// Leads to what comes after it.
-    Lead,
     Plain,
 }
 
@@ -286,101 +284,99 @@ struct Block {
     text: String,
 }
 
+/// The title and the description that a file begins with, and the rest of it.
+fn header(text: &str) -> Option<(String, &str)> {
+    let (head, rest) = text.strip_prefix("---\n")?.split_once("\n---\n")?;
+    let (mut out, mut wanted) = (String::new(), false);
+    for line in head.lines() {
+        let mut value = line.trim();
+        if !line.starts_with(char::is_whitespace) {
+            let (name, v) = line.split_once(':').filter(|l| l.0.chars().all(|c| c.is_ascii_alphanumeric() || "-_".contains(c)))?;
+            (wanted, value) = (["title", "description"].contains(&name), v.trim());
+        }
+        if wanted {
+            out = below(&out, value);
+        }
+    }
+    Some((out, rest))
+}
+
 fn blocks(text: &str) -> Vec<Block> {
-    // What a file says about itself at its beginning isn't above anything.
-    let text = text.strip_prefix("---\n").and_then(|t| t.split_once("\n---\n")).map_or(text, |t| t.1);
-    let (mut out, mut open): (Vec<Block>, bool) = (vec![], false);
+    let (about, text) = header(text).unwrap_or((String::new(), text));
+    let mut out = vec![Block { kind: Kind::Heading(0), indent: 0, text: about }];
+    let mut open = false;
     for line in text.lines() {
         let rest = line.trim();
         let indent = line.chars().take_while(|c| c.is_whitespace()).map(|c| if c == '\t' { 4 } else { 1 }).sum();
         let title = rest.trim_start_matches('#');
-        let bold = rest.trim_end_matches([':', '：']).strip_prefix("**").and_then(|r| r.strip_suffix("**")).filter(|r| !r.contains("**"));
-        let (kind, text) = if title.len() < rest.len() {
-            (Kind::Heading(rest.len() - title.len()), title)
-        } else if let Some(bold) = bold {
-            // Below all the others.
-            (Kind::Heading(9), bold)
-        } else if let Some(item) = listed(rest) {
-            (Kind::Item, item)
-        } else {
-            (Kind::Plain, rest)
+        let (kind, text) = match listed(rest) {
+            _ if title.len() < rest.len() && title.starts_with(char::is_whitespace) => (Kind::Heading(rest.len() - title.len()), title.trim()),
+            Some(item) => (Kind::Item, item),
+            None => (Kind::Plain, rest),
         };
-        if text.trim_matches(['-', '=', ' ']).is_empty() {
+        // Blank, or only a line across.
+        if text.trim_matches(['-', '=', '|', ':', ' ']).is_empty() {
             open = false;
             continue;
         }
-        match out.last_mut().filter(|_| open && kind == Kind::Plain) {
-            Some(b) => {
-                let latin = b.text.ends_with(|c: char| c.is_ascii()) && text.starts_with(|c: char| c.is_ascii());
-                b.text += if latin { " " } else { "" };
-                b.text += text;
-            }
-            None => out.push(Block { kind, indent, text: text.trim().into() }),
+        let leads = text.ends_with([':', '：']);
+        match out.last_mut().filter(|b| open && kind == Kind::Plain && !(leads && b.kind == Kind::Item && indent <= b.indent)) {
+            Some(b) => b.text = below(&b.text, text),
+            None => out.push(Block { kind, indent, text: text.into() }),
         }
-        open = !matches!(kind, Kind::Heading(_)) && !text.ends_with([':', '：']);
+        open = !matches!(kind, Kind::Heading(_)) && !leads;
     }
     out
 }
 
-/// Every sentence of a text with what it is listed under.
-fn told(text: &str) -> Vec<(String, String)> {
+/// Every sentence of a text with what was said before it: the headings, all
+/// since the last one that is in no list, and the items that it is under. None
+/// of that where it isn't clear what it belongs to.
+fn told(text: &str) -> Vec<(Option<String>, String)> {
     let mut out = vec![];
     let mut above: Vec<Block> = vec![];
-    let mut leads = false;
+    // Since the last heading: a list, and an item with a colon but nothing
+    // under it, which may lead to those after it.
+    let (mut list, mut leads) = (false, false);
     let mut all = blocks(text).into_iter().peekable();
-    while let Some(mut b) = all.next() {
-        let next = all.peek();
-        let before = leads;
-        leads = b.text.ends_with([':', '：', '，', ',', '、']);
-        let list = next.is_some_and(|n| n.kind == Kind::Item);
-        match b.kind {
-            Kind::Plain if leads || list && !b.text.ends_with(END) => b.kind = Kind::Lead,
-            // What it leads to isn't always further in.
-            Kind::Item if b.text.ends_with([':', '：']) && next.is_some_and(|n| n.indent <= b.indent) => b.kind = Kind::Lead,
-            _ => {}
-        }
-        // What the block is no longer under.
-        let over = |a: &Block| match (a.kind, b.kind) {
-            (Kind::Heading(a), Kind::Heading(b)) => a >= b,
-            (_, Kind::Heading(_)) => true,
-            (Kind::Item, _) => a.indent >= b.indent,
-            _ => false,
-        };
-        above.truncate(above.iter().position(over).unwrap_or(above.len()));
-        let mut say = sentences(&b.text);
-        let last = if b.kind == Kind::Lead { say.pop() } else { None };
-        if matches!(b.kind, Kind::Heading(_)) {
-            say.clear();
-        }
-        let under = |above: &[Block]| above.iter().fold(String::new(), |all, a| below(&all, tidy(&a.text).trim_end_matches([':', '：', '，', ',', '、', ' '])));
-        out.extend(say.into_iter().map(|s| (under(&above), s.to_string())));
-        if let Some(last) = last {
-            // It takes the place of the one before, unless that leads to it.
-            let old = above.iter().position(|a| a.kind == Kind::Lead && a.indent >= b.indent).filter(|_| !before);
-            above.truncate(old.unwrap_or(above.len()));
-            b.text = last.into();
-        }
-        if b.kind != Kind::Plain {
+    while let Some(b) = all.next() {
+        if let Kind::Heading(n) = b.kind {
+            above.retain(|a| matches!(a.kind, Kind::Heading(m) if m < n));
+            (list, leads) = (false, false);
             above.push(b);
+            continue;
         }
+        above.retain(|a| a.kind != Kind::Item || a.indent < b.indent);
+        let item = b.kind == Kind::Item;
+        list |= item;
+        // Nor is a table a choice.
+        let shown = !b.text.contains('|') && if item { !leads } else { !list };
+        let mut under = above.iter().fold(String::new(), |all, a| below(&all, &a.text));
+        for s in sentences(&b.text) {
+            out.push((shown.then(|| under.clone()), s.into()));
+            under = below(&under, s);
+        }
+        leads |= item && b.text.ends_with([':', '：']) && !all.peek().is_some_and(|n| n.kind == Kind::Item && n.indent > b.indent);
+        above.push(b);
     }
     out
 }
 
 /// A choice that Claude suggests, if it is a whole sentence of one of the
-/// texts, letter by letter.
+/// texts, letter by letter, and says the same wherever it is.
 pub fn check(text: &str, parts: &[(String, String)]) -> Option<Choice> {
     let text = tidy(text);
-    if letters(text) < 2 || text.starts_with('[') || text.ends_with(['?', '？']) {
+    if letters(text) < 2 || text.starts_with('[') || text.ends_with(['?', '？', ':', '：', ',', '，', '、']) {
         return None;
     }
-    let gone = GONE.trim_end_matches('］');
-    parts.iter().find_map(|(from, all)| {
-        let (under, _) = told(all).into_iter().find(|(_, s)| tidy(s) == text)?;
-        let c = Choice { text: text.into(), under, from: from.clone() };
-        let whole = c.whole();
-        (whole.chars().count() <= LONG && !whole.contains(gone) && !whole.contains(MASK) && !order(&whole)).then_some(c)
-    })
+    let mut found = parts.iter().flat_map(|(from, all)| told(all).into_iter().filter(|(_, s)| tidy(s) == text).map(move |(under, _)| (under, from)));
+    let (under, from) = found.next()?;
+    if found.any(|f| f.0 != under) {
+        return None;
+    }
+    let c = Choice { text: text.into(), under: under?, from: from.clone() };
+    let (whole, gone) = (c.whole(), GONE.trim_end_matches('］'));
+    (whole.chars().count() <= LONG && !whole.contains(gone) && !whole.contains(MASK) && !order(&whole)).then_some(c)
 }
 
 type Choices = Vec<(Ask, Choice)>;
@@ -605,7 +601,7 @@ impl Desk {
     /// For the window's self-test, all of it made up: "choices" or
     /// "directions" to pick from, one of them "picked", "saved" or a
     /// "direction" that was, "hints", two cards with the same title
-    /// ("second"), or all six "done", also "unfolded".
+    /// ("second"), one with "much" said before it, or all six "done", also "unfolded".
     pub fn for_test(&mut self, how: &str, cards: &mut Vec<Card>) {
         let long = "我想帶更大的團隊，也想把排班、盤點和客訴處理都做得更好，並且把這幾年學到的做法整理成一份大家都看得懂的手冊，教給剛進門市的新人，讓每一家店都用同一套方法，遇到突發狀況時也知道先找誰、先做什麼";
         if ["choices", "picked", "saved"].contains(&how) {
@@ -617,6 +613,12 @@ impl Desk {
             self.replace(out);
         }
         match how {
+            "much" => {
+                self.approve(&[("Claude Code · work.md".into(), format!("# 工作\n{long}。\n{}。\n同事說我太常把事情攬在自己身上，所以我現在每週一先把工作分給組員，週五再一起看哪些做完、哪些卡住，下週要先處理哪一件，也請他們輪流主持早會。\n- 離家近一點，固定休週末", long.replace("我想", "我也想")))]);
+                let mut out = vec![];
+                take(&mut out, "- [1] 離家近一點，固定休週末", &self.parts);
+                self.replace(out);
+            }
             "hints" => self.at = Ask::Failure,
             "picked" => self.pick(Ask::Leaving, Pick::Choice(1)),
             "saved" => {
@@ -1063,6 +1065,38 @@ mod tests {
         // The item before such a line is whole.
         let c = check(item, &from("- 帶過海外團隊\n還沒做過的事：\n- 開過新店")).expect("an item of its own");
         assert_eq!(c.under, "");
+    }
+
+    /// Behind a list nothing says whether it still belongs to what is above.
+    #[test]
+    fn a_paragraph_behind_a_list_isnt_shown_before_the_next_heading() {
+        let item = "帶過海外團隊";
+        for text in ["- 開過新店\n\n帶過海外團隊。", "- 小明\n\n  帶過海外團隊。", "1. 開過新店\n\n我很好。\n\n帶過海外團隊。", "# 工作\n- 開過新店\n\n帶過海外團隊。"] {
+            assert_eq!(check(item, &from(text)), None, "{text}");
+        }
+        // As they may well write it: an item, then all the rest.
+        let rest = ["我在門市帶過 25 人的團隊，想帶更大的團隊。", "我常常把事情攬在自己身上，現在每週一先把工作分給組員。", "三年後想負責整個北區的門市營運。", "我想離家近一點，也想固定休週末。"];
+        let text = format!("- 我想帶更大的團隊\n\n{}", rest.join("\n"));
+        assert!(check("我想帶更大的團隊", &from(&text)).is_some());
+        for s in rest {
+            assert_eq!(check(s, &from(&text)), None, "{s}");
+        }
+        assert_eq!(check(item, &from("- 開過新店\n\n# 工作\n帶過海外團隊。")).expect("a new heading").under, "工作");
+        assert!(check(item, &from("帶過海外團隊。\n\n- 開過新店")).is_some(), "before the list");
+    }
+
+    #[test]
+    fn of_what_a_file_says_about_itself_the_title_and_description_go_along() {
+        let of = |head: &str, rest: &str| check("帶過海外團隊", &from(&format!("---\n{head}\n---\n{rest}"))).map(|c| c.under);
+        let head = "name: 內部代號\ntitle: 同事小王\ndescription: 還沒做過的事\nmetadata:\n  type: user";
+        for rest in ["\n帶過海外團隊。", "# 工作\n- 帶過海外團隊"] {
+            let under = of(head, rest).expect("it is clear");
+            assert!(under.starts_with("同事小王 還沒做過的事") && !under.contains("內部代號") && !under.contains("user"), "{under}");
+        }
+        assert_eq!(of("name: 內部代號", "帶過海外團隊。").as_deref(), Some(""));
+        assert!(of("description:\n  以下都是\n  同事的事", "帶過海外團隊。").unwrap().contains("同事的事"), "on lines of its own");
+        // No such block, only a text between two lines.
+        assert!(of("還沒做過的事", "帶過海外團隊。").unwrap().contains("還沒做過的事"));
     }
 
     /// Fewer choices, rather than one that says the opposite.
