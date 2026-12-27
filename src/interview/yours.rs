@@ -900,6 +900,42 @@ mod tests {
         }
     }
 
+    /// From the top heading down to the nearest line with a colon, in a list
+    /// or not; a heading ends the ones of its own level and below.
+    #[test]
+    fn every_heading_above_goes_along_and_no_other() {
+        let item = "帶過海外團隊";
+        for (text, under, not) in [
+            ("## 還沒做過的事\n國外：\n- 帶過海外團隊", &["還沒做過的事", "國外"][..], &[][..]),
+            ("## 還沒做過的事\n\n國外：\n\n- 帶過海外團隊", &["還沒做過的事", "國外"], &[]),
+            ("# 同事\n## 還沒做過的事\n### 國外\n- 帶過海外團隊", &["同事", "還沒做過的事", "國外"], &[]),
+            ("# 同事\n國外：\n- 小明\n  - 帶過海外團隊", &["同事", "國外", "小明"], &[]),
+            // Beside each other, and back up again.
+            ("## 還沒做過的事\n- 開過新店\n## 做過的事情\n- 帶過海外團隊", &["做過的事情"], &["還沒"]),
+            ("## 還沒做過的事\n開過新店。\n\n## 做過的事情\n\n帶過海外團隊。", &["做過的事情"], &["還沒"]),
+            ("# 工作\n## 還沒做過的事\n### 國外\n- 開過新店\n## 做過的事情\n- 帶過海外團隊", &["工作", "做過的事情"], &["還沒", "國外"]),
+            ("## 還沒做過的事\n國外：\n- 開過新店\n# 做過的事情\n- 帶過海外團隊", &["做過的事情"], &["還沒", "國外"]),
+            // No list.
+            ("## 還沒做過的事\n帶過海外團隊。", &["還沒做過的事"], &[]),
+            ("## 還沒做過的事\n\n我很想試試。\n\n帶過海外團隊。", &["還沒做過的事"], &["試試"]),
+            ("## 還沒做過的事\n我很想試試。帶過海外團隊。", &["還沒做過的事"], &["試試"]),
+        ] {
+            let c = check(item, &from(text)).unwrap_or_else(|| panic!("with its lines it is fine: {text}"));
+            let in_order = |s: &str| under.iter().try_fold(0, |at, u| s[at..].find(u).map(|i| at + i + u.len()));
+            assert!(in_order(&c.under).is_some() && !not.iter().any(|w| c.under.contains(w)), "{text}: {c:?}");
+            let mut d = said_of(&from(text), &format!("- [6] {item}"));
+            d.pick(Ask::WhyYou, Pick::Choice(0));
+            let field = d.field(Ask::WhyYou, &[]).clone();
+            assert!(field.lines().any(|l| in_order(l).is_some_and(|at| l[at..].contains(item))), "{text}: {field:?}");
+        }
+        // All of it together has to be short enough.
+        let long = |n: usize| "很".repeat(n);
+        for (n, fine) in [(80, true), (150, false)] {
+            let text = format!("# {}\n## {}\n{}：\n- {item}", long(n), long(n), long(n));
+            assert_eq!(check(item, &from(&text)).is_some(), fine, "{n}");
+        }
+    }
+
     #[test]
     fn a_question_or_an_endless_sentence_is_no_choice() {
         let long = |n: usize| "我".to_string() + &"帶".repeat(n - 1);
