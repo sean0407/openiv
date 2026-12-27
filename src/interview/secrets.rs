@@ -10,8 +10,11 @@
 mod person;
 
 use std::cell::RefCell;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock};
 use std::sync::atomic::{AtomicBool, Ordering};
+
+use super::{Line, Who};
 
 /// What stands where something was taken out, with or without its number.
 pub const GONE: &str = "［已移除］";
@@ -108,6 +111,178 @@ pub fn on_lines(text: &str, places: &[Found]) -> Vec<Found> {
     out
 }
 
+/// What was said, without what is secret or private: that is looked for in all
+/// of the talk together, as a line may end anywhere (`facts`, "What never
+/// leaves"). It takes a while: only for what is sent, never in every frame.
+pub fn told(said: &[Line]) -> Vec<Line> {
+    let text = talk(&said.iter().map(|l| (l.who, l.text.as_str())).collect::<Vec<_>>());
+    said.iter().zip(text).map(|(l, text)| Line { text, ..l.clone() }).collect()
+}
+
+/// The same for lines without their times; as many come back.
+pub fn talk(said: &[(Who, &str)]) -> Vec<String> {
+    if said.is_empty() {
+        return vec![];
+    }
+    let mut lines: Vec<String> = said.iter().map(|l| plain(l.1.trim()).replace('\n', " ")).collect();
+    for _ in 0..2 {
+        let all = lines.join("\n");
+        lines = replace(&all, &sure(&all), |_, s| [GONE, &"\n".repeat(s.matches('\n').count())].concat()).split('\n').map(String::from).collect();
+    }
+    // What a line says by itself is the same whoever's lines are around it.
+    let mut own = Own::new();
+    let labels: Vec<bool> = lines.iter().map(|l| ends_in_label(l)).collect();
+    let bare: Vec<&str> = lines.iter().map(|l| bare_value(l)).collect();
+    // Whole lines that go, and private places on the others.
+    let mut gone = vec![false; lines.len()];
+    let orders = [None, Some(Who::Me), Some(Who::Them)].map(|who| (0..lines.len()).filter(|i| who.is_none_or(|w| said[*i].0 == w)).collect::<Vec<_>>());
+    let places = super::import::private_places(&lines, &orders);
+    for of in &orders {
+        let some: Vec<&str> = of.iter().map(|i| lines[*i].as_str()).collect();
+        for n in told_below(&some, &mut own) {
+            gone[of[n]] = true;
+        }
+        for (n, _) in of.iter().enumerate().filter(|(_, i)| labels[**i]) {
+            for i in of[n + 1..].iter().take(BELOW).filter(|i| is_told(bare[**i])) {
+                gone[*i] = true;
+            }
+        }
+        for n in spelled(&of.iter().map(|i| bare[*i]).collect::<Vec<_>>()) {
+            gone[of[n]] = true;
+        }
+    }
+    for ((line, gone), mut places) in lines.iter_mut().zip(gone).zip(places) {
+        if gone {
+            *line = GONE.into();
+        } else if !places.is_empty() {
+            places.sort();
+            let mut some: Vec<Found> = vec![];
+            for (from, to) in places {
+                match some.last_mut() {
+                    Some(l) if from < l.to => l.to = l.to.max(to),
+                    _ => some.push(Found { from, to }),
+                }
+            }
+            *line = replace(line, &some, |_, _| super::import::MASK.into());
+        }
+    }
+    lines
+}
+
+/// The lines below a label that may have its value: a talk has no paragraphs.
+const BELOW: usize = 5;
+/// Digits as they are read out, and what is between them.
+const DIGITS: &str = "0123456789０１２３４５６７８９零〇一二兩三四五六七八九";
+const PAUSES: &str = " -，、,";
+/// Read out at once: a phone number has more, a year fewer.
+const READ: usize = 8;
+/// Said before or after a value, or instead of one.
+const AROUND: [&str; 38] = [
+    "我想一下", "不好意思", "應該就是", "應該是", "好像是", "大概是", "我記得是", "我記得", "然後是", "再來是", "後面是", "接著是", "前面是", "沒錯", "這樣", "謝謝", "可以", "那個", "就是", "然後", "接著", "再來", "it's", "it is", "okay", "yes", "ok", "um", "uh", "是", "嗯", "呃", "喔", "啊", "吧", "對", "好", "欸",
+];
+
+/// Without what is only said around it, and without signs there.
+fn bare_value(line: &str) -> &str {
+    let mut s = line;
+    loop {
+        let t = s.trim_matches(|c: char| !c.is_alphanumeric() && !"%％$＄".contains(c));
+        // "yesterday" doesn't begin with "yes".
+        let whole = |w: &str, next: Option<char>| !w.is_ascii() || !next.is_some_and(|c| c.is_ascii_alphanumeric());
+        let t = AROUND.iter().find_map(|w| t.strip_prefix(w).filter(|r| whole(w, r.chars().next()))).unwrap_or(t);
+        let t = AROUND.iter().find_map(|w| t.strip_suffix(w).filter(|r| whole(w, r.chars().next_back()))).unwrap_or(t);
+        if t == s {
+            return s;
+        }
+        s = t;
+    }
+}
+
+/// Which lines have something secret, by themselves or below what announces it.
+fn told_below(lines: &[&str], own: &mut Own) -> Vec<usize> {
+    let all = lines.join("\n");
+    let mut out = vec![];
+    let (mut n, mut at) = (0, 0);
+    // From where to where each line goes, in characters.
+    let each: Vec<Range> = lines.iter().map(|l| { let from = at; at += l.chars().count() + 1; (from, at - 1) }).collect();
+    for f in found(&all, BELOW, own) {
+        while each[n].1 < f.from {
+            n += 1;
+        }
+        out.extend((n..each.len()).take_while(|i| each[*i].0 < f.to).filter(|i| has(&lines[*i].chars().collect::<Vec<_>>(), |c| c.is_alphanumeric())));
+    }
+    out
+}
+
+/// "我們的 WiFi 密碼是", "my password is", "帳號是多少？"
+fn ends_in_label(line: &str) -> bool {
+    let c: Vec<char> = line.chars().collect();
+    let hints = hints(&c);
+    let Some(last) = hints.last().filter(|h| h.2 != Hint::Key) else { return false };
+    let mut rest: String = c[last.1..].iter().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase();
+    for w in ["我想一下", "我記得", "是什麼", "是多少", "什麼", "多少", "號碼", "如下", "應該", "好像", "就是", "是", "呢", "嗎", "啊", "is", "was"] {
+        rest = rest.replace(w, "");
+    }
+    rest.is_empty() && !["重設", "重置", "忘記", "更換", "reset"].iter().any(|w| (0..last.0).any(|i| at_any(&c, i, w)))
+}
+
+/// Hardly more than a value: digits, also in words, or one word that is
+/// written in no other letters. `s` is a `bare_value`, as in `spelled`.
+fn is_told(s: &str) -> bool {
+    let n = s.chars().filter(|c| c.is_alphanumeric()).count();
+    let digits = n >= 2 && s.chars().all(|c| DIGITS.contains(c) || PAUSES.contains(c));
+    let word = s.is_ascii() && !s.contains(' ') && (n >= 6 || n >= 4 && s.contains(|c: char| c.is_ascii_digit()));
+    digits || word || is_value(&View::new(s).c, false)
+}
+
+/// Eight or more digits in a row, read out one by one. In figures they may as
+/// well be an amount ("12000000").
+pub fn read_out(line: &str) -> bool {
+    line.split(|c: char| c.is_ascii_digit() || !DIGITS.contains(c) && !PAUSES.contains(c)).any(|s| enough(&[s]))
+}
+
+/// So many that nobody would count with them; but not years ("二零二三、二零二四").
+fn enough(read: &[&str]) -> bool {
+    let year = |p: &str| p.chars().count() == 4 && ["19", "20", "一九", "二零", "二〇"].iter().any(|y| p.starts_with(y));
+    let mut pieces = read.iter().flat_map(|s| s.split(|c| PAUSES.contains(c))).filter(|p| !p.is_empty());
+    pieces.clone().map(|p| p.chars().count()).sum::<usize>() >= READ && !pieces.all(year)
+}
+
+/// Lines with digits that are read out, on one or on several in a row.
+fn spelled(lines: &[&str]) -> Vec<usize> {
+    let digit = |c: char| DIGITS.contains(c);
+    let of = |c: char| digit(c) || PAUSES.contains(c);
+    let mut out: Vec<usize> = (0..lines.len()).filter(|i| read_out(lines[*i])).collect();
+    for i in 0..lines.len() {
+        // How the first one ends: "可以打 0912".
+        let first = lines[i];
+        let tail = &first[first.char_indices().rev().take_while(|(_, c)| of(*c)).last().map_or(first.len(), |l| l.0)..];
+        // One with all of them is an amount, or gone already.
+        if !(2..READ).contains(&tail.chars().filter(|c| digit(*c)).count()) {
+            continue;
+        }
+        let (mut read, mut with) = (vec![tail], vec![i]);
+        for (n, s) in lines.iter().enumerate().skip(i + 1) {
+            let head = &s[..s.find(|c| !of(c)).unwrap_or(s.len())];
+            // "六七八，打給我"
+            let whole = head.len() == s.len();
+            if !whole && !(head.ends_with(['，', ',']) && head.chars().filter(|c| digit(*c)).count() >= 3) {
+                break;
+            }
+            if !head.is_empty() {
+                read.push(head);
+                with.push(n);
+            }
+            if !whole {
+                break;
+            }
+        }
+        if with.len() > 1 && enough(&read) {
+            out.extend(with);
+        }
+    }
+    out
+}
+
 /// The text without them, and how many places there were.
 pub fn take_out(text: &str) -> (String, usize) {
     let (mut text, mut n) = (plain(text), 0);
@@ -136,6 +311,16 @@ pub fn replace(text: &str, places: &[Found], mut with: impl FnMut(&Found, String
 /// one, and what is sure is gone from it already. Each goes by itself; after
 /// "the password is as follows:" all goes to the end of the paragraph.
 pub fn lines(text: &str) -> Vec<Found> {
+    on_lines(text, &found(text, usize::MAX, &mut Own::new()))
+}
+
+/// Whether a line is private by itself.
+type Own = HashMap<Vec<char>, bool>;
+
+/// What `lines` goes by. No more than `most` lines below one that announces
+/// something go with it; then each of those is looked at by itself, too. `own`
+/// keeps what was found of single lines, for the next time.
+fn found(text: &str, most: usize, own: &mut Own) -> Vec<Found> {
     let v = View::new(text);
     let c = &v.c[..];
     let mut each: Vec<Range> = vec![];
@@ -148,7 +333,14 @@ pub fn lines(text: &str) -> Vec<Found> {
     // Private details that were taken out of the middle of a word: the rest of
     // it may be a part of a key.
     let cut = |c: &[char]| c.windows(4).any(|w| w[1] == HOLE && w[2] == HOLE && w[0].is_ascii_alphanumeric() && w[3].is_ascii_alphanumeric());
-    let mut hit: Vec<bool> = each.iter().map(|(a, b)| !stopped() && (is_private(&c[*a..*b], false) || cut(&c[*a..*b]))).collect();
+    let mut hit: Vec<bool> = each.iter().map(|(a, b)| {
+        let line = &c[*a..*b];
+        !stopped() && own.get(line).copied().unwrap_or_else(|| {
+            let is = is_private(line, false) || cut(line);
+            own.insert(line.to_vec(), is);
+            is
+        })
+    }).collect();
     for (a, b) in [random(c), commands(c), tables(c), labels(&v)].concat() {
         // Not what was taken out before.
         if !c[a..b].iter().any(|c| c.is_alphanumeric()) {
@@ -166,12 +358,13 @@ pub fn lines(text: &str) -> Vec<Found> {
     while n < each.len() {
         let mut last = n;
         let line = |n: usize| &c[each[n].0..each[n].1];
-        let paragraph = |from: usize| (from..each.len()).find(|n| empty(*n)).unwrap_or(each.len());
+        let bottom = each.len().min((n + 1).saturating_add(most));
+        let paragraph = |from: usize| (from..bottom).find(|n| empty(*n)).unwrap_or(bottom);
         let next = |n: usize| (n + 1..each.len().min(n + 4)).find(|n| !empty(*n));
         if person::heads(line(n)) {
             // All of the list below it, or what is after one empty line.
             let first = if n + 1 < each.len() && empty(n + 1) { n + 2 } else { n + 1 };
-            let end = (first..each.len()).find(|n| empty(*n)).unwrap_or(each.len());
+            let end = paragraph(first);
             if end > first {
                 (hit[n], last) = (true, end - 1);
             }
@@ -182,7 +375,7 @@ pub fn lines(text: &str) -> Vec<Found> {
         } else if let Some(work) = announces(line(n)) {
             // One empty line in between doesn't count.
             let first = if n + 1 < each.len() && empty(n + 1) { n + 2 } else { n + 1 };
-            let end = (first..each.len()).find(|n| empty(*n)).unwrap_or(each.len());
+            let end = paragraph(first);
             if (first..end).any(|n| if work { is_private(line(n), true) } else { has(line(n), |c| c.is_alphanumeric()) }) {
                 (hit[n], last) = (true, end - 1);
             }
@@ -190,7 +383,7 @@ pub fn lines(text: &str) -> Vec<Found> {
         // Whatever the line says of it, what looks like values below it goes.
         if last == n && let Some(plain) = names_one(line(n)) {
             // One with a hint of its own is a place of its own.
-            while let Some(m) = next(last).filter(|m| hints(line(*m)).is_empty() && is_value(line(*m), plain)) {
+            while let Some(m) = next(last).filter(|m| *m < bottom && hints(line(*m)).is_empty() && is_value(line(*m), plain)) {
                 (hit[n], last) = (true, m);
             }
         }
@@ -198,9 +391,9 @@ pub fn lines(text: &str) -> Vec<Found> {
         if hit[n] && a < b {
             out.push(Found { from: v.at[a], to: v.at[b - 1] + 1 });
         }
-        n = last + 1;
+        n = if most == usize::MAX { last + 1 } else { n + 1 };
     }
-    on_lines(text, &out)
+    out
 }
 
 /// A question that only the person can answer, for when a password is lost.
@@ -274,10 +467,29 @@ const NAMES: &[(&str, Hint)] = &[
     ("bearer", Hint::Key), ("auth", Hint::Key), ("authorization", Hint::Key), ("session", Hint::Key), ("sessionid", Hint::Key), ("cookie", Hint::Key), ("cookies", Hint::Key), ("webhook", Hint::Key), ("signature", Hint::Key), ("identified", Hint::Key), ("ssid", Hint::Number), ("mfa", Hint::Number), ("authenticator", Hint::Number), ("keypad", Hint::Number), ("locker", Hint::Number),
 ];
 
+/// The letters that some words begin with, either way they are written: most
+/// letters of a text begin none, and needn't be held against each word.
+struct Begins(Vec<u64>);
+
+impl Begins {
+    fn new<'a>(words: impl IntoIterator<Item = &'a str>) -> Begins {
+        let mut bits = vec![0; 1024];
+        for c in words.into_iter().filter_map(|w| w.chars().next()).flat_map(|c| [c.to_ascii_lowercase(), c.to_ascii_uppercase()]) {
+            bits[c as usize / 64 % 1024] |= 1 << (c as usize % 64);
+        }
+        Begins(bits)
+    }
+
+    fn may(&self, c: char) -> bool {
+        self.0[c as usize / 64 % 1024] >> (c as usize % 64) & 1 == 1
+    }
+}
+
 /// Where the line hints at something, in order.
 fn hints(c: &[char]) -> Vec<(usize, usize, Hint)> {
+    static BEGINS: LazyLock<Begins> = LazyLock::new(|| Begins::new(HINTS.iter().map(|h| h.0)));
     let mut out = vec![];
-    for i in (0..c.len()).filter(|i| !c[*i].is_ascii() || c[*i] == '2') {
+    for i in (0..c.len()).filter(|i| (!c[*i].is_ascii() || c[*i] == '2') && BEGINS.may(c[*i])) {
         // "三大門市" is no door.
         out.extend(HINTS.iter().find(|(w, _)| at(c, i, w) && !(w.ends_with('門') && c.get(i + w.chars().count()).is_some_and(|c| "市檻派診".contains(*c)))).map(|(w, h)| (i, i + w.chars().count(), *h)));
     }
@@ -859,6 +1071,9 @@ impl View {
         let mut v = View { c: vec![], real: vec![], at: vec![] };
         let all: Vec<char> = text.chars().collect();
         let hole = |i: usize| {
+            if all[i] != '［' {
+                return None;
+            }
             let row: Vec<char> = ROW[0].chars().collect();
             if all[i..].starts_with(&row) {
                 let end = run_most(&all, i + row.len(), 9, |c| c.is_ascii_digit());
@@ -1352,8 +1567,9 @@ const CHINESE: [(&str, Kind); 34] = [
 
 /// Names such as DB_PASSWORD, accessToken, "api key" and 密碼.
 fn names(c: &[char]) -> Vec<Label> {
+    static BEGINS: LazyLock<Begins> = LazyLock::new(|| Begins::new(CHINESE.map(|w| w.0)));
     let mut out = vec![];
-    for i in 0..c.len() {
+    for i in (0..c.len()).filter(|i| BEGINS.may(c[*i])) {
         for (word, kind) in CHINESE {
             if at(c, i, word) {
                 out.push(Label { from: i, to: i + word.chars().count(), kind });

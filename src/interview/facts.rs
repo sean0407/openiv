@@ -438,10 +438,8 @@ const RULES: &str = "\
 /// What they said, as it goes to Claude and as it is shown: a line each, from
 /// the first that has room; and whether some of it is missing.
 fn told(log: &Log) -> (Vec<String>, bool) {
-    let lines: Vec<String> = log.lines.iter().filter(|l| l.who == Who::Me && letters(&l.text) > 0).map(|l| secrets::take_out(l.text.trim()).0.replace('\n', " ")).collect();
-    // Together: a label may be on one line, and what it is for on the next.
-    let (masked, _) = import::mask(&lines.join("\n"));
-    let all: Vec<&str> = masked.lines().map(str::trim).collect();
+    let clean = secrets::told(&log.lines);
+    let all: Vec<&str> = clean.iter().filter(|l| l.who == Who::Me && letters(&l.text) > 0).map(|l| l.text.trim()).collect();
     let fits: Vec<&str> = all.iter().copied().filter(|l| l.chars().count() <= SAID).collect();
     let mut room = ROOM;
     let n = fits
@@ -520,7 +518,7 @@ pub fn check(text: &str) -> Result<(), Trouble> {
         Err(Trouble::Little)
     } else if text.chars().count() > LONG {
         Err(Trouble::Long)
-    } else if secrets::take_out(&text).1 + import::mask(&text).1 > 0 {
+    } else if secrets::take_out(&text).1 + import::mask(&text).1 > 0 || secrets::read_out(&text) {
         Err(Trouble::Private)
     } else {
         Ok(())
@@ -1282,6 +1280,15 @@ pub(crate) mod tests {
             (M, "當時是 2024 年"),
             (M, "一天三班，一班八個人"),
             (M, "預算從 300,000 加到 450,000 元"),
+            // Amounts, years and work with secrets.
+            (M, "年營收 35,000,000 元"),
+            (M, "預算 12000000"),
+            (M, "服務 1,200 萬用戶"),
+            (M, "2023 到 2026 年"),
+            (M, "統一發票 2 萬張"),
+            (M, "我負責密碼重設流程的改善，把等待從 3 天降到 1 小時"),
+            (M, "token 用量降了 30%"),
+            (M, "二零二三、二零二四這兩年"),
         ];
         let p = claude(&[Says("".into())]);
         searched(&p, Agreed::practice(), &talk(&said), &[]);
@@ -1307,7 +1314,8 @@ pub(crate) mod tests {
         for text in ["我的電話是零九一二三四五六七八", "打 零九一二 三四五 六七八 找我", "戶頭是八八六六一二三四五五"] {
             assert_eq!(check(text), Err(Trouble::Private), "{text}");
         }
-        for text in ["我帶過三十二個人", "我做過一二三四期的專案", "營收從三千五百萬加到四千兩百萬", "一天三班，一班八個人"] {
+        let amounts = ["年營收 35,000,000 元", "預算 12000000", "服務 1,200 萬用戶", "2023 到 2026 年", "統一發票 2 萬張", "我負責密碼重設流程的改善，把等待從 3 天降到 1 小時", "token 用量降了 30%"];
+        for text in ["我帶過三十二個人", "我做過一二三四期的專案", "營收從三千五百萬加到四千兩百萬", "一天三班，一班八個人"].into_iter().chain(amounts) {
             assert_eq!(check(text), Ok(()), "{text}");
         }
     }

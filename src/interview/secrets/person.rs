@@ -2,7 +2,9 @@
 //! work in care write of illnesses every day ("衛教 300 位糖尿病患者"): that
 //! stays, unless the line says that it is about the person or their family.
 
-use super::{HOLE, at_any, of_work, run_most, text};
+use std::sync::LazyLock;
+
+use super::{Begins, HOLE, at_any, of_work, run_most, text};
 
 /// Illnesses and medicines that hardly mean anything else.
 const ILL: &[&str] = &[
@@ -80,7 +82,8 @@ pub(super) fn health(c: &[char]) -> bool {
     };
     let mut ill = false;
     let mut maybe = false;
-    for i in 0..c.len() {
+    static BEGINS: LazyLock<Begins> = LazyLock::new(|| Begins::new([ILL, MAYBE].concat()));
+    for i in (0..c.len()).filter(|i| BEGINS.may(c[*i])) {
         for (list, sure) in [(ILL, true), (MAYBE, false)] {
             let Some(w) = list.iter().find(|w| stands(c, i, w)) else { continue };
             if about(i) && !care(i + w.chars().count()) {
@@ -111,8 +114,10 @@ fn label(c: &[char], labels: &[&str]) -> bool {
 
 /// Names of the family, and whom to call.
 pub(super) fn family(c: &[char]) -> bool {
-    (0..c.len()).any(|i| {
-        for w in ["緊急聯絡人", "緊急連絡人", "紧急联系人", "emergency contact", "emergency contacts", "emergency_contact", "next of kin"] {
+    const CALLED: [&str; 7] = ["緊急聯絡人", "緊急連絡人", "紧急联系人", "emergency contact", "emergency contacts", "emergency_contact", "next of kin"];
+    static BEGINS: LazyLock<Begins> = LazyLock::new(|| Begins::new([&CALLED, RELATIVES, RELATIVES_ENGLISH].concat()));
+    (0..c.len()).filter(|i| BEGINS.may(c[*i])).any(|i| {
+        for w in CALLED {
             if stands(c, i, w) {
                 let from = i + w.chars().count();
                 let rest = &c[from..c.len().min(from + 60)];

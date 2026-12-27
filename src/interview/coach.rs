@@ -20,7 +20,7 @@ use super::budget::{self, Book, Model, Reserved, Usage};
 use super::cards::{Card, POINTS};
 use super::claude::{Call, Client, KEY, Out, Trouble};
 use super::look::Picture;
-use super::{Log, Phase, Wake};
+use super::{Log, Phase, Wake, Who};
 
 /// How the AI is doing.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -223,6 +223,19 @@ pub(super) fn about(cards: &[Card], job: &str) -> String {
         out += "</經歷卡>\n";
     }
     out
+}
+
+/// `Log::talk` without what is secret or private: from all of it, before only
+/// its end goes. Who said a line is what it begins with; without the
+/// microphone it is all theirs.
+fn clean(heard: &str) -> String {
+    let (mut names, mut said) = (vec![], vec![]);
+    for l in heard.lines() {
+        let (name, who, text) = [("面試官：", Who::Them), ("求職者：", Who::Me)].into_iter().find_map(|(n, w)| Some((n, w, l.strip_prefix(n)?))).unwrap_or(("", Who::Them, l));
+        names.push(name);
+        said.push((who, text));
+    }
+    names.iter().zip(super::secrets::talk(&said)).map(|(n, l)| format!("{n}{l}")).collect::<Vec<_>>().join("\n")
 }
 
 fn request(model: Model, cards: &[Card], job: &str, heard: &str, picture: Option<&Picture>) -> Value {
@@ -1157,7 +1170,7 @@ impl Coach {
     fn ask(&mut self, heard: &str, since: Instant, picture: Option<&Picture>, fresh: bool) -> Result<bool> {
         self.finish(None)?;
         let model = Book::load(&self.book)?.model;
-        let body = request(model, &self.cards, &self.job, heard, picture);
+        let body = request(model, &self.cards, &self.job, &clean(heard), picture);
         let worst = worst(model, &body, picture);
         let Some(reserved) = budget::reserve(&self.book, worst)? else {
             self.show(|s| s.ai = Ai::Limit);
@@ -1980,6 +1993,16 @@ pub(crate) mod tests {
         for bad in ["", "http://localhost:80/", "http://127.0.0.1.example.com/", "https://api.anthropic.com/"] {
             assert!(local(bad.into()).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn what_is_no_secret_goes_along_as_it_was_said() {
+        let said = ["年營收 35,000,000 元", "預算 12000000", "服務 1,200 萬用戶", "2023 到 2026 年", "統一發票 2 萬張", "我負責密碼重設流程的改善，把等待從 3 天降到 1 小時", "token 用量降了 30%"];
+        for who in ["求職者：", "面試官：", ""] {
+            let talk = said.map(|s| format!("{who}{s}")).join("\n");
+            assert_eq!(clean(&talk), talk);
+        }
+        assert_eq!(clean(""), "");
     }
 
     #[test]

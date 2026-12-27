@@ -232,6 +232,9 @@ impl Auto {
             }
             State::Working | State::Failed(_) => return,
         }
+        // Only once, here: what is secret or private doesn't go.
+        let clean = super::secrets::told(&over.log.lines);
+        let talk = over.log.practice.as_ref().map_or(talk, |p| Talk::new(p.questions.clone(), answers(&p.questions, &p.asked, &clean), over.job));
         if !talk.any() {
             now.0 = State::Done(talk.blank());
             return;

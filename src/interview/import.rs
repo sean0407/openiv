@@ -254,6 +254,27 @@ pub fn mask(text: &str) -> (String, usize) {
     (lines.join("\n"), n)
 }
 
+/// Where the same is on each of these lines, when they are read in each of
+/// these orders.
+pub(super) fn private_places(lines: &[String], orders: &[Vec<usize>]) -> Vec<Vec<(usize, usize)>> {
+    let mut out = vec![vec![]; lines.len()];
+    // What a line made of the next one, by what the one before made of it.
+    let mut known: Vec<Vec<(Next, Next)>> = vec![vec![]; lines.len()];
+    for order in orders {
+        let mut next = Next::Any;
+        for n in order {
+            if let Some((_, then)) = known[*n].iter().find(|k| k.0 == next) {
+                next = *then;
+                continue;
+            }
+            let before = next;
+            out[*n].extend(private(&lines[*n].chars().collect::<Vec<_>>(), &mut next));
+            known[*n].push((before, next));
+        }
+    }
+    out
+}
+
 /// What a label or half a link on this line makes of the next one.
 #[derive(Clone, Copy, PartialEq)]
 enum Next {

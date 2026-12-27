@@ -83,6 +83,7 @@ pub fn most(lines: &[Line], cards: &[Card], job: &str) -> f64 {
 }
 
 pub fn start(setup: Setup, lines: &[Line], cards: Vec<Card>, job: &str, wake: Wake) -> Running<Review> {
+    let lines = &super::secrets::told(lines)[..];
     let body = request(lines, &cards, job);
     let cut = !talk(lines).1;
     // Everything a number may come from.
