@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::Lang;
+use super::voice::Say;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -15,6 +16,8 @@ pub struct Prefs {
     /// How much of the window's height the conversation takes, if they dragged
     /// it.
     pub talk: Option<f32>,
+    /// How a practice's questions are said.
+    pub say: Say,
 }
 
 impl Prefs {
@@ -42,6 +45,17 @@ mod tests {
     #[test]
     fn what_older_versions_saved_still_counts() {
         let p: Prefs = serde_json::from_str(r#"{"lang":"English","mic":true}"#).unwrap();
-        assert_eq!(p, Prefs { lang: Lang::English, mic: true, talk: None });
+        assert_eq!(p, Prefs { lang: Lang::English, mic: true, talk: None, say: Say::default() });
+    }
+
+    #[test]
+    fn the_voice_is_remembered() {
+        use super::super::voice::{Pace, Tone};
+        let path = std::env::temp_dir().join(format!("openiv-prefs-{}.json", std::process::id()));
+        let mut p = Prefs { say: Say { pace: Pace::Slower, tone: Tone::Low, ..Say::default() }, ..Prefs::default() };
+        *p.say.picked(Lang::English) = Some("com.apple.voice.premium.en-US.Ava".into());
+        p.save(&path);
+        assert_eq!(Prefs::load(&path), p);
+        std::fs::remove_file(path).unwrap();
     }
 }

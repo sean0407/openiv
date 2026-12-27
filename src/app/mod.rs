@@ -758,6 +758,8 @@ impl App {
             .with_titlebar_transparent(true)
             .with_fullsize_content_view(true)
             .with_title_hidden(true)
+            // REC_GUI_UNSEEN: for REC_GUI_SHOT while someone uses this Mac.
+            .with_visible(std::env::var_os("REC_GUI_UNSEEN").is_none())
             .with_active(!background());
         let window = Arc::new(el.create_window(attrs).expect("create window"));
         // A throwaway instance creates the first surface; the shared one

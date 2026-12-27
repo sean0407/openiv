@@ -27,6 +27,7 @@ use crate::interview::practice;
 use crate::interview::prefs::Prefs;
 use crate::interview::review::{self, Review};
 use crate::interview::vet::{self, Basic, Done, Finding, Vet};
+use crate::interview::voice::{self, Pace, Tone, Trial, Voice};
 use crate::interview::{Agreed, Consent, Interview, Lang, Line, Log, Phase, Plan, Source, Who};
 use crate::settings::Settings;
 use crate::tcc::{self, Status};
@@ -34,6 +35,8 @@ use crate::tcc::{self, Status};
 const ORANGE: Color32 = Color32::from_rgb(0xff, 0x95, 0x00);
 const GREEN: Color32 = Color32::from_rgb(0x28, 0xa7, 0x45);
 const LANGS: [(Lang, &str, bool, &str); 2] = [(Lang::Chinese, "Chinese", true, ""), (Lang::English, "English", true, "")];
+const PACES: [(Pace, &str, bool, &str); 3] = [(Pace::Slower, "Slower", true, ""), (Pace::Normal, "Normal", true, ""), (Pace::Faster, "Faster", true, "")];
+const TONES: [(Tone, &str, bool, &str); 3] = [(Tone::Normal, "Normal", true, ""), (Tone::Calm, "Calm and slow", true, ""), (Tone::Low, "Low", true, "")];
 const WATCHING: &str = "● Watching: a picture goes to Claude whenever it changes.";
 const NO_MIC: &str = "OpenIV may not use the microphone. Allow it in System Settings > Privacy & Security > Microphone.";
 /// Quiet for this long after the start: something may be set up wrong.
@@ -79,6 +82,11 @@ pub struct State {
     leaving: bool,
     /// Claude thinks of questions for a practice interview.
     asking: Option<Running<Vec<String>>>,
+    /// This Mac's voices, once they are known.
+    voices: Vec<Voice>,
+    finding: Option<Receiver<Vec<Voice>>>,
+    /// The voice is being tried.
+    trial: Option<Trial>,
     review: Option<Running<Review>>,
     /// The review is in the saved file.
     review_saved: bool,
@@ -266,6 +274,9 @@ impl State {
             checking: None,
             leaving: false,
             asking: None,
+            voices: vec![],
+            finding: None,
+            trial: None,
             review: None,
             review_saved: false,
             past: past::list(&past::dir()),
@@ -383,6 +394,7 @@ impl State {
     }
 
     pub fn start(&mut self, source: Source) {
+        self.trial = None;
         self.save();
         if self.running() || super::updater::installing() {
             return;
@@ -390,7 +402,7 @@ impl State {
         if let Some(agreed) = self.consent.agreed() {
             let mic = self.mic(&source);
             let denied = self.prefs.mic && mic.is_none() && matches!(source, Source::System);
-            self.live = Some(Interview::start(agreed, source, Plan { cards: self.cards.clone(), job: self.job.clone(), lang: self.lang, mic }, Arc::new(super::wake)));
+            self.live = Some(Interview::start(agreed, source, Plan { cards: self.cards.clone(), job: self.job.clone(), lang: self.lang, mic, say: self.prefs.say.clone() }, Arc::new(super::wake)));
             if denied && let Some(l) = &self.live {
                 l.log().mine.problem = Some(NO_MIC.into());
                 tcc::request_all(false, true, false, Duration::ZERO);
@@ -400,6 +412,7 @@ impl State {
 
     /// A practice interview with these questions.
     pub fn practice(&mut self, questions: Vec<String>, aloud: bool) {
+        self.trial = None;
         self.save();
         if self.running() || super::updater::installing() {
             return;
@@ -408,7 +421,7 @@ impl State {
         let mic = self.mic(&source);
         let denied = mic.is_none() && aloud;
         let cards = self.cards.clone();
-        self.live = Some(Interview::start(Agreed::practice(), source, Plan { cards, job: self.job.clone(), lang: self.lang, mic }, Arc::new(super::wake)));
+        self.live = Some(Interview::start(Agreed::practice(), source, Plan { cards, job: self.job.clone(), lang: self.lang, mic, say: self.prefs.say.clone() }, Arc::new(super::wake)));
         if denied && let Some(l) = &self.live {
             l.log().mine.problem = Some(NO_MIC.into());
             tcc::request_all(false, true, false, Duration::ZERO);
@@ -474,8 +487,20 @@ impl State {
     /// The window opens, or shows the time before an interview again.
     pub fn refresh(&mut self) {
         self.book = Book::load(&Book::path()).ok();
-        self.has_key = KEY.exists();
+        // The stand-in brings its own: the keychain isn't asked.
+        self.has_key = crate::interview::coach::stand_in().is_some() || KEY.exists();
         self.past = past::list(&self.folder);
+        // One may have been downloaded meanwhile.
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let found = voice::voices().unwrap_or_else(|e| {
+                eprintln!("rec: interview: {e:#}");
+                vec![]
+            });
+            let _ = tx.send(found);
+            super::wake();
+        });
+        self.finding = Some(rx);
     }
 
     /// Change the limit or the model.
@@ -486,7 +511,7 @@ impl State {
     /// Ready for the next one, which needs its own consent.
     fn again(&mut self) {
         self.live = None;
-        (self.marking, self.asking, self.review) = (None, None, None);
+        (self.marking, self.asking, self.review, self.trial) = (None, None, None, None);
         (self.review_saved, self.looking, self.deleting, self.past_problem) = (false, None, false, None);
         self.key.clear();
         self.refresh();
@@ -608,7 +633,7 @@ pub fn window(ui: &mut Ui, st: &mut State) {
     }
     // A practice that was being thought of doesn't begin behind another page.
     if log.is_some() || st.import.is_some() || st.looking.is_some() || st.checking.is_some() {
-        st.asking = None;
+        (st.asking, st.trial) = (None, None);
     }
     match &log {
         _ if st.marking.is_some() => marking(ui, st),
@@ -691,6 +716,8 @@ fn practicing(ui: &mut Ui, st: &mut State) {
             let cost = format!("{:.2}", practice::most(&st.cards, &st.job, st.lang) + 0.005);
             w::hint(ui, &tf("Claude thinks of {} questions, this Mac says them aloud, and you answer. The questions cost at most US${}; suggestions while you practice cost what they do in an interview.", &[&practice::QUESTIONS.to_string(), &cost]));
         }
+        w::divider(ui);
+        voicing(ui, st);
         // Why it can't start, or what will be missing.
         let why = if !st.has_key {
             "To start, save a Claude API key above."
@@ -708,6 +735,65 @@ fn practicing(ui: &mut Ui, st: &mut State) {
             ui.add(Label::new(RichText::new(e).size(SECONDARY + 1.0).color(ORANGE)).wrap());
         }
     });
+}
+
+/// A voice's name, and how good it is.
+fn voice_name(v: &Voice, lang: Lang) -> String {
+    let name = tf(match v.quality() {
+        3 => "{} (Premium)",
+        2 => "{} (Enhanced)",
+        _ => "{} (plain)",
+    }, &[&t(v.name())]);
+    if v.lang == lang.locale() { name } else { [&name, "·", &v.lang].join(" ") }
+}
+
+/// Who asks the questions, and how they speak.
+fn voicing(ui: &mut Ui, st: &mut State) {
+    if let Some(v) = st.finding.as_ref().and_then(|r| r.try_recv().ok()) {
+        (st.voices, st.finding) = (v, None);
+    }
+    let lang = st.lang;
+    let all = voice::choices(&st.voices, lang);
+    let mut say = st.prefs.say.clone();
+    let auto = match all.first() {
+        Some(v) => tf("Best one here: {}", &[&voice_name(v, lang)]),
+        None => t(if st.finding.is_some() { "Looking for voices…" } else { "The Mac's own voice" }).into(),
+    };
+    let now = say.chosen(&all, lang).cloned();
+    let label = 76.0;
+    w::field(ui, "Voice", label, |ui| {
+        let shown = now.as_ref().map_or(auto.clone(), |v| voice_name(v, lang));
+        egui::ComboBox::from_id_salt("voice").width(ui.available_width()).truncate().icon(w::popup_chevrons).selected_text(shown).show_ui(ui, |ui| {
+            ui.set_max_width(320.0);
+            if ui.add(Button::selectable(now.is_none(), auto.as_str()).truncate()).clicked() {
+                *say.picked(lang) = None;
+            }
+            for v in &all {
+                if ui.add(Button::selectable(now.as_ref() == Some(v), voice_name(v, lang)).truncate()).clicked() {
+                    *say.picked(lang) = Some(v.id.clone());
+                }
+            }
+        });
+    });
+    w::field(ui, "Speed", label, |ui| ui.push_id("pace", |ui| w::segmented(ui, &mut say.pace, &PACES)));
+    w::field(ui, "Manner", label, |ui| ui.push_id("tone", |ui| w::segmented(ui, &mut say.tone, &TONES)));
+    if say != st.prefs.say {
+        // What is being said is no longer what they picked.
+        (st.trial, st.prefs.say) = (None, say);
+        if !st.locked {
+            st.prefs.save(&Prefs::path());
+        }
+    }
+    let end = st.trial.as_ref().and_then(Trial::end);
+    let on = st.trial.is_some() && end.is_none();
+    if ui.button(t(if on { "Stop" } else { "Hear It" })).clicked() {
+        st.trial = (!on).then(|| Trial::start(st.prefs.say.clone(), lang, Arc::new(super::wake)));
+    } else if let Some(Some(e)) = end {
+        ui.add(Label::new(RichText::new(tf("The voice can't be heard: {}", &[&e])).size(SECONDARY + 1.0).color(ORANGE)).wrap());
+    }
+    if st.finding.is_none() && all.first().is_none_or(|v| v.quality() < 2) {
+        w::hint(ui, "This Mac only has a plain voice, which sounds like a machine. For a natural one, open System Settings > Accessibility > Spoken Content > System voice, choose Manage Voices and download one marked Premium or Enhanced. OpenIV can't download it for you, but uses it once it is there: open this window again.");
+    }
 }
 
 /// Deleting can't be undone: a second click.
@@ -2304,5 +2390,59 @@ mod tests {
         assert_eq!(past::list(&dir).0[0].1.lines[0].text, "最後一句");
         st.delete(None);
         assert!(st.past_problem.is_none() && past::list(&dir).0.is_empty());
+    }
+
+    /// What `add` shows in a window this wide, in Chinese. Nothing may stick
+    /// out on the right or be squeezed into a column of single letters.
+    fn drawn(width: f32, mut add: impl FnMut(&mut Ui)) -> String {
+        crate::i18n::CHINESE_HERE.set(true);
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 6000.0));
+        let mut all = vec![];
+        for n in 0..4 {
+            let input = egui::RawInput { screen_rect: Some(screen), time: Some(n as f64 * 0.05), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| body(ui, "drawn", &mut add));
+            out.textures_delta.clear();
+            all = out.shapes;
+        }
+        fn texts(s: &egui::Shape, out: &mut Vec<(egui::Rect, Arc<egui::Galley>)>) {
+            match s {
+                egui::Shape::Text(t) => out.push((t.visual_bounding_rect(), t.galley.clone())),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, out)),
+                _ => {}
+            }
+        }
+        let mut found = vec![];
+        all.iter().for_each(|s| texts(&s.shape, &mut found));
+        for (rect, g) in &found {
+            let text = g.text();
+            assert!(rect.left() >= 0.0 && rect.right() <= width - 16.0 + 1.0, "sticks out at {rect:?}: {text}");
+            assert!(g.rows.len() < 3 || text.chars().count() / g.rows.len() >= 8, "squeezed into {} rows: {text}", g.rows.len());
+        }
+        found.iter().map(|(_, g)| g.text().to_string() + "\n").collect()
+    }
+
+    #[test]
+    fn the_voices_fit_the_smallest_window_and_say_where_better_ones_are() {
+        let voice = |id: &str, name: &str, quality: u8| -> Voice { serde_json::from_value(serde_json::json!({"id": id, "name": name, "lang": "zh-TW", "quality": quality})).unwrap() };
+        let mut st = State::new();
+        st.for_test(vec![]);
+        st.prefs = Prefs::default();
+        st.lang = Lang::Chinese;
+        st.voices = vec![voice("a.compact", "Meijia", 1)];
+        let plain = drawn(360.0, |ui| w::card(ui, |ui| voicing(ui, &mut st)));
+        for text in ["自動選最好的：美佳（基本）", "沉穩慢速", "低沉", "慢一點", "試聽", "系統設定 > 輔助使用 > 語音內容 > 系統聲音", "不能代你下載"] {
+            assert!(plain.contains(text), "{text}\n{plain}");
+        }
+        st.voices.push(voice("a.premium", &format!("{} (Premium)", "A Very Long Name ".repeat(6)), 3));
+        st.prefs.say.chinese = Some("a.premium".into());
+        let better = drawn(360.0, |ui| w::card(ui, |ui| voicing(ui, &mut st)));
+        assert!(!better.contains("系統設定") && better.contains("A Very Long"), "{better}");
+        // The one they picked is gone: the best one again.
+        st.voices.pop();
+        assert!(drawn(360.0, |ui| w::card(ui, |ui| voicing(ui, &mut st))).contains("自動選最好的：美佳"));
+        st.voices.clear();
+        assert!(drawn(360.0, |ui| w::card(ui, |ui| voicing(ui, &mut st))).contains("這台 Mac 預設的聲音"));
     }
 }

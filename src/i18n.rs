@@ -70,7 +70,17 @@ pub fn set(l: Language) {
 /// `key` in the current language; text without a translation (a device's
 /// name) comes back as it is.
 pub fn t(key: &str) -> &str {
+    #[cfg(test)]
+    if CHINESE_HERE.get() {
+        return translate(true, key);
+    }
     translate(CHINESE.load(Ordering::Relaxed), key)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Chinese for one test, without the others that run meanwhile.
+    pub static CHINESE_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// `t` for a text with a `{}` for each of `args`.
@@ -332,6 +342,29 @@ const ZH: &[(&str, &str)] = &[
     ("Went well", "講得好"),
     ("Could be better", "可以更好"),
     ("You could have said", "可以補上的經歷"),
+    ("Voice", "聲音"),
+    ("Speed", "語速"),
+    ("Manner", "口吻"),
+    ("Slower", "慢一點"),
+    ("Normal", "一般"),
+    ("Faster", "快一點"),
+    ("Calm and slow", "沉穩慢速"),
+    ("Low", "低沉"),
+    ("Hear It", "試聽"),
+    ("Stop", "停止"),
+    ("Best one here: {}", "自動選最好的：{}"),
+    ("Looking for voices…", "正在找這台 Mac 的聲音…"),
+    ("The Mac's own voice", "這台 Mac 預設的聲音"),
+    ("The voice can't be heard: {}", "沒辦法試聽：{}"),
+    ("{} (Premium)", "{}（高音質）"),
+    ("{} (Enhanced)", "{}（增強音質）"),
+    ("{} (plain)", "{}（基本）"),
+    ("Meijia", "美佳"),
+    ("Tingting", "婷婷"),
+    (
+        "This Mac only has a plain voice, which sounds like a machine. For a natural one, open System Settings > Accessibility > Spoken Content > System voice, choose Manage Voices and download one marked Premium or Enhanced. OpenIV can't download it for you, but uses it once it is there: open this window again.",
+        "這台 Mac 目前只有基本聲音，聽起來比較像機器。想要自然一點，請到「系統設定 > 輔助使用 > 語音內容 > 系統聲音」，選「管理聲音」，下載標示「高音質」或「增強音質」的聲音，例如美佳。OpenIV 不能代你下載；下載好後重新打開這個視窗就會自動用上。",
+    ),
     ("Practice next", "下次先練"),
     ("{} lines were left out: their numbers or cards don't exist.", "已略過 {} 行：數字或經歷卡對不上。"),
     ("macOS can't say the question", "macOS 無法唸出題目"),
