@@ -12,12 +12,21 @@
 //!   file or folder is made. It starts with a click, never by itself: it costs.
 //! - What goes to Claude is what the person said ([`Who::Me`]), a line each with
 //!   its number, and nothing else: no word of the other side, no question of a
-//!   practice, neither the job nor the cards. Before that, `secrets::take_out`
-//!   and `import::mask` go over each line, and `<` and `>` are replaced as
+//!   practice, neither the job nor the cards. What is secret or private is out
+//!   of it first (see "What never leaves"), and `<` and `>` are replaced as
 //!   everywhere. The rules ("system") hold nothing of it.
+//! - The rules also tell Claude not to write down other people's names and
+//!   private details, nor customers, products and revenue that aren't public.
+//! - A line of theirs with words of the other side in it doesn't go, and so can't
+//!   be kept: the loudspeakers were heard too, or it was read aloud, and nobody
+//!   can tell where that ends. It is one if [`ECHO`] units in a row, wherever in
+//!   it, are also in what the other side said (all of it together) or in a
+//!   question of the practice; a Chinese character is a unit, and so is a word or
+//!   number of other letters; signs and spaces don't count. Fewer are only the
+//!   question taken up again ("帶團隊的經驗，我有三年").
 //! - Lines of more than [`SAID`] characters don't go, nor do the first ones if
-//!   all together have more than [`ROOM`]; then [`Found::cut`] is true. A line
-//!   goes whole or not at all.
+//!   all together have more than [`ROOM`]. If any line is missing for this or for
+//!   the reason before, [`Found::cut`] is true. A line goes whole or not at all.
 //! - It is a [`Running`]: written into the month's book before it is sent and set
 //!   right after, as every call. With the limit in the way nothing is sent.
 //!   [`most`] is what it can cost.
@@ -34,15 +43,60 @@
 //! that line, counting the same thing (`coach::holds`); if the words are also in
 //! something that the other side said or in a question of the practice (letters
 //! only, `import::bare`): then they were read aloud or came from the
-//! loudspeakers; or if [`check`] has something against the fact. One that is
+//! loudspeakers; if they leave out a no that is before them in the same clause;
+//! or if [`check`] has something against the fact. One that is
 //! remembered already, or came before in the same answer, is left out without
 //! being counted. At most [`FOUND`] come.
 //!
-//! A [`New`] holds the *whole* line, not only the words that Claude picked: "我沒
-//! 有帶過人" must never show as "帶過人". There are no rules that try to tell a
-//! no from a yes; the person sees all of it and decides. It can't be made in
-//! another way than by [`find`]: so nothing can be remembered without consent.
-//! It is only in memory and gone with the interview, like its text.
+//! A clause goes from a sign (，。；：！？ and , . ; : ! ?) or the beginning of the
+//! line, or from "但", "可是", "不過", "而是", "所以", "but", "so" or "although", to
+//! the next. A no is 不, 沒, 無, 未, 別 or 非, or "no", "not", "never", "without",
+//! "cannot" or a word in "n't" (also with ’): "我沒有帶過人" can't be quoted as "帶過
+//! 人", nor "I have never led a team" as "led a team", however much is between them.
+//! It is none in "不只", "不但", "不僅", "不錯", "不斷", "差不多", "特別", "未來", "無論",
+//! "非常" and "not only". With the no inside, the words are fine.
+//!
+//! A [`New`] holds the *whole* line, not only the words that Claude picked. The
+//! fact is in Claude's words, and may say what the person didn't: no rule here can
+//! tell. The window says so at each one, next to the line; the person decides. It
+//! can't be made in another way than by [`find`]: so nothing can be remembered
+//! without consent. It is only in memory and gone with the interview, like its
+//! text.
+//!
+//! An answer that was cut off at the length limit is `Done(false)`: what came is
+//! good, but there may have been more, and the window says so.
+//!
+//! # What never leaves
+//!
+//! Speech comes in lines that end anywhere: "WiFi 密碼" is one, "八八六六一二三四" the
+//! next. So what is secret or private is looked for in *all of the talk together*,
+//! before it is divided into lines and before anything is cut to the room there
+//! is. This holds for every way out of a talk: this search, `score`, `review` and
+//! the live suggestions (`coach`), where nothing was taken out before. What is out
+//! doesn't go to Claude, isn't in `facts.json` (neither in `text` nor in `said`)
+//! and doesn't show as "You said". (The talk itself, on the screen and in the
+//! interview's own file, stays as it was heard: it is the person's.)
+//!
+//! - What `secrets::take_out` and `import::mask` find when the lines are put
+//!   together, one speaker's by themselves and both together: the label may be in
+//!   their question and the value in the answer.
+//! - A label at the end of a line, also with "是", "是什麼" or "多少" after it, and what
+//!   looks like its value in one of the next *five* lines, whoever says them, with
+//!   empty ones and others ("嗯，然後呢？") in between. The value may be on several
+//!   lines itself, and in words ("八八六六一二三四").
+//! - Eight or more digits read out one by one ("零九一二三四五六七八"), on one line or
+//!   on lines in a row that have hardly anything else. [`check`] knows these, too:
+//!   [`Trouble::Private`].
+//! - No more than that. A talk has no paragraphs: that someone says "安全性問題" may
+//!   take out the five lines below, never the rest of the interview, and "我帶三個人"
+//!   after "密碼重設的流程" stays.
+//! - It takes a while (some hundredths of a second for two hours of talk). Never in
+//!   every frame of the window (`review::most` is called in each), and in the live
+//!   interview only when something is sent, not at each look at the text.
+//!
+//! No program can tell other people's private details or a company's secrets in
+//! plain words ("王經理離婚了", "下一季要出的新品"). Nothing here claims to: the rules ask
+//! Claude to leave them out, and the window asks the person.
 //!
 //! # What is kept
 //!
@@ -92,6 +146,20 @@
 //! "40%", "3 萬" / "30,000"), nor does a line that only says more or less ("從 1 分鐘
 //! 縮到 5 秒" / "縮到 5 秒"), nor a number that only names something ("第 3 件",
 //! "編號 12 的專案"). It happens on this Mac, without Claude.
+//!
+//! The same amount in another unit is the same, and another one isn't: seconds,
+//! minutes and hours ("3 分鐘" / "180 秒", "1 小時" / "60 分", "半小時"); days and weeks;
+//! months and years; 千, 萬, "k" and "thousand". So it is in the other language:
+//! the units, and for what they are about 團隊 team, 客戶 customer or client, 訂單
+//! order, 錯誤 error, 成本 cost, 營收 revenue, 回覆 reply or response, 專案 project.
+//! Of an order, a customer or a project it doesn't matter if it is counted with
+//! 張, 筆, 位, 個 or without.
+//!
+//! Known limits, where nothing is found and only the person can tell: other words
+//! that are the same in two languages; days against months or years, hours against
+//! days; money in two currencies; "一個半小時" and "兩三百"; "約", "以上" and the like,
+//! which count as the number itself; and two lines about the same thing in quite
+//! other words.
 //!
 //! Nothing is ever replaced by itself. A fact that clashes is shown next to the
 //! other line, can be remembered, and *isn't used* until one of them is changed or
@@ -183,6 +251,10 @@ pub const SAID: usize = 1_000;
 pub const ROOM: usize = 20_000;
 /// That Claude may come up with at once.
 pub const FOUND: usize = 10;
+/// Characters or words in a row that the other side said too, so that it isn't
+/// only the question taken up again.
+#[allow(dead_code)] // Not built yet: goes with the first use.
+pub const ECHO: usize = 8;
 /// A bigger file isn't ours.
 pub const BYTES: u64 = 4_000_000;
 /// For another OpenIV to be done with the file.
@@ -1108,6 +1180,245 @@ pub(crate) mod tests {
         assert!(sent.find('1').unwrap() < sent.find(MINE[0]).unwrap(), "{sent}");
     }
 
+    // What never leaves. Every number and word here is made up.
+
+    const M: Who = Who::Me;
+    const T: Who = Who::Them;
+
+    /// What was said, and what may not leave of it.
+    fn secret() -> Vec<(Vec<(Who, &'static str)>, &'static [&'static str])> {
+        vec![
+            (vec![(M, "密碼："), (M, "sunflower2024")], &["sunflower2024"]),
+            (vec![(M, "WiFi 密碼"), (M, "八八六六一二三四")], &["八八六六", "一二三四"]),
+            // They say something in between.
+            (vec![(M, "WiFi 密碼"), (T, "嗯，然後呢？"), (M, "八八六六一二三四")], &["八八六六", "一二三四"]),
+            (vec![(M, "WiFi 密碼"), (M, " "), (M, "八八六六一二三四")], &["八八六六", "一二三四"]),
+            // On more than two lines.
+            (vec![(M, "我們的 WiFi 密碼是"), (M, "八八六六"), (M, "一二三四")], &["八八六六", "一二三四"]),
+            (vec![(M, "我家的 WiFi 密碼是"), (M, "sunflower"), (M, "2024")], &["sunflower"]),
+            (vec![(M, "提款卡密碼是"), (M, " "), (T, "不用告訴我"), (M, "嗯"), (M, "七七三九")], &["七七三九"]),
+            // They ask for it.
+            (vec![(T, "你們的 WiFi 密碼是什麼？"), (M, "八八六六一二三四")], &["八八六六", "一二三四"]),
+            (vec![(T, "公司的 WiFi 密碼是多少"), (M, "我想一下"), (M, "sunflower2024")], &["sunflower2024"]),
+            (vec![(M, "my password is"), (T, "go on"), (M, "sunflower2024")], &["sunflower2024"]),
+            // Digits, one by one.
+            (vec![(M, "我的電話是零九一二三四五六七八")], &["零九一二", "三四五六"]),
+            (vec![(M, "我的電話是"), (M, "零九一二"), (T, "好"), (M, "三四五"), (M, "六七八")], &["零九一二", "三四五", "六七八"]),
+            (vec![(M, "可以打"), (M, "0912"), (M, "345678")], &["0912", "345678"]),
+        ]
+    }
+
+    /// Right below a secret; these may go with it.
+    const NEXT: [&str; 5] = ["好，我們接著說", "排班是我排的", "庫存也是我管", "新人由我來帶", "每週開一次會"];
+
+    /// The end of a practice in which this was said, and something harmless
+    /// before it and further below.
+    fn talk(of: &[(Who, &str)]) -> Log {
+        let mut log = practiced(&[MINE[3]]);
+        log.lines.extend(of.iter().chain(&NEXT.map(|n| (M, n))).chain(&[(M, MINE[2])]).enumerate().map(|(i, (who, text))| line(*who, text, 30.0 + i as f64 * 5.0)));
+        log
+    }
+
+    #[test]
+    fn nothing_secret_is_sent_kept_or_shown_wherever_the_lines_end() {
+        let mut bad = vec![];
+        for (said, secrets) in secret() {
+            let log = talk(&said);
+            // Claude would point at every line, with whatever is on it.
+            let reply: String = (1..14).flat_map(|n| said.iter().map(move |(_, t)| format!("- [{n}] 我用過{t} || {t}\n"))).collect();
+            let p = claude(&[Says(reply)]);
+            let (f, s) = searched(&p, Agreed::practice(), &log, &[]);
+            assert_eq!(s, State::Done(true));
+            let sent = p.sent.recv_timeout(SOON).unwrap()["messages"].to_string();
+            let home = Home::new();
+            std::fs::create_dir_all(home.store().dir).unwrap();
+            f.news.iter().for_each(|n| drop(home.store().confirm(n, n.text())));
+            if secrets.iter().any(|s| sent.contains(s)) {
+                bad.push(format!("sent: {said:?}"));
+            }
+            if f.news.iter().any(|n| secrets.iter().any(|s| n.text().contains(s) || n.said().contains(s))) {
+                bad.push(format!("shown: {said:?}"));
+            }
+            if !home.having(secrets).is_empty() {
+                bad.push(format!("kept: {said:?}"));
+            }
+            assert!(sent.contains(MINE[3]) && sent.contains(MINE[2]), "the rest goes: {sent}");
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    /// The label may be on a line for which there is no room.
+    #[test]
+    fn what_is_secret_is_out_before_there_is_no_room_for_its_label() {
+        let sent = |mine: &[&str]| {
+            let p = claude(&[Says("".into())]);
+            searched(&p, Agreed::practice(), &practiced(mine), &[]);
+            p.sent.recv_timeout(SOON).unwrap()["messages"].to_string()
+        };
+        let value = "八八六六一二三四";
+        // The lines after it leave room for the value alone.
+        let left = ROOM - value.chars().count() - 2;
+        let mut rest: Vec<String> = (0..left / 500).map(|_| "我說了很多話啊啊啊啊".repeat(50)).collect();
+        rest.push("我".repeat(left % 500));
+        let mine: Vec<&str> = ["我們的 WiFi 密碼", value].into_iter().chain(rest.iter().map(String::as_str)).collect();
+        assert!(!sent(&mine).contains("八八六六"));
+        let long = format!("{}我們的 WiFi 密碼", "我說了很多話".repeat(SAID / 6));
+        assert!(long.chars().count() > SAID && !sent(&[&long, value, MINE[3]]).contains("八八六六"));
+    }
+
+    #[test]
+    fn what_is_no_secret_goes_as_it_was_said() {
+        let said = [
+            (T, "你怎麼處理密碼重設的流程？"),
+            (M, "我先確認身分，再寄一次性連結給他"),
+            (M, "每天大概三十件"),
+            (T, "那帳號被盜呢"),
+            (M, "我會先停用，二十分鐘內通知客戶"),
+            (M, "我們把密碼政策改成十二碼以上"),
+            (M, "一年內沒有發生過外洩"),
+            (M, "我負責登入和權限的功能"),
+            (M, "我帶三個人做了半年"),
+            (M, "上線之後錯誤率由 12% 降到 3%"),
+            (M, "當時是 2024 年"),
+            (M, "一天三班，一班八個人"),
+            (M, "預算從 300,000 加到 450,000 元"),
+        ];
+        let p = claude(&[Says("".into())]);
+        searched(&p, Agreed::practice(), &talk(&said), &[]);
+        let sent = p.sent.recv_timeout(SOON).unwrap()["messages"].to_string();
+        for (_, m) in said.iter().filter(|l| l.0 == M) {
+            assert!(sent.contains(m), "{m}: {sent}");
+        }
+        // What may be one takes only what is right below it along.
+        let after: Vec<String> = (0..20).map(|i| format!("後來我做了編號 {i} 的專案，也負責驗收")).collect();
+        for ask in ["你們的安全性問題都怎麼回答", "帳號密碼如下"] {
+            let said: Vec<(Who, &str)> = [(T, ask), (M, "WiFi 密碼"), (M, "sunflower2024")].into_iter().chain(after.iter().map(|a| (M, a.as_str()))).collect();
+            for log in [talk(&said), talk(&said[1..])] {
+                searched(&p, Agreed::practice(), &log, &[]);
+                let sent = p.sent.recv_timeout(SOON).unwrap()["messages"].to_string();
+                assert!(!sent.contains("sunflower"));
+                assert!(after[6..].iter().all(|a| sent.contains(a.as_str())), "after {ask}: {sent}");
+            }
+        }
+    }
+
+    #[test]
+    fn digits_read_out_are_private_too() {
+        for text in ["我的電話是零九一二三四五六七八", "打 零九一二 三四五 六七八 找我", "戶頭是八八六六一二三四五五"] {
+            assert_eq!(check(text), Err(Trouble::Private), "{text}");
+        }
+        for text in ["我帶過三十二個人", "我做過一二三四期的專案", "營收從三千五百萬加到四千兩百萬", "一天三班，一班八個人"] {
+            assert_eq!(check(text), Ok(()), "{text}");
+        }
+    }
+
+    /// The score, the review and the live suggestions have the same words.
+    #[test]
+    fn nothing_secret_goes_to_the_score_or_the_review() {
+        let mut bad = vec![];
+        let review = |log: &Log| {
+            let p = claude(&[Says("".into())]);
+            let _r = crate::interview::review::start(p.setup(), &log.lines, vec![], "", Arc::new(|| {}));
+            p.sent.recv_timeout(SOON).unwrap()["messages"].to_string()
+        };
+        let score = |log: &Log| {
+            let (p, mut a) = (claude(&[Never]), crate::interview::score::Auto::default());
+            a.step(crate::interview::score::Over { agreed: Agreed::practice(), log, job: "" }, || p.setup(), Arc::new(|| {}));
+            p.sent.recv_timeout(SOON).unwrap()["messages"].to_string()
+        };
+        for (said, secrets) in secret() {
+            let log = talk(&said);
+            for (to, sent) in [("review", review(&log)), ("score", score(&log))] {
+                assert!(sent.contains(MINE[3]) && sent.contains(MINE[2]), "the rest goes to the {to}: {sent}");
+                if secrets.iter().any(|s| sent.contains(s)) {
+                    bad.push(format!("to the {to}: {said:?}"));
+                }
+            }
+        }
+        // Where it is cut: the label is gone, or half of the number.
+        let much = "我說了很多話".repeat(100_000 / 6 - 2);
+        if review(&talk(&[(M, "我們的 WiFi 密碼"), (M, "八八六六一二三四"), (M, &much)])).contains("八八六六") {
+            bad.push("to the review, at the cut".into());
+        }
+        for before in 0..8 {
+            let much = "我".repeat(crate::interview::score::ROOM - MINE[3].chars().count() - 2 - before);
+            if score(&{ let mut log = practiced(&[MINE[3]]); log.lines.push(line(M, &format!("{much}0912-345-678"), 40.0)); log }).contains("0912") {
+                bad.push(format!("to the score, at the cut: {before}"));
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    #[test]
+    fn nothing_secret_goes_along_with_a_live_question() {
+        let mut bad = vec![];
+        // All at once: each takes a while.
+        let mut all: Vec<_> = secret().into_iter().map(|(said, secrets)| (said.into_iter().map(|(w, t)| (w, t.to_string())).collect::<Vec<_>>(), secrets)).collect();
+        // Only the last of the talk goes: the label is before that.
+        for n in 0..8 {
+            all.push((vec![(M, "我們的 WiFi 密碼".into()), (T, "嗯，然後呢？".into()), (M, "sunflower2024".into()), (M, "我".repeat(1_500 - 125 - MINE[2].chars().count() + n * 6))], &["sunflower", "2024"]));
+        }
+        let going: Vec<_> = all
+            .into_iter()
+            .map(|(said, secrets)| {
+                let p = claude(&[Never]);
+                let iv = interview(&p, vec![card("門市", "帶領 8 位正職")], r#"echo '{"type":"ready"}'; exec sleep 30"#);
+                {
+                    let mut l = iv.log();
+                    l.mine.on = true;
+                    let log = talk(&said.iter().map(|(w, t)| (*w, t.as_str())).collect::<Vec<_>>());
+                    l.lines = log.lines;
+                    l.lines.push(line(T, "你帶過多大的團隊？", 900.0));
+                }
+                (iv, p, said, secrets)
+            })
+            .collect();
+        for (_iv, p, said, secrets) in going {
+            let sent = p.sent.recv_timeout(SOON).unwrap()["messages"].to_string();
+            assert!(sent.contains("你帶過多大的團隊") && sent.contains(MINE[2]), "the rest goes: {sent}");
+            if secrets.iter().any(|s| sent.contains(s)) {
+                bad.push(said.iter().map(|l| l.1.chars().take(20).collect()).collect::<Vec<String>>());
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    #[test]
+    fn the_rules_ask_to_leave_others_and_secrets_out() {
+        let p = claude(&[Says("".into())]);
+        searched(&p, Agreed::practice(), &practiced(&MINE), &[]);
+        let rules = p.sent.recv_timeout(SOON).unwrap()["system"].to_string();
+        for w in ["別人的姓名", "個資", "未公開的客戶", "產品", "營收"] {
+            assert!(rules.contains(w), "{w}: {rules}");
+        }
+    }
+
+    #[test]
+    fn a_line_with_the_other_sides_words_in_it_doesnt_go() {
+        let mut log = practiced(&[
+            // The question or their words, with something of one's own.
+            "你帶過最大的團隊有幾個人？我帶過 8 個人的門市",
+            "對，我們公司有900位員工，分成14個部門，我是做營運的",
+            // What they said on two lines.
+            "先看過你的履歷再聊聊排班，我會先看來客數",
+            "how do you handle customer complaints about late refunds I call them back",
+            // Only the question taken up again.
+            "帶過最大的團隊，我那次是 12 個工讀生",
+            "customer complaints about late refunds, I call them back within 2 days",
+        ]);
+        log.lines.extend([line(T, "我先看過你的履歷", 11.0), line(T, "再聊聊排班", 13.0), line(T, "How do you handle customer complaints about late refunds?", 15.0)]);
+        let p = claude(&[Says("- [1] 我帶過 12 個工讀生 || 我那次是 12 個工讀生\n- [2] 我帶過 8 個人 || 我帶過 8 個人的門市\n- [3] 我會先看來客數 || 我會先看來客數".into())]);
+        let (f, _) = searched(&p, Agreed::practice(), &log, &[]);
+        let sent = p.sent.recv_timeout(SOON).unwrap()["messages"].to_string();
+        for not in ["8 個人的門市", "我是做營運的", "我會先看來客數", "I call them back\\n", "900"] {
+            assert!(!sent.contains(not), "{not}: {sent}");
+        }
+        assert!(!sent.contains("how do you handle"), "{sent}");
+        assert!(sent.contains("[1] 帶過最大的團隊，我那次是 12 個工讀生") && sent.contains("[2] customer complaints about late refunds, I call"), "{sent}");
+        assert_eq!(f.news.iter().map(New::said).collect::<Vec<_>>(), ["帶過最大的團隊，我那次是 12 個工讀生"], "{f:?}");
+        assert!(f.cut, "and it says so");
+    }
+
     #[test]
     fn it_counts_for_the_month_and_stops_at_its_limit() {
         let (p, log) = (claude(&[Says(format!("- [4] 我做了 6 套系統 || {}", MINE[3]))]), practiced(&MINE));
@@ -1159,6 +1470,40 @@ pub(crate) mod tests {
         assert!(!f.cut);
     }
 
+    #[test]
+    fn a_no_before_the_words_cant_be_left_out() {
+        let mut bad = vec![];
+        for (said, quote, fine) in [
+            ("我沒有真的帶過一個團隊", "帶過一個團隊", false),
+            ("我從來沒有在倉庫裡管理過庫存", "管理過庫存", false),
+            ("那個案子不是我一個人完成整個系統", "一個人完成整個系統", false),
+            ("我還未正式負責過門市營運", "負責過門市營運", false),
+            ("我很會排班，但是沒有真的帶過一個團隊", "帶過一個團隊", false),
+            ("I have never really led a team of sales", "led a team of sales", false),
+            ("I didn’t actually build the whole system", "build the whole system", false),
+            ("I can't say that I managed the budget", "I managed the budget", false),
+            ("We went live without ever testing the new system", "testing the new system", false),
+            // It is about something else, or there is none.
+            ("我沒有證照，但是我帶過一個團隊", "我帶過一個團隊", true),
+            ("我沒有證照但是帶過一個團隊", "帶過一個團隊", true),
+            ("我不只管理過庫存，也負責排班", "管理過庫存", true),
+            ("我特別負責過門市營運", "負責過門市營運", true),
+            ("我們不斷改進，管理過庫存", "管理過庫存", true),
+            ("I have no certificate, but I led a team of sales", "I led a team of sales", true),
+            ("I not only led a team of sales", "led a team of sales", true),
+            ("I know how to build the whole system", "build the whole system", true),
+            // The no is there.
+            ("我沒有真的帶過一個團隊", "我沒有真的帶過一個團隊", true),
+        ] {
+            let f = found(&[said], &[], &format!("- [1] {quote} || {quote}"));
+            assert_eq!(f.news.len() + f.dropped, 1);
+            if (f.news.len() == 1) != fine {
+                bad.push((said, quote, fine));
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
     /// "我沒有帶過人" must not come back as something they did, unseen.
     #[test]
     fn the_whole_line_is_there_whatever_claude_picked_of_it() {
@@ -1172,8 +1517,9 @@ pub(crate) mod tests {
     /// What they read aloud, and what the loudspeakers said.
     #[test]
     fn what_the_other_side_said_is_never_theirs() {
-        let mine = ["你帶過最大的團隊有幾個人，嗯，我想一下", "我們公司有900位員工 分成14個部門", "我帶過 8 個人的團隊"];
-        let all = "- [1] 我帶過最大的團隊 || 帶過最大的團隊有幾個人\n- [2] 公司有 900 位員工 || 公司有900位員工\n- [3] 我帶過 8 個人 || 我帶過 8 個人的團隊";
+        // Too little of it for the line to be left out, but it is all of the quote.
+        let mine = ["帶過最大的團隊，嗯，我想一下", "有900位員工 我知道", "我帶過 8 個人的團隊"];
+        let all = "- [1] 我帶過最大的團隊 || 帶過最大的團隊\n- [2] 有 900 位員工 || 有900位員工\n- [3] 我帶過 8 個人 || 我帶過 8 個人的團隊";
         let f = found(&mine, &[], all);
         assert_eq!(f.news.iter().map(New::text).collect::<Vec<_>>(), ["我帶過 8 個人"], "{f:?}");
         assert_eq!(f.dropped, 2);
@@ -1632,6 +1978,50 @@ pub(crate) mod tests {
             assert!(!clash(text, on), "{text} / {on}");
         }
         assert!(clash("我帶的團隊有 160 人", "帶領 150 人的團隊"), "it does look");
+    }
+
+    #[test]
+    fn numbers_in_another_unit_or_language_are_held_against_each_other() {
+        let mut bad = vec![];
+        for (text, on, other) in [
+            ("回覆時間縮到 3 分鐘", "回覆時間縮到 240 秒", true),
+            ("回覆時間縮到 3 分鐘", "回覆時間縮到 180 秒", false),
+            ("教育訓練是 1 小時", "教育訓練是 90 分鐘", true),
+            ("教育訓練是 1 小時", "教育訓練是 45 分", true),
+            ("教育訓練是 1 小時", "教育訓練是 60 分", false),
+            ("教育訓練是 1.5 小時", "教育訓練是 90 分鐘", false),
+            ("教育訓練是半小時", "教育訓練是 30 分鐘", false),
+            ("教育訓練是半小時", "教育訓練是 40 分鐘", true),
+            ("搬遷專案做了 2 週", "搬遷專案做了 10 天", true),
+            ("搬遷專案做了兩週", "搬遷專案做了 14 天", false),
+            ("搬遷專案做了 1 年", "搬遷專案做了 6 個月", true),
+            ("搬遷專案做了 1 年", "搬遷專案做了 12 個月", false),
+            ("活動預算是 3 萬元", "活動預算是 3 千元", true),
+            ("活動預算是 3 萬元", "活動預算是 30 千元", false),
+            ("活動預算是 3 萬元", "活動預算是 30,000 元", false),
+            ("每月處理 3k 張訂單", "每月處理 5,000 張訂單", true),
+            ("每月處理 3k 張訂單", "每月處理 3,000 張訂單", false),
+            // In two languages.
+            ("The reply time is 3 minutes", "回覆時間是 5 分鐘", true),
+            ("The reply time is 3 minutes", "回覆時間是 3 分鐘", false),
+            ("The reply time is 3 minutes", "回覆時間是 180 秒", false),
+            ("I led a team of 20 people", "帶領 30 人的團隊", true),
+            ("I led a team of 20 people", "帶領 20 人的團隊", false),
+            ("I handle 300 orders a month", "每月處理 500 張訂單", true),
+            ("I handle 300 orders a month", "每月處理 300 張訂單", false),
+            ("The error rate fell to 3%", "錯誤率降到 5%", true),
+            ("The error rate fell to 3%", "錯誤率降到 3%", false),
+            ("我的 team 有 20 個人", "帶領 30 人的團隊", true),
+            ("我服務過 40 customers", "服務過 60 位客戶", true),
+            // Not the same thing.
+            ("教育訓練是 1 小時", "每筆退貨處理 5 分鐘", false),
+            ("The reply time is 3 minutes", "錯誤率降到 5%", false),
+        ] {
+            if clash(text, on) != other {
+                bad.push((text, on, other));
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
     }
 
     #[test]

@@ -1,6 +1,10 @@
 //! After an interview: how each question went, by Claude. What it says about
 //! numbers and cards is held against the text and the cards, as in the
 //! interview itself.
+//!
+//! What is secret or private is out of the talk before it goes, looked for in all
+//! of it together and before its beginning is cut off (`facts`, "What never
+//! leaves"). [`most`] is called in every frame: it must not look for it.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};

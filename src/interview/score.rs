@@ -13,7 +13,9 @@
 //!   said aloud. Without what only leads on ("好，下一題，謝謝") it has six
 //!   letters or more, or it is none: no points, and it doesn't count in the
 //!   total. With no answer at all there is no call.
-//! - What goes to Claude: the questions, the answers and the job. No cards.
+//! - What goes to Claude: the questions, the answers and the job. No cards. What
+//!   is secret or private is out of the answers first, looked for in all of the
+//!   talk together and before they are cut (`facts`, "What never leaves").
 //!   All of it is data: `<` and `>` are replaced as everywhere, and the rules
 //!   ("system") hold nothing of it.
 //! - At most [`TRIES`] calls, all of them within [`WITHIN`]. A second one only
@@ -595,6 +597,9 @@ pub(crate) mod tests {
         Slow(Duration, &'static str),
         /// The connection breaks in the middle of it.
         Breaks,
+        /// It began, and then says that something went wrong.
+        #[allow(dead_code)]
+        Fails,
         Never,
     }
     pub(crate) use Reply::*;
@@ -646,6 +651,7 @@ pub(crate) mod tests {
                     Says(t) => stream(t, "end_turn"),
                     Cut(t) => stream(t, "max_tokens"),
                     No(head) => format!("HTTP/1.1 {head}\r\nconnection: close\r\n\r\n{{\"type\":\"error\",\"error\":{{\"message\":\"no\"}}}}"),
+                    Fails => stream("- ", "end_turn").split("data: {\"delta\":{\"stop_reason").next().unwrap().to_string() + "data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n",
                     Breaks => stream("Q: 1", "end_turn").split("data: {\"delta\":{\"stop_reason").next().unwrap().into(),
                     Slow(after, t) => {
                         std::thread::sleep(*after);

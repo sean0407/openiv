@@ -411,6 +411,8 @@ impl Log {
     }
 
     /// What both said lately, for Claude; without the microphone, only theirs.
+    /// What is secret or private is still in it: that is out only when it is sent
+    /// (`facts`, "What never leaves"), as this is looked at many times a second.
     fn talk(&self) -> String {
         if !self.mine.on {
             return self.text();
@@ -557,6 +559,8 @@ impl Interview {
         wait(&|| iv.log().phase == Phase::Listening);
         let _ = std::fs::remove_file(&helper);
         let shown = practice::Shown { at: asked.len() - 1, asked, questions, ..practice::Shown::default() };
+        // As with a microphone, if they said something.
+        iv.log().mine.on = lines.iter().any(|l| l.who == Who::Me);
         (iv.log().practice, iv.log().lines) = (Some(shown), lines);
         iv.stop();
         wait(&|| iv.is_over());

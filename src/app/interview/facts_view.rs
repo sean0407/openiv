@@ -13,10 +13,21 @@
 //!   Claude reads, one line. Then each possible fact in a card of its own, marked
 //!   "To confirm": a field with Claude's words to change, below it the whole line
 //!   that the person said, and the two buttons. Nothing is ticked beforehand and
-//!   there is no button for all of them. What clashes stands right there, with the
+//!   there is no button for all of them. Each says that Claude put it in its own
+//!   words and is to be held against the line below it; and above the first one it
+//!   says not to remember other people's private details or company secrets, which
+//!   OpenIV can't tell. What clashes stands right there, with the
 //!   other line. A confirmed one becomes one line, one that is left out too. If it
 //!   can't be remembered it says why, and what they typed is still there.
 //!   Leaving (New Interview, closing the window) forgets what isn't confirmed.
+//!   While Claude reads it says so beforehand: leaving stops it, what it cost so
+//!   far counts (in the month's book too), and nothing is kept.
+//! - **An answer that was cut off** (`State::Done(false)`) isn't like a whole one:
+//!   it says that there may be more, also if nothing was found ("found nothing"
+//!   would be wrong). What came is decided first; until then it only says that one
+//!   can try again after that. Then there is "Try Again", with what that costs at
+//!   most. So it is if Claude failed. Pressing it searches at once, as the price is
+//!   there; what is remembered or was left out doesn't come up a second time.
 //! - **Before an interview** ([`row`], in `prepare`, below the cards): how many
 //!   are remembered, and a button that opens the list (`Desk::open`); or why the
 //!   file can't be read. It never holds up the start.
@@ -27,10 +38,20 @@
 //!   there for a damaged or newer file as well, when nothing else is.
 //! - **A saved interview** ([`also`], in `saved`): if facts are from it
 //!   (`Fact::at` and `practice` are its own), a switch above Delete, off, to delete
-//!   them with it. "Delete All…" of the saved ones never deletes facts.
+//!   them with it. "Delete All…" of the saved ones never deletes facts. Wherever an
+//!   interview is deleted (this one, all, and the one that just ended, in `kept`),
+//!   it says between the first click and the second that what is remembered isn't
+//!   deleted with it, and where to do that: for one, if facts are from it and the
+//!   switch is off; for all, if there are any. If the file can't be read it says
+//!   that instead, whatever is deleted.
 //! - **During an interview** ([`sources`], in `ai`, instead of the one that is
 //!   there): below the answer a fact says which interview it is from; two facts
-//!   from two interviews are two lines. A card stays as it is.
+//!   from two interviews are two lines. A card stays as it is. Right below the
+//!   sentence, where a card says "Your card: …" (`card_says`), a fact says "From
+//!   your memory: …".
+//! - **Without cards, but with facts** (`practicing`): facts that will go along
+//!   count as cards. One can start with nothing else, and nothing says that there
+//!   are no cards or no suggestions. Facts that aren't used (they clash) don't.
 //!
 //! In Chinese, below each English key ("You said: “{}”", "View", "Save", "Cancel",
 //! "Leave Out", "Left out: {}", "Delete…", "Delete for good?", "Delete All…",
@@ -59,8 +80,24 @@
 //! 沒有找到新的、值得記住的事。
 //! {} were left out: they don't match what you said.
 //! 略過 {} 則：和你說的話對不上。
-//! There was too much to send, so some of what you said was left out.
-//! 內容太多，有些你說的話沒有送出。
+//! Some of what you said wasn't sent: there was too much, or what they said was in the same line.
+//! 有些你說的話沒有送出：內容太多，或同一句裡夾著對方說的話。
+//! Please don't remember other people's private details or company secrets. OpenIV can't tell them.
+//! 別人的個資和公司機密請不要記住，OpenIV 判斷不出來。
+//! Claude put this in its own words. Compare it with what you said.
+//! 這句是 AI 改寫，請對照你說的話。
+//! Claude didn't finish, so some facts may be missing.
+//! Claude 沒有說完，可能少了一些。
+//! Once you have decided on the ones above, you can try again.
+//! 上面的都處理完，就可以再試一次。
+//! If you leave now it stops: what it cost so far counts, and nothing it found is kept.
+//! 現在離開就會停止：已花的費用照算，找到的不會保留。
+//! What is remembered isn't deleted with it. To delete that, go to “My memory” on the page before an interview.
+//! 記住的事實不會一起刪。要刪，請到準備面試那一頁的「我的記憶」。
+//! The memory file can't be read, and what is remembered isn't deleted with it. To delete that, go to “My memory” on the page before an interview and press “Delete All…”.
+//! 記憶檔讀不出來，記住的事實不會一起刪。要刪，請到準備面試那一頁的「我的記憶」，按「全部刪除…」。
+//! From your memory: {}
+//! 你的記憶：{}
 //! The numbers don't agree
 //! 數字不一致
 //! Your card “{}” says: {}
@@ -95,7 +132,9 @@
 //!
 //! What `State` does with it: `start` and `practice` give `Plan::cards` from
 //! [`Desk::material`]; the questions and the review, and what they cost at most,
-//! get the same cards (`material` or [`Desk::cards`]), never `State::cards` alone;
+//! get the same cards, never `State::cards` alone. The review reads the file anew
+//! when it is pressed ([`Desk::anew`]): a fact that another window deleted
+//! meanwhile doesn't go. `sent` stays, as the last answer still counts on it;
 //! the switch of a saved interview is off again for each one; `again` calls
 //! [`Desk::again`]. A file that can't be read is no reason not to start.
 
@@ -222,6 +261,14 @@ impl Desk {
         self.refresh();
         self.sent = self.cards(cards, job);
         self.sent.clone()
+    }
+
+    /// The cards for a review, with the facts as they are on the disk now. What
+    /// the interview got stays in `sent`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn anew(&mut self, cards: &[Card], job: &str) -> Vec<Card> {
+        // Not built yet.
+        self.cards(cards, job)
     }
 
     /// The same without reading the file, for what it would cost.
@@ -523,7 +570,7 @@ mod tests {
     use crate::interview::coach::{Point, Quote};
     use crate::interview::facts::tests::{Home, fact, new, practiced, worked};
     use crate::interview::facts::{self, Fact, Trouble, most};
-    use crate::interview::score::tests::{Never, No, Place, Says, claude};
+    use crate::interview::score::tests::{Breaks, Cut, Fails, Never, No, Place, Says, claude};
 
     const SOON: Duration = Duration::from_secs(20);
     const LOOK: &str = "找出事實";
@@ -677,7 +724,7 @@ mod tests {
             let home = Home::new();
             let (mut d, mut a) = (Desk::new(home.store()), After::new(&p, width));
             let seen = a.found(&mut d);
-            neat(&seen, width);
+            neat_but(&seen, width, &["OpenIV", "AI"]);
             let text = all(&seen);
             for m in MINE {
                 assert_eq!(text.matches(&format!("你說的：「{m}」")).count(), 1, "the whole line: {text}");
@@ -737,12 +784,12 @@ mod tests {
         a.found(&mut d);
         a.write(&mut d, "我會潛水和攝影", "找我請打 0912-345-678");
         let seen = a.click(&mut d, YES, 2);
-        neat_but(&seen, 360.0, &["Email"]);
+        neat_but(&seen, 360.0, &["Email", "OpenIV", "AI"]);
         assert!(all(&seen).contains("請先拿掉") && all(&seen).contains("0912-345-678") && count(&seen, YES) == 3, "{}", all(&seen));
         a.write(&mut d, "找我請打 0912-345-678", "我會潛水，也會攝影");
         home.put("{\"version\":1,");
         let seen = a.click(&mut d, YES, 2);
-        neat(&seen, 360.0);
+        neat_but(&seen, 360.0, &["OpenIV", "AI"]);
         assert!(all(&seen).contains("記憶檔已損壞") && all(&seen).contains("我會潛水，也會攝影") && count(&seen, YES) == 3, "{}", all(&seen));
         home.store().clear().unwrap();
         let seen = a.click(&mut d, YES, 2);
@@ -751,17 +798,161 @@ mod tests {
 
     #[test]
     fn nothing_found_or_no_answer_says_so() {
-        for (reply, says, again) in [(Says("沒有。".into()), "沒有找到新的、值得記住的事。", false), (No("401 Unauthorized"), "Claude 沒有回應", true)] {
+        for (reply, says, again) in [
+            (Says("沒有。".into()), "沒有找到新的、值得記住的事。", false),
+            (No("401 Unauthorized"), "這把 API 金鑰不能用", true),
+            (No("402 Payment Required"), "額度用完了", true),
+            (No("429 Too Many Requests"), "忙線", true),
+            (No("529 Overloaded"), "忙線", true),
+            (Fails, "忙線", true),
+            (Breaks, "連不上 Claude", true),
+            (No("400 Bad Request"), "沒辦法處理這一次", true),
+        ] {
             let p = claude(&[reply]);
             for width in [360.0, 460.0] {
                 let home = Home::new();
                 let (mut d, mut a) = (Desk::new(home.store()), After::new(&p, width));
                 a.click(&mut d, LOOK, 0);
                 let seen = a.until(&mut d, says);
-                neat_but(&seen, width, &["Unauthorized", "no", "HTTP", "API", "key", "Mac"]);
+                neat_but(&seen, width, &["API", "Mac", "Console"]);
+                assert!(!["401", "402", "429", "529", "400"].iter().any(|n| all(&seen).contains(n)), "{}", all(&seen));
                 assert_eq!((count(&seen, "再試一次") > 0, count(&seen, YES)), (again, 0), "{}", all(&seen));
             }
         }
+    }
+
+    #[test]
+    fn without_a_connection_it_says_so() {
+        let p = claude(&[Never]);
+        let home = Home::new();
+        let mut d = Desk::new(home.store());
+        let log = practiced(&MINE);
+        let mut w = Window::new(360.0, 9000.0);
+        let mut add = |ui: &mut Ui| body(ui, "after", |ui| after(ui, &mut d, Some(Agreed::practice()), &log, &[], true, || Setup { url: "http://127.0.0.1:1/".into(), ..p.setup() }));
+        let seen = w.settled(&mut add);
+        w.click(at(&seen, LOOK, 0), &mut add);
+        let t = Instant::now();
+        loop {
+            let seen = w.settled(&mut add);
+            if all(&seen).contains("再試一次") {
+                neat(&seen, 360.0);
+                assert!(all(&seen).contains("連不上 Claude，請檢查網路後再試。"), "{}", all(&seen));
+                break;
+            }
+            assert!(t.elapsed() < SOON, "{}", all(&seen));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn each_says_that_it_is_in_claudes_words_and_what_not_to_remember() {
+        let p = claude(&[Says(FOUND.into())]);
+        for width in [360.0, 460.0] {
+            let home = Home::new();
+            let (mut d, mut a) = (Desk::new(home.store()), After::new(&p, width));
+            let seen = a.found(&mut d);
+            neat_but(&seen, width, &["OpenIV", "AI"]);
+            let (own, others) = ("這句是 AI 改寫，請對照你說的話。", "別人的個資和公司機密請不要記住，OpenIV 判斷不出來。");
+            assert_eq!((count(&seen, own), count(&seen, others)), (3, 1), "{}", all(&seen));
+            // Before the first button, and each between its text and the line.
+            assert!(at(&seen, others, 0).y < at(&seen, YES, 0).y);
+            for (n, (text, said)) in [("我帶的團隊將近 300 人", MINE[0]), ("我帶過 3 個工讀生", MINE[1]), ("我會潛水和攝影", MINE[2])].into_iter().enumerate() {
+                let (text, own, said) = (at(&seen, text, 0).y, at(&seen, own, n).y, at(&seen, &format!("你說的：「{said}」"), 0).y);
+                assert!(text < own && own < said, "{n}");
+            }
+            // One that is decided says nothing of it any more.
+            let seen = a.click(&mut d, NO, 0);
+            assert_eq!(count(&seen, own), 2);
+        }
+    }
+
+    /// "找到的先處理完": they aren't lost, and don't come twice.
+    #[test]
+    fn an_answer_that_was_cut_off_says_so_and_can_be_had_again() {
+        let part = "- [1] 我帶的團隊將近 300 人 || 我帶的團隊將近 300 人\n- [2] 我帶過 3 個工讀生 || 帶過 3 個工讀生\n- [3] 我會潛";
+        let (cut, first) = ("Claude 沒有說完，可能少了一些。", "上面的都處理完，就可以再試一次。");
+        for width in [360.0, 460.0] {
+            let p = claude(&[Cut(part.into()), Says(FOUND.into())]);
+            let home = Home::new();
+            let (mut d, mut a) = (Desk::new(home.store()), After::new(&p, width));
+            let seen = a.found(&mut d);
+            neat_but(&seen, width, &["OpenIV", "AI", "Mac"]);
+            let text = all(&seen);
+            assert!(text.contains(cut) && text.contains(first) && count(&seen, "再試一次") == 0, "{text}");
+            assert_eq!(count(&seen, YES), 2);
+            a.click(&mut d, YES, 1);
+            let seen = a.click(&mut d, NO, 0);
+            neat_but(&seen, width, &["OpenIV", "AI", "Mac"]);
+            let text = all(&seen);
+            assert!(text.contains(cut) && !text.contains(first) && count(&seen, "再試一次") == 1, "{text}");
+            let says = dollars(&text, "最多再花 US$");
+            assert!(says >= most(&a.log) && says < most(&a.log) + 0.02, "{says}");
+            // The price was there: it goes at once, and what was decided stays so.
+            p.sent.recv_timeout(SOON).unwrap();
+            a.click(&mut d, "再試一次", 0);
+            p.sent.recv_timeout(SOON).expect("the second search");
+            a.until(&mut d, YES);
+            let t = Instant::now();
+            while all(&a.see(&mut d)).contains("Claude 正在看你說過的話…") {
+                assert!(t.elapsed() < SOON);
+            }
+            let seen = a.see(&mut d);
+            let text = all(&seen);
+            assert!(count(&seen, YES) == 1 && count(&seen, "我會潛水和攝影") == 1, "{text}");
+            assert!(!text.contains(cut) && home.store().load().unwrap().len() == 1, "{text}");
+        }
+        // Whole answers say nothing of it.
+        let p = claude(&[Says(FOUND.into())]);
+        let home = Home::new();
+        let (mut d, mut a) = (Desk::new(home.store()), After::new(&p, 360.0));
+        assert!(!all(&a.found(&mut d)).contains(cut));
+        // Cut off before the first one: that isn't "nothing".
+        let p = claude(&[Cut("- [1] 我帶的".into())]);
+        let mut d = Desk::new(home.store());
+        let mut a = After::new(&p, 360.0);
+        a.click(&mut d, LOOK, 0);
+        let seen = a.until(&mut d, cut);
+        neat(&seen, 360.0);
+        assert!(!all(&seen).contains("沒有找到") && !all(&seen).contains(first) && count(&seen, "再試一次") == 1, "{}", all(&seen));
+        assert!(all(&seen).contains("最多再花 US$"), "{}", all(&seen));
+    }
+
+    #[test]
+    fn after_a_failure_another_try_says_what_it_costs() {
+        let p = claude(&[No("529 Overloaded"), Says(FOUND.into())]);
+        let home = Home::new();
+        let (mut d, mut a) = (Desk::new(home.store()), After::new(&p, 360.0));
+        a.click(&mut d, LOOK, 0);
+        let seen = a.until(&mut d, "再試一次");
+        let says = dollars(&all(&seen), "最多再花 US$");
+        assert!(says >= most(&a.log) && says < most(&a.log) + 0.02, "{says}");
+        a.click(&mut d, "再試一次", 0);
+        a.until(&mut d, YES);
+    }
+
+    #[test]
+    fn leaving_while_it_looks_stops_it_and_says_so_before() {
+        let p = claude(&[Never]);
+        let home = Home::new();
+        for width in [360.0, 460.0] {
+            let (mut d, mut a) = (Desk::new(home.store()), After::new(&p, width));
+            assert!(!all(&a.see(&mut d)).contains("離開就會停止"));
+            let seen = a.click(&mut d, LOOK, 0);
+            neat(&seen, width);
+            assert!(all(&seen).contains("現在離開就會停止：已花的費用照算，找到的不會保留。"), "{}", all(&seen));
+            p.sent.recv_timeout(SOON).unwrap();
+            let before = p.spent();
+            d.again();
+            // Nobody knows what it cost: the most, and no less for leaving.
+            std::thread::sleep(Duration::from_millis(400));
+            assert!(before >= most(&a.log) * 0.99 && p.spent() >= before * 0.99, "{before} {}", p.spent());
+            let text = all(&a.see(&mut d));
+            assert!(text.contains(LOOK) && !text.contains(MINE[0]) && !home.store().dir.exists(), "{text}");
+        }
+        // Once it is done there is nothing left to stop.
+        let p = claude(&[Says(FOUND.into())]);
+        let (mut d, mut a) = (Desk::new(home.store()), After::new(&p, 360.0));
+        assert!(!all(&a.found(&mut d)).contains("離開就會停止"));
     }
 
     // The list.
@@ -965,6 +1156,196 @@ mod tests {
     }
 
     #[test]
+    fn a_sentence_from_the_memory_says_so_and_not_your_card() {
+        let sent = facts::with(&cards(), &[fact(1, "我會潛水和攝影")], "");
+        let point = |text: &str, source: &str| Point { text: text.into(), source: source.into(), made: false, screen: false, idea: false, guess: false };
+        let quote = |point, card, text: &str| Quote { point, card, text: text.into(), missing: false, found: true };
+        let long = "我會潛水，也會很多別的事情".repeat(9);
+        for (width, height) in [(360.0, 3000.0), (460.0, 3000.0), (360.0, 420.0)] {
+            for said in ["我會潛水和攝影", long.as_str()] {
+                let a = Answer { points: vec![point("我平常會潛水", facts::TITLE), point("我每週開會追蹤", &cards()[0].title)], quotes: vec![quote(0, 2, said), quote(1, 1, "每週開會追蹤")], ..Answer::default() };
+                let mut st = State::new();
+                st.for_test(cards());
+                st.facts.sent = sent.clone();
+                st.live = Some(Interview::practiced_for_test(vec!["你做過什麼？".into()], vec![0.0], vec![]));
+                let mut log = st.live.as_ref().unwrap().log().clone();
+                (log.practice, log.phase, log.coach.ai, log.coach.answer) = (None, Phase::Listening, Ai::Ready, Some(a));
+                let text = all(&Window::new(width, height).settled(|ui| running(ui, &mut st, &log)));
+                assert!(text.contains("你的記憶：") && !text.contains("你的經歷卡：我會潛水"), "{text}");
+                assert_eq!(text.matches("你的經歷卡：").count(), if height > 1000.0 { 1 } else { text.matches("你的經歷卡：每週").count() }, "{text}");
+            }
+        }
+    }
+
+    /// Why Claude is off or didn't answer, while it runs: also in Chinese.
+    #[test]
+    fn a_failure_during_an_interview_is_in_their_language() {
+        for (why, says) in [
+            ("Claude is busy. Try again in a moment.", "Claude 現在忙線，請稍後再試。"),
+            ("The Claude account's credit or limit is used up. Look in Claude Console.", "Claude 帳戶的額度用完了，請到 Claude Console 查看。"),
+            ("Claude doesn't take this API key. Save another one.", "這把 API 金鑰不能用，請換一把再儲存。"),
+            ("There is no connection to Claude. Check the network and try again.", "連不上 Claude，請檢查網路後再試。"),
+            ("Claude couldn't do this. Try again later.", "Claude 沒辦法處理這一次，請稍後再試。"),
+            ("The answer was cut off", "回答太長，沒有寫完"),
+        ] {
+            for ai in [Ai::Failed(why.into()), Ai::Stopped(why.into())] {
+                let seen = Window::new(360.0, 2000.0).settled(|ui| body(ui, "ai", |ui| suggested(ui, &Shown { ai: ai.clone(), ..Shown::default() }, &[])));
+                neat_but(&seen, 360.0, &["API", "Console"]);
+                assert!(all(&seen).contains(says), "{}", all(&seen));
+            }
+        }
+    }
+
+    /// What they said themselves isn't under "What they say".
+    #[test]
+    fn after_a_practice_the_text_says_who_said_what() {
+        let mut st = State::new();
+        st.for_test(cards());
+        let lines = vec![Line { who: Who::Them, text: "你怎麼排班？".into(), start: 1.0, end: 2.0 }, Line { who: Who::Me, text: MINE[2].into(), start: 5.0, end: 9.0 }];
+        st.live = Some(Interview::practiced_for_test(vec!["你怎麼排班？".into()], vec![0.0], lines));
+        let log = st.live.as_ref().unwrap().log().clone();
+        let text = all(&Window::new(360.0, 3000.0).settled(|ui| running(ui, &mut st, &log)));
+        assert!(text.contains("對話\n") && !text.contains("對方說的話\n") && text.contains(&format!("我  {}", MINE[2])) && text.contains("對方  你怎麼排班？"), "{text}");
+    }
+
+    /// The disk and what was taken out of a long talk hold no frame up.
+    #[test]
+    fn after_two_hours_of_talk_the_window_is_quick() {
+        let mut st = State::new();
+        st.for_test(cards());
+        st.has_key = true;
+        let lines: Vec<Line> = (0..700).map(|i| Line { who: if i % 2 == 0 { Who::Them } else { Who::Me }, text: format!("{i}，{}", "那時候我負責門市的排班，每週一開會，把密碼和上週的問題講清楚。".repeat(3)), start: i as f64 * 10.0, end: i as f64 * 10.0 + 9.0 }).collect();
+        st.live = Some(Interview::practiced_for_test(vec!["你怎麼排班？".into()], vec![0.0], lines));
+        let log = st.live.as_ref().unwrap().log().clone();
+        let mut w = Window::new(360.0, 900.0);
+        let mut add = |ui: &mut Ui| running(ui, &mut st, &log);
+        w.settled(&mut add);
+        let once = (0..5).map(|_| { let t = worked(); w.frame(vec![], &mut add); worked() - t }).min().unwrap();
+        assert!(once < Duration::from_millis(30), "{once:?} for a frame");
+    }
+
+    #[test]
+    fn with_facts_but_no_cards_one_can_practice() {
+        let home = Home::new();
+        // The text, and whether the button can be pressed: one that can't is
+        // half transparent. Not by a click, which would ask for the microphone.
+        let shown = |st: &mut State| {
+            let ctx = egui::Context::default();
+            theme::install_fonts(&ctx);
+            crate::i18n::CHINESE_HERE.set(true);
+            let mut texts = vec![];
+            for n in 0..4 {
+                let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(360.0, 3000.0))), time: Some(n as f64 * 0.3), ..Default::default() };
+                let mut out = ctx.run_ui(input, |ui| body(ui, "practice", |ui| practicing(ui, st)));
+                out.textures_delta.clear();
+                texts = out.shapes.into_iter().filter_map(|s| if let egui::Shape::Text(t) = s.shape { Some((t.galley.text().to_string(), t.fallback_color.a())) } else { None }).collect();
+            }
+            let button = texts.iter().find(|t| t.0 == "開始練習").expect("the button").1;
+            (texts.iter().map(|t| t.0.clone() + "\n").collect::<String>(), button == 255)
+        };
+        let (none, start) = ("還沒有經歷卡", "請先在上方貼上職缺");
+        for (job, facts, says, on) in [
+            ("", vec![], Some(start), false),
+            ("門市主管", vec![], Some(none), true),
+            ("", vec!["我會潛水和攝影"], None, true),
+            ("門市主管", vec!["我會潛水和攝影"], None, true),
+            // They clash, so neither goes along.
+            ("", vec!["我帶過 3 個人的團隊", "我帶過 9 個人的團隊"], Some(start), false),
+            ("門市主管", vec!["我帶過 3 個人的團隊", "我帶過 9 個人的團隊"], Some(none), true),
+        ] {
+            let mut st = State::new();
+            st.for_test(vec![]);
+            (st.has_key, st.job) = (true, job.into());
+            home.put(serde_json::json!({"version": 1, "facts": facts.iter().enumerate().map(|(i, t)| fact(i as u64 + 1, t)).collect::<Vec<_>>()}).to_string());
+            st.facts = Desk::new(home.store());
+            st.facts.refresh();
+            let (text, enabled) = shown(&mut st);
+            assert_eq!(enabled, on, "{job} {facts:?}: {text}");
+            for w in [none, start] {
+                assert_eq!(text.contains(w), says == Some(w), "{job} {facts:?}: {text}");
+            }
+        }
+    }
+
+    /// Between the first click and the second, wherever an interview is deleted.
+    #[test]
+    fn deleting_an_interview_says_that_what_is_remembered_stays() {
+        let (stays, unread) = ("記住的事實不會一起刪。要刪，請到準備面試那一頁的「我的記憶」。", "記憶檔讀不出來，記住的事實不會一起刪。要刪，請到準備面試那一頁的「我的記憶」，按「全部刪除…」。");
+        let from = fact(1, "我會潛水和攝影");
+        let good = |all: &[Fact]| serde_json::json!({"version": 1, "facts": all}).to_string();
+        let other = Fact { at: 5, ..fact(2, "我做了 51 個 skill") };
+        // What is in the file, whether the switch is on, and what it says when
+        // that one, all, or the one that just ended is deleted.
+        for (file, on, one, every, ended) in [
+            (good(std::slice::from_ref(&from)), false, stays, stays, stays),
+            (good(std::slice::from_ref(&from)), true, "", stays, stays),
+            (good(&[other]), false, "", stays, ""),
+            (good(&[]), false, "", "", ""),
+            ("damaged".into(), false, unread, unread, unread),
+            ("{\"version\":2}".into(), false, unread, unread, unread),
+        ] {
+            for (which, says) in [("one", one), ("all", every), ("ended", ended)] {
+                for width in [360.0, 460.0] {
+                    let home = Home::new();
+                    let mut st = State::new();
+                    st.for_test(vec![]);
+                    st.folder = home.store().dir.with_file_name("interviews");
+                    let path = past::new_path(&st.folder);
+                    past::save(&path, &Past { at: from.at, secs: 60, title: "門市".into(), practice: true, lines: vec![Line { who: Who::Me, text: "我會潛水".into(), start: 1.0, end: 2.0 }], ..Past::default() }).unwrap();
+                    st.past = past::list(&st.folder);
+                    home.put(&file);
+                    st.facts = Desk::new(home.store());
+                    st.facts.refresh();
+                    st.facts.along = (which == "one" && on).then_some((from.at, true));
+                    st.looking = Some((which == "one").then_some(0));
+                    let mut log = practiced(&[]);
+                    log.saved = Some(path);
+                    let mut w = Window::new(width, 3000.0);
+                    let mut add = |ui: &mut Ui| if which == "ended" { body(ui, "kept", |ui| kept(ui, &mut st, &log)) } else { saved(ui, &mut st) };
+                    let seen = w.settled(&mut add);
+                    assert!(!all(&seen).contains("不會一起刪"), "only when it is about to be: {}", all(&seen));
+                    let delete = if which == "all" { "全部刪除…" } else { "刪除…" };
+                    w.click(at(&seen, delete, 0), &mut add);
+                    let seen = w.settled(&mut add);
+                    neat_but(&seen, width, &["Mac"]);
+                    let really = if which == "all" { t("Delete all for good?") } else { "確定刪除？無法復原" };
+                    assert_eq!(count(&seen, really), 1, "{}", all(&seen));
+                    for text in [stays, unread] {
+                        assert_eq!(count(&seen, text), (text == says) as usize, "{which} {on} {file}: {}", all(&seen));
+                    }
+                    // It is still the second click that does it, and only that.
+                    assert_eq!(past::list(&st.folder).0.len(), 1);
+                    let mut add = |ui: &mut Ui| if which == "ended" { body(ui, "kept", |ui| kept(ui, &mut st, &log)) } else { saved(ui, &mut st) };
+                    w.click(at(&seen, really, 0), &mut add);
+                    assert!(past::list(&st.folder).0.is_empty());
+                }
+            }
+        }
+    }
+
+    /// Another window deleted one after this interview began.
+    #[test]
+    fn a_review_doesnt_take_a_fact_that_is_gone() {
+        let home = Home::new();
+        let mut d = desk(&home, &[("我會潛水和攝影", MINE[2]), ("我帶過 3 個工讀生", MINE[1])]);
+        let sent = d.material(&cards(), "");
+        assert_eq!(sent.len(), 3);
+        let other = home.store();
+        other.remove(&[other.load().unwrap()[0].id]).unwrap();
+        let now = d.anew(&cards(), "");
+        assert_eq!(now.iter().map(|c| c.points.as_str()).collect::<Vec<_>>(), [cards()[0].points.as_str(), "我帶過 3 個工讀生"]);
+        assert_eq!(d.sent, sent, "what the last answer counts on");
+        // A file that can't be read is no reason not to review.
+        home.put("damaged");
+        assert_eq!(d.anew(&cards(), ""), cards());
+        let src = include_str!("../interview.rs").split("#[cfg(test)]\nmod tests").next().unwrap();
+        for (i, _) in src.match_indices("review::start(") {
+            let l = src[i..].lines().next().unwrap();
+            assert!(l.contains("facts.anew(&"), "{l}");
+        }
+    }
+
+    #[test]
     fn a_saved_interview_can_take_its_facts_along_but_only_if_they_say_so() {
         let one = |practice| Past { at: 1_766_700_000, secs: 60, title: "門市".into(), practice, lines: vec![Line { who: Who::Me, text: "我會潛水".into(), start: 1.0, end: 2.0 }], ..Past::default() };
         for with_facts in [false, true] {
@@ -1072,7 +1453,7 @@ mod tests {
             let all: Vec<&str> = src.match_indices(call).filter(|(i, _)| !src[..*i].ends_with("struct ")).map(|(i, _)| src[i..].lines().next().unwrap()).collect();
             assert_eq!(all.len(), times, "{call}: look at this check too");
             for l in all {
-                let l = ["facts.cards(&self.cards", "facts.cards(&st.cards", "facts.material(&self.cards", "facts.material(&st.cards"].iter().fold(l.to_string(), |l, fine| l.replace(fine, ""));
+                let l = ["facts.cards(&self.cards", "facts.cards(&st.cards", "facts.anew(&self.cards", "facts.anew(&st.cards", "facts.material(&self.cards", "facts.material(&st.cards"].iter().fold(l.to_string(), |l, fine| l.replace(fine, ""));
                 assert!(!l.contains("self.cards") && !l.contains("st.cards"), "without the facts: {l}");
             }
         }

@@ -1,5 +1,30 @@
 //! Claude's Messages API, streamed, over macOS's own networking; and the API
 //! key, which is only ever in the login keychain.
+//!
+//! Why a call failed goes to the window, so a [`Trouble`] says one of these, a key
+//! for `i18n`, and never the API's own words, a status number or the system's:
+//!
+//! ```text
+//! Claude is busy. Try again in a moment.
+//! Claude 現在忙線，請稍後再試。
+//! The Claude account's credit or limit is used up. Look in Claude Console.
+//! Claude 帳戶的額度用完了，請到 Claude Console 查看。
+//! Claude doesn't take this API key. Save another one.
+//! 這把 API 金鑰不能用，請換一把再儲存。
+//! There is no connection to Claude. Check the network and try again.
+//! 連不上 Claude，請檢查網路後再試。
+//! Claude couldn't do this. Try again later.
+//! Claude 沒辦法處理這一次，請稍後再試。
+//! ```
+//!
+//! - Busy: 429 and 5xx, and an "error" in the stream. The account: 402, whatever
+//!   has the code "enforced_spend_limit_reached", and a 400 that speaks of "credit
+//!   balance" or "usage limits". The key: 401 and 403. The connection: every error
+//!   of the network, and an answer that breaks off. The last one is for the rest.
+//! - Whether it may be tried again (`Later`) or not (`Never`) is as before.
+//! - The status may go to the log for whoever looks for a mistake, without the
+//!   API's words: they may repeat what was sent.
+//! - Whoever shows it translates it: also `Ai::Failed` and `Ai::Stopped`.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -358,7 +383,45 @@ mod tests {
         ] {
             assert_eq!(matches!(refused(status, None, &b), Trouble::Never(_)), good, "{status}");
         }
-        assert_eq!(refused(429, Some(7), b"{}"), Trouble::Later(Duration::from_secs(7), "Claude refused (429)".into()));
+        assert!(matches!(refused(429, Some(7), b"{}"), Trouble::Later(d, _) if d == Duration::from_secs(7)));
+    }
+
+    /// The words of the contract at the top: the key, and the Chinese below it.
+    fn words() -> Vec<(&'static str, &'static str)> {
+        let head = include_str!("claude.rs").split("use std::").next().unwrap();
+        let block = head.split("//! ```text\n").nth(1).unwrap().split("//! ```").next().unwrap();
+        let lines: Vec<&str> = block.lines().map(|l| l.trim_start_matches("//!").trim()).collect();
+        assert_eq!(lines.len(), 10);
+        lines.chunks(2).map(|c| (c[0], c[1])).collect()
+    }
+
+    #[test]
+    fn why_it_failed_is_said_in_plain_words() {
+        let all = words();
+        for (en, zh) in &all {
+            assert_eq!(crate::i18n::translate(true, en), *zh);
+        }
+        let [busy, account, key, _, other] = [0, 1, 2, 3, 4].map(|i| all[i].0);
+        let body = |t: &str| format!(r#"{{"type":"error","error":{t}}}"#).into_bytes();
+        for (status, b, says) in [
+            (429, body(r#"{"message":"slow down"}"#), busy),
+            (529, body(r#"{"message":"Overloaded"}"#), busy),
+            (529, vec![], busy),
+            (500, b"<html>".to_vec(), busy),
+            (503, vec![], busy),
+            (429, body(r#"{"message":"You have reached","details":{"error_code":"enforced_spend_limit_reached"}}"#), account),
+            (400, body(r#"{"message":"You have reached your specified API usage limits"}"#), account),
+            (400, body(r#"{"message":"Your credit balance is too low to access the API"}"#), account),
+            (402, vec![], account),
+            (401, body(r#"{"message":"invalid x-api-key"}"#), key),
+            (403, body(r#"{"message":"not allowed"}"#), key),
+            (400, body(r#"{"message":"messages: text is empty"}"#), other),
+            (413, vec![], other),
+            (302, vec![], other),
+        ] {
+            let (Trouble::Later(_, why) | Trouble::Never(why)) = refused(status, None, &b);
+            assert_eq!(why, says, "{status}");
+        }
     }
 
     /// Only for the test below, in a process of its own.
