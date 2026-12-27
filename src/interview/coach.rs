@@ -94,6 +94,12 @@ pub fn stand_in() -> Option<Result<String>> {
     Some(local(url))
 }
 
+/// Whether there is a key. The stand-in brings its own, and a test has none:
+/// neither asks the keychain.
+pub fn has_key() -> bool {
+    stand_in().is_some() || !cfg!(test) && KEY.exists()
+}
+
 fn local(url: String) -> Result<String> {
     anyhow::ensure!(url.starts_with("http://127.0.0.1:"), "REC_CLAUDE_URL must begin with http://127.0.0.1:");
     Ok(url)

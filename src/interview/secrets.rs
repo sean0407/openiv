@@ -7,6 +7,8 @@
 //! 控管"). Real keys by their form and addresses with a password go first, by
 //! themselves, and stay out.
 
+mod person;
+
 /// What stands where something was taken out, with or without its number.
 pub const GONE: &str = "［已移除］";
 /// Stands for it (and for private details taken out) while looking.
@@ -131,7 +133,14 @@ pub fn lines(text: &str) -> Vec<Found> {
         let line = |n: usize| &c[each[n].0..each[n].1];
         let paragraph = |from: usize| (from..each.len()).find(|n| empty(*n)).unwrap_or(each.len());
         let next = |n: usize| (n + 1..each.len().min(n + 4)).find(|n| !empty(*n));
-        if asks(line(n)) {
+        if person::heads(line(n)) {
+            // All of the list below it, or what is after one empty line.
+            let first = if n + 1 < each.len() && empty(n + 1) { n + 2 } else { n + 1 };
+            let end = (first..each.len()).find(|n| empty(*n)).unwrap_or(each.len());
+            if end > first {
+                (hit[n], last) = (true, end - 1);
+            }
+        } else if asks(line(n)) {
             // The answer may be anything: it goes with what is below.
             last = if n + 1 < each.len() && empty(n + 1) { next(n).map_or(n, |n| paragraph(n) - 1) } else { paragraph(n) - 1 };
             hit[n] = true;
@@ -217,7 +226,7 @@ const HINTS: &[(&str, Hint)] = &[
     ("登入", Hint::Key), ("登录", Hint::Key), ("金鑰", Hint::Key), ("金钥", Hint::Key), ("密鑰", Hint::Key), ("密钥", Hint::Key), ("私鑰", Hint::Key), ("權杖", Hint::Key), ("憑證", Hint::Key), ("令牌", Hint::Key), ("存取碼", Hint::Key), ("授權碼", Hint::Number), ("授權序號", Hint::Number), ("序號", Hint::Number), ("啟用碼", Hint::Number),
     ("兩步驟", Hint::Number), ("二步驟", Hint::Number), ("兩階段", Hint::Number), ("雙重驗證", Hint::Number), ("雙因素", Hint::Number), ("驗證器", Hint::Number), ("設定碼", Hint::Number), ("設定金鑰", Hint::Number), ("2FA", Hint::Number),
     ("備援碼", Hint::Number), ("備份碼", Hint::Number), ("備用代碼", Hint::Number), ("復原代碼", Hint::Number), ("救援代碼", Hint::Number), ("一次性代碼", Hint::Number),
-    ("開門", Hint::Number), ("後門", Hint::Number), ("大門", Hint::Number), ("鐵門", Hint::Number), ("側門", Hint::Number), ("門鎖", Hint::Number), ("電子鎖", Hint::Number), ("密碼鎖", Hint::Number), ("鑰匙盒", Hint::Number), ("鑰匙箱", Hint::Number), ("置物櫃", Hint::Number), ("儲物櫃", Hint::Number), ("行李箱", Hint::Number), ("警報", Hint::Number), ("設防", Hint::Number),
+    ("開門", Hint::Number), ("後門", Hint::Number), ("大門", Hint::Number), ("鐵門", Hint::Number), ("側門", Hint::Number), ("門鎖", Hint::Number), ("電子鎖", Hint::Number), ("密碼鎖", Hint::Number), ("鑰匙盒", Hint::Number), ("鑰匙箱", Hint::Number), ("緊急聯絡人", Hint::Private), ("緊急連絡人", Hint::Private), ("紧急联系人", Hint::Private), ("置物櫃", Hint::Number), ("儲物櫃", Hint::Number), ("行李箱", Hint::Number), ("警報", Hint::Number), ("設防", Hint::Number),
     ("助記詞", Hint::Private), ("助记词", Hint::Private), ("註記詞", Hint::Private), ("恢復詞", Hint::Private), ("復原詞", Hint::Private), ("種子短語", Hint::Private), ("恢復短語", Hint::Private),
 ];
 
@@ -263,7 +272,8 @@ fn hints(c: &[char]) -> Vec<(usize, usize, Hint)> {
             // "ID 是 …", "LINE ID"
             let id = w == "id" && (before || said(c, to).is_some());
             let code = ["code", "codes", "key", "combination", "combo", "seed"].contains(&w.as_str()) && ["backup", "recovery", "setup", "verification", "security", "access", "door", "gate", "garage", "alarm", "unlock", "entry", "safe", "locker", "activation", "invite", "scratch", "rescue", "authenticator"].contains(&last.as_str());
-            let hint = if code { Some(Hint::Number) } else { hint };
+            let person = (w == "contact" || w == "contacts") && last == "emergency";
+            let hint = if code { Some(Hint::Number) } else if person { Some(Hint::Private) } else { hint };
             out.extend(hint.or(id.then_some(Hint::Private)).map(|h| (i, to, h)));
             before = chat.contains(&w.as_str());
             last = w;
@@ -348,7 +358,7 @@ fn is_private(c: &[char], below: bool) -> bool {
         let v = &c[i..to];
         let (from, next) = (i, to);
         i = to;
-        // The rest of an address on the web: only what is long and random.
+        // The rest of an address on the web: `signed` looks at it.
         if at(c, next, "://") {
             i = run(c, next, |c| c.is_ascii_graphic() && !"\"'`<>|".contains(c));
             continue;
@@ -363,7 +373,7 @@ fn is_private(c: &[char], below: bool) -> bool {
     // ConvertTo-SecureString "x"
     let quote = c.iter().rposition(|c| "\"'".contains(*c)).unwrap_or(0);
     let secure = (0..quote).any(|i| at_any(c, i, "securestring"));
-    if secure || card(c) || address(c) || credentials(c) {
+    if secure || card(c) || address(c) || credentials(c) || signed(c) || turns(c) || person::health(c) || person::family(c) {
         return true;
     }
     hints.iter().any(|(from, to, hint)| {
@@ -405,6 +415,71 @@ fn credentials(c: &[char]) -> bool {
         let from = (i.saturating_sub(80)..i).rev().take_while(|j| c[*j].is_ascii_graphic() && !"\"'`".contains(c[*j])).last().unwrap_or(i);
         c.get(i + 1).is_some_and(char::is_ascii_alphanumeric) && c[from..i].iter().position(|c| *c == ':').is_some_and(|n| n > 0 && from + n + 1 < i && !at(c, from + n, "://") && c[from..from + n].iter().all(|c| c.is_ascii_alphanumeric() || "._-".contains(*c)))
     })
+}
+
+/// An address on the web that lets in whoever has it: "…?sig=…".
+fn signed(c: &[char]) -> bool {
+    let mut i = 0;
+    while i < c.len() {
+        let to = run(c, i, |c| (c.is_ascii_graphic() || c == HOLE) && !"\"'`<>|".contains(c));
+        if to == i {
+            i += 1;
+            continue;
+        }
+        let v = &c[i..to];
+        i = to;
+        let Some(q) = v.iter().position(|c| "?#".contains(*c)).filter(|q| has(&v[..*q], |c| "./".contains(*c))) else { continue };
+        let query = text(&v[q + 1..]).replace("\\u0026", "&");
+        if query.split(['&', ';', '?', '#']).filter_map(|p| p.split_once('=')).any(|(name, value)| opens(name, value)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether a part of an address is a key by its name or its looks.
+fn opens(name: &str, value: &str) -> bool {
+    let value = value.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+    if value.is_empty() {
+        return false;
+    }
+    let small = name.to_lowercase().replace("%5b", "_").replace("%5d", "");
+    let joined: String = small.chars().filter(char::is_ascii_alphanumeric).collect();
+    let part = |w: &[&str]| small.split(|c: char| !c.is_ascii_alphanumeric()).any(|p| w.contains(&p));
+    let named = part(&["sig", "key", "auth", "pwd", "passwd", "pass", "jwt", "otp", "session", "sid"]) || ["token", "secret", "password", "signature", "apikey", "accesskey", "authkey", "authcode", "credential", "xamz", "xgoog", "sessionid"].iter().any(|w| joined.contains(w));
+    // "Zx81kQ1pWm42Lr7TvB"
+    let random = value.split(|c: char| !c.is_ascii_alphanumeric()).any(|p| p.len() >= 12 && p.bytes().any(|c| c.is_ascii_digit()) && p.bytes().any(|c| c.is_ascii_alphabetic()));
+    named || joined == "code" || random
+}
+
+/// How a lock is turned: two numbers or more after it that count nothing.
+fn turns(c: &[char]) -> bool {
+    const LOCKS: [&str; 16] = ["保險箱", "保險櫃", "密碼鎖", "號碼鎖", "電子鎖", "門鎖", "鎖頭", "鐵門", "行李箱", "密碼箱", "置物櫃", "儲物櫃", "鑰匙盒", "padlock", "combination", "safe"];
+    let l = text(c).to_lowercase();
+    let word = |i: usize, w: &str| !w.is_ascii() || !(i > 0 && c[i - 1].is_ascii_alphabetic()) && !c.get(i + w.len()).is_some_and(char::is_ascii_alphabetic);
+    if ["尺寸", "吋"].iter().any(|w| l.contains(w)) || !LOCKS.iter().any(|w| l.contains(w)) {
+        return false;
+    }
+    let Some(from) = (0..c.len()).find_map(|i| LOCKS.iter().find(|w| at_any(c, i, w) && word(i, w)).map(|w| i + w.chars().count())) else { return false };
+    let (mut i, mut n) = (from, 0);
+    while i < c.len() {
+        let to = run(c, i, |c| c.is_ascii_digit());
+        if to == i {
+            i += 1;
+            continue;
+        }
+        let v = text(&c[i..to]);
+        let year = v.len() == 4 && (v.starts_with("19") || v.starts_with("20"));
+        // "35 處", "20%", "3 years", "v2", "12,500"
+        let next = run_most(c, to, 3, blank);
+        let after = text(&c[next..run_most(c, next, 12, |c| c.is_ascii_alphabetic())]).to_lowercase();
+        let turn = after.is_empty() || ["left", "right", "then", "and", "to", "clockwise", "counterclockwise", "cw", "ccw", "l", "r", "turn", "turns", "again"].contains(&after.as_str());
+        let counts = c.get(next).is_some_and(|c| "%個处處台臺件組套國億萬元人間支款座家天週店次年月日倍道坪戶".contains(*c));
+        let part = i > 0 && (c[i - 1].is_ascii_alphabetic() || c[i - 1] == '.') || thousands(c, i, to);
+        n += usize::from(v.len() <= 4 && !year && turn && !counts && !part);
+        i = to;
+    }
+    n >= 2
 }
 
 /// The number of a payment card: its last digit fits the others.
@@ -510,13 +585,29 @@ fn odd(v: &[char], hinted: bool, numbers: bool, line: &[char], from: usize, to: 
         // Also "0123-456-789012", but no date, version or size.
         let date = pieces.len() >= 2 && (year(pieces[0]) || pieces.len() == 3 && year(pieces[2])) && pieces.iter().skip(1).all(|p| p.len() <= 2 || year(p)) || pieces.iter().all(|p| p.len() <= 2);
         let digits: usize = numeric.iter().map(|p| p.len()).sum();
-        let grouped = line.get(to) == Some(&',') && line.get(to + 1).is_some_and(char::is_ascii_digit) || before == Some(',') && from >= 2 && line[from - 2].is_ascii_digit();
-        return numbers && digits >= if t.len() == digits { 4 } else { 6 } && !date && !year(&s) && !s.contains('.') && !grouped && !s.contains('/') || numbers && t.len() == 3 && code(line, from) || numbers && digits >= 3 && lock(line, from);
+        let grouped = thousands(line, from, to);
+        // "312456789.2031" are two numbers, "3.14159265" is one.
+        let dotted = s.contains('.') && !pieces[..pieces.len() - 1].iter().any(|p| p.len() >= 7);
+        return numbers && digits >= if t.len() == digits { 4 } else { 6 } && !date && !year(&s) && !dotted && !grouped && !s.contains('/') || numbers && t.len() == 3 && code(line, from) || numbers && digits >= 3 && !(year(&s) && line.get(run_most(line, to, 3, blank)).is_some_and(|c| "年到至".contains(*c))) && lock(line, from);
     }
     // "amber-Tiger-6620", "winter_5521", "MR-7782913"
     let long = |n: usize| numeric.iter().any(|p| p.len() >= n && !year(p));
     let last = pieces.last().is_some_and(|p| all(p, char::is_ascii_digit));
     words >= 2 && last && long(2) || words >= 1 && last && long(3) || numbers && long(4)
+}
+
+/// "1,200,000": one to three digits and then only groups of three. A plain
+/// "," after a number says nothing: "312456789，2031 年到期".
+fn thousands(line: &[char], from: usize, to: usize) -> bool {
+    let of = |c: &char| c.is_ascii_digit() || *c == ',';
+    let a = (from.saturating_sub(24)..from).rev().take_while(|i| of(&line[*i])).last().unwrap_or(from);
+    let b = run_most(line, to, 24, |c| of(&c));
+    let whole = text(&line[a..b]);
+    let mut groups = whole.trim_matches(',').split(',');
+    groups.next().is_some_and(|g| (1..=3).contains(&g.len())) && {
+        let rest: Vec<&str> = groups.collect();
+        !rest.is_empty() && rest.iter().all(|g| g.len() == 3)
+    }
 }
 
 /// "保險箱左三圈 8-24-61" is no date.
@@ -625,7 +716,7 @@ fn is_technique(s: &str) -> bool {
 /// "US$1200", "1.5x-2x", "p95/p99", "10K+", "4K/60fps"
 fn is_amount(s: &str) -> bool {
     const MONEY: [&str; 14] = ["us", "nt", "hk", "a", "s", "ca", "usd", "ntd", "twd", "eur", "jpy", "rmb", "cny", "gbp"];
-    let unit = |p: &str| UNITS.contains(&p) || ["day", "week", "month", "year", "hour", "user", "person", "night", "unit", "bn", "mn"].contains(&p);
+    let unit = |p: &str| UNITS.contains(&p) || ["day", "week", "month", "year", "hour", "user", "person", "night", "unit", "bn", "mn", "bed", "seat", "star", "table", "course", "member", "step", "point", "page", "credit"].contains(&p);
     only(s, "$.,-~/+%") && pieces(s).iter().all(|p| {
         let small = p.to_lowercase();
         let after = small.trim_start_matches(|c: char| c.is_ascii_digit());

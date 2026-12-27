@@ -181,7 +181,7 @@ pub(crate) fn read_in(home: &Path, files: &[File], room: usize) -> Result<Read> 
 
 /// Never the same twice: what is typed into one text can't come back in
 /// another one.
-fn fresh() -> u64 {
+pub fn fresh() -> u64 {
     static LAST: AtomicU64 = AtomicU64::new(0);
     LAST.fetch_add(1, Ordering::Relaxed) + 1
 }
@@ -449,6 +449,19 @@ impl Notes {
 /// The parts as one text.
 pub fn whole(parts: &[(String, String)]) -> String {
     parts.iter().map(|(label, text)| format!("【{label}】\n{text}")).collect::<Vec<_>>().join("\n\n")
+}
+
+/// Looks once more through a part that the person changed on the last page.
+/// What they had seen there already (`before`) stays, as they put it back.
+pub fn again(before: &str, now: &str) -> (String, usize) {
+    let mut n = Notes::default();
+    let text = secrets::plain(now);
+    let c: Vec<char> = text.chars().collect();
+    let known = format!("\n{before}\n");
+    n.pasted.allowed = secrets::lines(&text).iter().map(|f| (f.from, c[f.from..f.to].iter().collect::<String>())).filter(|(_, was)| known.contains(&format!("\n{was}\n"))).collect();
+    n.pasted.text = text;
+    let gone = n.clean();
+    (remark(&n.pasted.text, |_, _| GONE.into()), gone)
 }
 
 /// Neither private details nor keys.
@@ -807,6 +820,54 @@ mod tests {
     }
 
     #[test]
+    fn a_number_before_another_one_is_no_sum_of_money() {
+        let missed = still(&[
+            ("護照號碼 312456789，2031 年到期", "312456789"), ("護照 312456789、2031 年到期", "312456789"), ("護照 312456789。2031 年到期", "312456789"), ("護照 312456789.2031 到期", "312456789"), ("Passport 312456789, 2031", "312456789"), ("帳號 55120934,7 月開的", "55120934"),
+            ("戶頭 2023，55120934 是薪轉", "55120934"), ("PIN 4471,0912", "4471"),
+        ]);
+        assert!(missed.is_empty(), "{}", missed.join("\n"));
+        all_stay(&["信用卡手續費一年省下 1,200,000 元", "帳號整併 12,500 個，2024 年完成", "刷卡金額 3.75 億，成長 12.5%"]);
+    }
+
+    #[test]
+    fn a_signed_address_goes() {
+        let missed = still(&[
+            ("報表 https://files.example.com/r/q3.xlsx?expires=1893456000&sig=9f3ac17be04d", "9f3ac"), ("https://x.example.com/a?Signature=mapleleaf&x=1", "maple"), ("https://x.example.com/a?token=mapleleaf", "maple"), ("https://x.example.com/a?b=1&api_key=mapleleaf", "maple"),
+            ("files.example.com/a?key=mapleleaf", "maple"), ("https://x.example.com/cb?code=mapleleaf&state=1", "maple"), ("https://x.example.com/cb#access_token=mapleleaf", "maple"), ("https://b.example.com/o?X-Amz-Credential=maple&X-Amz-Date=20260101", "maple"), ("https://b.example.com/o?sv=2022&se=2027&sp=r&sig=mapleleaf", "maple"),
+            ("https://x.example.com/a?auth=mapleleaf", "maple"), ("https://x.example.com/a?client_secret=mapleleaf", "maple"), ("https://x.example.com/a?password=mapleleaf", "maple"), ("https://x.example.com/a?s=Zx81kQ1pWm42Lr7TvB", "Zx81"),
+        ]);
+        assert!(missed.is_empty(), "{}", missed.join("\n"));
+        all_stay(&["看 https://docs.example.com/a?page=2&tab=results#summary", "https://www.example.com/watch?v=abc&t=30s", "https://shop.example.com/?utm_source=newsletter&utm_campaign=spring-sale", "https://example.com/search?keyword=barista"]);
+    }
+
+    #[test]
+    fn health_and_family_go_and_work_in_care_stays() {
+        let missed = still(&[
+            ("健檢紀錄：第二型糖尿病，目前每天吃 Metformin 500mg", "糖尿病"), ("FYI I was diagnosed with bipolar II in 2021 and see Dr. Alvarez every other Tuesday.", "bipolar"), ("我有氣喘，冬天比較嚴重", "氣喘"), ("去年確診乳癌，還在追蹤", "乳癌"), ("每三個月回醫院拿憂鬱症的藥", "憂鬱"),
+            ("過敏：花生、盤尼西林", "花生"), ("Allergies: peanuts, penicillin", "peanuts"), ("I take 20 mg of Lexapro every morning", "Lexapro"), ("血型 O 型，病史：B 型肝炎帶原", "帶原"), ("my anxiety gets worse before deadlines", "anxiety"), ("目前懷孕 5 個月，先不跟主管說", "懷孕"),
+            ("緊急聯絡人：媽媽 陳美玉 0928 776 514", "陳美玉"), ("緊急聯絡人 陳美玉（母）", "陳美玉"), ("Emergency contact: Linda Chen (mother)", "Linda"), ("我太太林淑芬在銀行上班", "林淑芬"), ("女兒叫小安，念國小", "小安"), ("爸爸：王大明", "王大明"), ("My wife Anna works nights", "Anna"), ("My son's name is Toby", "Toby"),
+            ("我從小有氣喘，出差要帶藥", "氣喘"), ("負責專案那年我確診甲狀腺癌，請了三個月假", "甲狀腺"), ("我爸去年中風，現在由我照顧", "中風"), ("I've had two miscarriages", "miscarriages"), ("- 病史\n - 心導管 2019\n - 腎結石", "腎結石"), ("## Family\nLinda, 42\nToby, 9", "Toby"), ("| 緊急聯絡人 | 陳美玉 | 姊 |", "陳美玉"), ("{\"emergency_contact\": {\"name\": \"Linda Chen\"}}", "Linda"), ("\"mother\": \"Linda Chen\"", "Linda"),
+            ("My husband Mark handles the kids on weekends", "Mark"), ("老公：阿德", "阿德"), ("我在看身心科，每兩週一次", "身心科"), ("I have ADHD so keep answers short", "ADHD"), ("使用者有憂鬱症，回覆請溫和", "憂鬱症"), ("User is allergic to shellfish, my allergies are bad", "shellfish"),
+        ]);
+        assert!(missed.is_empty(), "{}", missed.join("\n"));
+        all_stay(&[
+            "在內科病房照顧糖尿病與高血壓患者，每班 8 床", "衛教 300 位氣喘病童的家屬", "癌症病人用藥諮詢，每月 120 人次", "失智長輩日照中心，40 位住民，家屬滿意度 96%", "主持憂鬱症篩檢專案，半年完成 2300 人", "參與 B 型肝炎新藥臨床試驗，收案 230 人", "媽媽教室講師，每場 30 人", "開發血糖紀錄 App，10 萬次下載",
+            "住院病人跌倒率降低 30%", "過敏原檢測推廣，業績成長 20%", "給藥錯誤率由 0.8% 降到 0.2%", "Metformin 500mg 學名藥上市專案", "建立緊急聯絡人通報流程，涵蓋 1200 人", "Cared for 12 patients with diabetes per shift", "Led a depression screening program across 5 clinics", "Trained 30 nurses on medication safety",
+            "急診護理師 6 年，熟悉中風與心肌梗塞的黃金時間處置", "Worked in a 60-seat restaurant and a 5-star hotel", "Reduced medication errors by 40% on a 30-bed ward", "I have 5 years of experience caring for dementia patients", "I worked with children with autism as a speech therapist", "跟家屬說明化療副作用，並追蹤回診", "藥局實習：用藥指導、慢性病連續處方箋調劑", "兒童過動症團體治療，帶過 12 梯次",
+            "負責住院病人出院準備，平均住院天數由 9 天降到 7 天", "手術室刷手護理師，跟刀超過 1500 台", "復健科治療師，專長是中風後步態訓練", "我負責糖尿病共照網，收案 850 人", "我是洗腎室護理師，照顧 60 位病人", "Mental health hotline volunteer, 200 hours on anxiety and depression calls", "Built stroke prediction model with 92% accuracy",
+            "向爸爸客群推出父親節套餐，業績成長 30%", "幫女兒節活動設計主視覺", "先生產再檢討的流程改成先檢討", "負責媽媽包產品線，市占率第一", "陳先生是我帶的第一位實習生", "Sister company integration, 3 offices", "Son Tay project, 14 km of road", "血壓計新品上市，首月賣出 8000 台", "幼兒園老師，每班 28 個孩子，和家長溝通順暢", "長照 2.0 居家服務督導，管理 45 位照服員", "Health: led the wellness program for 300 staff", "健檢中心業務，開發 40 家企業客戶",
+            "我照顧過 200 位中風患者，協助復健與用藥", "I supported cancer patients and their families as a case manager", "交班紀錄：糖尿病個案 12 位，衛教完成率 95%", "產後護理之家，照顧新手媽媽與寶寶",
+        ]);
+    }
+
+    #[test]
+    fn two_numbers_after_a_lock_go() {
+        let missed = still(&[("保險箱喔，先轉左 36 再右 12 再左 71", "36"), ("行李箱的號碼鎖是 3 7 9", "3 7 9"), ("Safe combination: 12 right, 34 left", "34"), ("padlock 8 then 21 then 3", "21")]);
+        assert!(missed.is_empty(), "{}", missed.join("\n"));
+        all_stay(&["分行保險箱汰換，2024 到 2025 年完成 35 處", "電子鎖產品線負責人，營收成長 20%，3 國上市"]);
+    }
+
+    #[test]
     fn odd_spaces_and_line_ends_hide_nothing() {
         for space in ["\u{a0}", "\u{3000}", "\u{2003}", "\u{202f}", "\u{200b}", "\u{feff} ", "\t", "\u{2060} \u{2060}"] {
             for text in ["密碼 是 Zx81kQ1p", "password: maple leaf 9", "export TOKEN = abcd1234efgh", "pass\u{200b}word: mapleleaf"] {
@@ -937,6 +998,7 @@ mod tests {
         for unit in [
             "負責 password 與 token 用量 Ab12cd34 | x, y https://example.com/a?b=c\n    key: value1234\n", "密碼：abcd1234\n", "://a:", "://", "http://a:b", "密碼 ", "密碼：", "password,", "password", "sshpass ", "-----BEGIN PRIVATE KEY", "-----BEGIN RSA PRIVATE KEY-----\n", "［已移除 1］", "a1", "a_", "1 ", "4111 ", "| password |\n", "a,b\n",
             "password,x\n", "\n", "\\\n", "@", "a:b@", "地址", "地址：\n", "密碼：\n", "生日 ", "0912345678 ", "sk-", "中山路", "1", "Street ", "curl -u ", "--password ", "\"", "「", "is ", "a.", "eyJ",
+            "過敏：病人", "過敏:a,", "糖尿病患者", "我有氣喘病人", "緊急聯絡人 for ", "太太", "太太：", "my wife ", "mother: ", "保險箱 ", "safe 1 a ", "?a=", "a/?b&", "12,", "家人\n", "過敏\n",
         ] {
             let (short, long) = (time(unit, 10_000), time(unit, 40_000));
             assert!(long < short * 9.0 + 0.02, "{unit:?}: {short} {long}");

@@ -259,8 +259,20 @@ pub const KEY: Key = Key("OpenIV Claude API key");
 
 const NOT_FOUND: i32 = -25300;
 
+/// Of the test that writes an entry of its own.
+#[cfg(test)]
+const SELF_TEST: Key = Key("OpenIV self-test");
+
 impl Key {
+    /// Every way to the keychain begins here. In a test, the person's own key
+    /// would open a window that waits for them: then the tests end at once,
+    /// also on another thread, where a panic would go unseen.
     fn query(self) -> Retained<NSMutableDictionary<NSString, AnyObject>> {
+        #[cfg(test)]
+        if self.0 != SELF_TEST.0 {
+            eprintln!("a test asked the keychain for \"{}\"", self.0);
+            std::process::exit(101);
+        }
         let d = NSMutableDictionary::new();
         // SAFETY: constants of the framework.
         unsafe {
@@ -349,11 +361,46 @@ mod tests {
         assert_eq!(refused(429, Some(7), b"{}"), Trouble::Later(Duration::from_secs(7), "Claude refused (429)".into()));
     }
 
+    /// Only for the test below, in a process of its own.
+    #[test]
+    #[ignore = "ends the process"]
+    fn asks_for_the_real_key() {
+        match std::env::var("OPENIV_ASK_THE_KEYCHAIN").as_deref() {
+            Ok("exists") => drop(KEY.exists()),
+            Ok("read") => drop(std::thread::spawn(|| KEY.read()).join()),
+            Ok("save") => drop(KEY.save("x")),
+            Ok("remove") => drop(KEY.remove()),
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn no_test_gets_to_the_keychain() {
+        for how in ["exists", "read", "save", "remove"] {
+            let out = std::process::Command::new(std::env::current_exe().unwrap()).args(["--ignored", "--exact", "--nocapture", "interview::claude::tests::asks_for_the_real_key"]).env("OPENIV_ASK_THE_KEYCHAIN", how).output().unwrap();
+            assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("asked the keychain"), "{how}");
+        }
+        // Nobody else calls it by its own functions.
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut dirs = vec![src];
+        while let Some(d) = dirs.pop() {
+            for e in std::fs::read_dir(d).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    dirs.push(p);
+                } else if p.extension().is_some_and(|e| e == "rs") && !p.ends_with("interview/claude.rs") {
+                    let text = std::fs::read_to_string(&p).unwrap();
+                    assert!(!["SecItem", "SecKeychain", "security_framework", "find-generic-password"].iter().any(|w| text.contains(w)), "{p:?}");
+                }
+            }
+        }
+    }
+
     /// In an entry of its own.
     #[test]
     #[ignore = "writes to the login keychain"]
     fn the_key_is_kept_in_the_keychain() {
-        let k = Key("OpenIV self-test");
+        let k = SELF_TEST;
         k.remove().unwrap();
         assert!(!k.exists());
         assert_eq!(k.read().unwrap(), None);

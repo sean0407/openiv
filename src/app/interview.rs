@@ -207,6 +207,136 @@ struct Memory {
     /// Goes up with every change of the notes.
     version: u64,
     scan: Option<Scan>,
+    /// The last page before it goes.
+    goes: Option<Goes>,
+}
+
+/// Exactly what goes to Claude, for the person to read to its end and change.
+/// It only goes once they said so of this very text.
+struct Goes {
+    parts: Vec<Part>,
+    /// The parts as they were looked through, one by one.
+    known: Vec<String>,
+    /// What they said yes to, while it is looked through once more.
+    agreed: Option<String>,
+    looking: Option<Receiver<Vec<(String, usize)>>>,
+    /// The whole text and its cost, until something changes.
+    whole: Option<(Rc<str>, f64)>,
+    changed: bool,
+}
+
+/// One of the texts, with its name, which goes too.
+struct Part {
+    label: String,
+    chunks: Vec<Chunk>,
+}
+
+struct Chunk {
+    /// Of its field: another one when the program changed the text.
+    id: u64,
+    text: String,
+    /// What was between it and the next one.
+    then: &'static str,
+}
+
+/// Letters shown in one field, about: a page or two.
+const CHUNK: usize = 1_500;
+
+/// In pieces that end with a line, or in a very long one anywhere.
+fn chunks(text: &str) -> Vec<Chunk> {
+    let mut out = vec![];
+    let mut rest = text;
+    loop {
+        let Some((most, _)) = rest.char_indices().nth(CHUNK) else {
+            out.push(Chunk { id: memory::fresh(), text: rest.into(), then: "" });
+            return out;
+        };
+        let (to, then) = rest[..most].rfind('\n').filter(|n| *n > 0).map_or((most, ""), |n| (n, "\n"));
+        out.push(Chunk { id: memory::fresh(), text: rest[..to].into(), then });
+        rest = &rest[to + then.len()..];
+    }
+}
+
+/// As it is written in what goes: the text can't end its own frame.
+fn framed(s: &str) -> String {
+    s.replace('<', "＜").replace('>', "＞")
+}
+
+impl Part {
+    fn new(label: &str, text: &str) -> Part {
+        Part { label: framed(label), chunks: chunks(&framed(text)) }
+    }
+
+    fn text(&self) -> String {
+        self.chunks.iter().map(|c| c.text.clone() + c.then).collect()
+    }
+
+    fn empty(&self) -> bool {
+        !self.chunks.iter().any(|c| c.text.chars().any(char::is_alphanumeric))
+    }
+}
+
+impl Goes {
+    fn new(parts: &[(String, String)]) -> Goes {
+        let parts: Vec<Part> = parts.iter().map(|(l, t)| Part::new(l, t)).collect();
+        Goes { known: parts.iter().map(Part::text).collect(), parts, agreed: None, looking: None, whole: None, changed: false }
+    }
+
+    /// Those that have something left.
+    fn parts(&self) -> Vec<(String, String)> {
+        self.parts.iter().filter(|p| !p.empty()).map(|p| (p.label.clone(), p.text())).collect()
+    }
+
+    fn whole(&mut self) -> (Rc<str>, f64) {
+        if self.whole.is_none() {
+            let text = memory::whole(&self.parts());
+            let most = import::most(&text, true);
+            self.whole = Some((text.into(), most));
+        }
+        self.whole.clone().unwrap()
+    }
+
+    /// They changed something: what they said yes to is another text.
+    fn touched(&mut self) {
+        (self.whole, self.agreed, self.changed) = (None, None, true);
+    }
+
+    /// "I've looked it over": as it is now. What was changed here is looked
+    /// through once more, not on the window's thread.
+    fn agree(&mut self) {
+        self.agreed = Some(self.whole().0.to_string());
+        let (tx, rx) = channel();
+        let work: Vec<(String, String)> = self.known.iter().cloned().zip(self.parts.iter().map(Part::text)).collect();
+        std::thread::spawn(move || {
+            let _ = tx.send(work.iter().map(|(known, now)| if known == now { (now.clone(), 0) } else { memory::again(known, now) }).collect());
+            drop(tx);
+            super::wake();
+        });
+        self.looking = Some(rx);
+    }
+
+    /// Whether it may go now, or why not.
+    fn looked(&mut self) -> Option<Result<(), &'static str>> {
+        let got = self.looking.as_ref()?.try_recv();
+        if matches!(got, Err(TryRecvError::Empty)) {
+            return None;
+        }
+        self.looking = None;
+        let agreed = self.agreed.take();
+        let Ok(got) = got else { return Some(Err("Looking through the text failed. Nothing was sent. Try again.")) };
+        if agreed.as_deref() != Some(&*self.whole().0) {
+            return Some(Err("The text changed after you pressed, so nothing was sent. Look it over and press again."));
+        }
+        let mut same = true;
+        for ((p, known), (text, _)) in self.parts.iter_mut().zip(&mut self.known).zip(got) {
+            if p.text() != text {
+                (p.chunks, same) = (chunks(&framed(&text)), false);
+            }
+            *known = p.text();
+        }
+        self.whole = None;
+        Some(if same { Ok(()) } else { Err("Something was taken out of what you changed here, so nothing was sent. Look it over again. If it is no secret, go back and put it in there.") })
+    }
 }
 
 /// Looking for what is secret, which may take seconds: not on the window's
@@ -242,8 +372,6 @@ impl Scan {
 
 /// Looking through long texts takes too long for every frame.
 struct Seen {
-    /// All that goes to Claude.
-    sent: String,
     long: usize,
     /// Enough to make cards from.
     enough: bool,
@@ -265,7 +393,7 @@ fn enough(text: &str) -> bool {
 
 impl Memory {
     fn new(files: Vec<memory::File>) -> Memory {
-        Memory { files, picked: HashSet::new(), reading: None, notes: Notes::default(), parts: vec![], copied: false, show: false, reveal: false, more: false, listed: LISTED, cut: false, seen: None, version: 0, scan: None }
+        Memory { files, picked: HashSet::new(), reading: None, notes: Notes::default(), parts: vec![], copied: false, show: false, reveal: false, more: false, listed: LISTED, cut: false, seen: None, version: 0, scan: None, goes: None }
     }
 
     /// The notes, to change them.
@@ -280,7 +408,7 @@ impl Memory {
 
     /// Reading, or looking through what was read or is to go.
     fn busy(&self) -> bool {
-        self.reading.is_some() || self.scan.is_some()
+        self.reading.is_some() || self.scan.is_some() || self.goes.as_ref().is_some_and(|g| g.looking.is_some())
     }
 
     fn seen(&mut self) -> Rc<Seen> {
@@ -288,7 +416,7 @@ impl Memory {
             let sent = memory::whole(&self.all());
             let long = sent.chars().count();
             self.cut = self.notes.pasted.text.chars().count() >= PASTE || self.cut && !self.notes.pasted.text.is_empty();
-            let seen = Rc::new(Seen { long, enough: enough(&sent), most: import::most(&sent, true), masked: self.notes.masked(), places: self.notes.places(), sent });
+            let seen = Rc::new(Seen { long, enough: enough(&sent), most: import::most(&sent, true), masked: self.notes.masked(), places: self.notes.places() });
             self.seen = Some(seen.clone());
             seen
         })
@@ -327,12 +455,14 @@ impl Importing {
         false
     }
 
-    /// What goes to Claude.
-    fn sent(&mut self) -> String {
-        self.memory.as_mut().map_or_else(|| self.text.clone(), |m| m.seen().sent.clone())
+    /// The texts as they are now.
+    #[cfg(test)]
+    fn sent(&self) -> String {
+        self.memory.as_ref().map_or_else(|| self.text.clone(), |m| memory::whole(&m.all()))
     }
 
-    /// They pressed Send: it goes once it was looked through.
+    /// They are done with the text. A resume goes; an AI's memory is looked
+    /// through and shown as it would go, and only `Goes` sends it.
     fn send(&mut self) {
         self.problem = None;
         if let Some(m) = &mut self.memory {
@@ -357,14 +487,14 @@ impl Importing {
                 *m.change() = notes;
                 match (scan.read, n) {
                     (Some(_), _) => {}
-                    (None, 0) => self.go(),
-                    _ => self.problem = Some("Something was taken out just now. Look over what it was, below the text, and send it again.".into()),
+                    (None, 0) => m.goes = Some(Goes::new(&m.all())),
+                    _ => self.problem = Some("Something was taken out just now. Look over what it was, below the text, and press again.".into()),
                 }
             }
             // They went on typing: files are added to what is there now, but
             // only they say that it goes.
             Ok(_) if scan.read.is_some() => m.scan = Some(Scan::start(m, scan.read)),
-            Ok(_) => self.problem = Some("The text changed while OpenIV looked through it, so nothing was sent. Send it again.".into()),
+            Ok(_) => self.problem = Some("The text changed while OpenIV looked through it, so nothing was sent. Press again.".into()),
             Err(_) => self.problem = Some("Looking through the text failed. Nothing was sent, and no file was added. Try again.".into()),
         }
     }
@@ -378,9 +508,19 @@ impl Importing {
         }
     }
 
+    /// They said that this very text may go: it does once that is sure.
+    fn agreed(&mut self) {
+        match self.memory.as_mut().and_then(|m| m.goes.as_mut()).and_then(Goes::looked) {
+            Some(Ok(())) => self.go(),
+            Some(Err(e)) => self.problem = Some(e.into()),
+            None => {}
+        }
+    }
+
     /// Waits for it, in tests.
     fn settle(&mut self) {
-        while self.memory.as_ref().is_some_and(|m| m.scan.is_some()) {
+        while self.memory.as_ref().is_some_and(Memory::busy) {
+            self.agreed();
             std::thread::sleep(Duration::from_millis(5));
             self.scanned();
         }
@@ -389,10 +529,15 @@ impl Importing {
     /// Off to Claude.
     fn go(&mut self) {
         (self.problem, self.done) = (None, HashMap::new());
-        let text = self.sent();
-        if let Some(m) = &mut self.memory {
-            m.parts = m.all();
-        }
+        let text = match &mut self.memory {
+            // Never anything but what the last page showed.
+            Some(m) => {
+                let Some(g) = &mut m.goes else { return };
+                m.parts = g.parts();
+                g.whole().0.to_string()
+            }
+            None => self.text.clone(),
+        };
         self.drafts = Some(Organizer::start(text, self.memory.is_some(), Arc::new(super::wake)));
     }
 
@@ -420,6 +565,7 @@ impl Importing {
             self.take_notes(r);
         }
         self.scanned();
+        self.agreed();
         let Some(r) = self.reading.as_ref().and_then(|r| r.try_recv().ok()) else { return };
         self.reading = None;
         match r {
@@ -710,8 +856,7 @@ impl State {
     /// The window opens, or shows the time before an interview again.
     pub fn refresh(&mut self) {
         self.book = Book::load(&Book::path()).ok();
-        // The stand-in brings its own: the keychain isn't asked.
-        self.has_key = crate::interview::coach::stand_in().is_some() || KEY.exists();
+        self.has_key = crate::interview::coach::has_key();
         self.past = past::list(&self.folder);
         // One may have been downloaded meanwhile.
         let (tx, rx) = channel();
@@ -782,7 +927,7 @@ impl State {
     /// The page for AI memory with the first `pick` files read; with Claude's
     /// stand-in and `send`, its drafts.
     /// `busy`: as if it were still being looked through.
-    pub fn memory_for_test(&mut self, pick: usize, send: bool, busy: bool) {
+    pub fn memory_for_test(&mut self, pick: usize, how: &str) {
         let mut i = Importing::remembered();
         if let Some(m) = &mut i.memory {
             m.picked = (0..pick).collect();
@@ -792,13 +937,18 @@ impl State {
                 i.settle();
             }
         }
-        if let Some(m) = i.memory.as_mut().filter(|_| busy) {
+        if let Some(m) = i.memory.as_mut().filter(|_| how == "busy") {
             let (tx, done) = channel();
             std::mem::forget(tx);
             m.scan = Some(Scan { version: m.version, read: None, done });
         }
-        if send && crate::interview::coach::stand_in().is_some() {
-            i.go();
+        if ["last", "send"].contains(&how) && crate::interview::coach::stand_in().is_some() {
+            i.send();
+            i.settle();
+            if how == "send" && let Some(g) = i.memory.as_mut().and_then(|m| m.goes.as_mut()) {
+                g.agree();
+            }
+            i.settle();
         }
         self.import = Some(i);
     }
@@ -1590,13 +1740,18 @@ fn importing(ui: &mut Ui, st: &mut State) {
     i.poll();
     let mut over = false;
     let job = i.to == Into::Job;
-    body(ui, ("import", i.drafts.is_some()), |ui| {
+    let last = i.memory.as_ref().is_some_and(|m| m.goes.is_some());
+    body(ui, ("import", i.drafts.is_some(), last), |ui| {
         let problem = |ui: &mut Ui, text: &str| {
             ui.add_space(6.0);
             ui.add(Label::new(RichText::new(text).size(SECONDARY + 1.0).color(ORANGE)).wrap());
         };
         if i.drafts.is_some() {
             drafts(ui, st, &mut i, &mut over);
+            return;
+        }
+        if last {
+            goes(ui, st.has_key, &mut i);
             return;
         }
         if let Some(m) = &mut i.memory {
@@ -1652,9 +1807,10 @@ fn importing(ui: &mut Ui, st: &mut State) {
             }
             return;
         }
-        w::hint(ui, &tf("Look it over first: the text above goes to Claude, which makes drafts of cards from it. It costs at most US${}.", &[&format!("{:.2}", most + 0.005)]));
         if i.memory.is_some() {
-            w::hint(ui, "Nothing is sent before you press the button.");
+            w::hint(ui, "Nothing is sent yet: next you see the whole text as it would go.");
+        } else {
+            w::hint(ui, &tf("Look it over first: the text above goes to Claude, which makes drafts of cards from it. It costs at most US${}.", &[&format!("{:.2}", most + 0.005)]));
         }
         ui.add_space(6.0);
         if !st.has_key {
@@ -1671,7 +1827,7 @@ fn importing(ui: &mut Ui, st: &mut State) {
             busy(ui);
             ui.add_space(6.0);
         }
-        if main(ui, "Send to Claude", enough && st.has_key && !waits) {
+        if main(ui, if i.memory.is_some() { "See All That Would Go" } else { "Send to Claude" }, enough && st.has_key && !waits) {
             i.send();
         }
         ui.add_space(6.0);
@@ -1687,6 +1843,77 @@ fn importing(ui: &mut Ui, st: &mut State) {
         st.import = Some(i);
     } else {
         st.refresh();
+    }
+}
+
+/// The last page before an AI's memory goes to Claude: all of it, letter for
+/// letter, and the button below its end.
+fn goes(ui: &mut Ui, has_key: bool, i: &mut Importing) {
+    let p = theme::pal(ui);
+    let Some(m) = &mut i.memory else { return };
+    let Some(g) = &mut m.goes else { return };
+    let problem = |ui: &mut Ui, text: &str| {
+        ui.add_space(6.0);
+        ui.add(Label::new(RichText::new(text).size(SECONDARY + 1.0).color(ORANGE)).wrap());
+    };
+    let warn = "OpenIV's own check misses things, most of all names, illnesses and family details in ordinary sentences. Please read it yourself.";
+    let (whole, most) = g.whole();
+    let long = whole.chars().count();
+    let all: usize = g.parts.iter().filter(|p| !p.empty()).map(|p| p.chunks.len()).sum();
+    heading(ui, "All that would go to Claude");
+    w::hint(ui, &tf("{} letters in {} sections, nothing left out. Read down to the end. You can delete and change anything right here.", &[&long.to_string(), &all.to_string()]));
+    problem(ui, t(warn));
+    let (mut n, mut touched) = (0, false);
+    for part in &mut g.parts {
+        // What is empty doesn't go, and neither does its name.
+        if !part.empty() {
+            ui.add_space(12.0);
+            ui.add(Label::new(RichText::new(format!("【{}】", part.label)).font(theme::semibold(SECONDARY + 1.0))).wrap());
+        }
+        let empty = part.empty();
+        for c in &mut part.chunks {
+            let letters = c.text.chars().count();
+            if letters > 0 && !empty {
+                n += 1;
+                ui.add_space(6.0);
+                ui.label(RichText::new(tf("Section {} of {}, {} letters", &[&n.to_string(), &all.max(n).to_string(), &letters.to_string()])).size(SECONDARY).color(p.secondary));
+            }
+            ui.add_space(4.0);
+            // As high as its text: nothing is hidden in a field that scrolls.
+            let id = egui::Id::new(("goes", c.id));
+            if ui.add(TextEdit::multiline(&mut c.text).id(id).desired_rows(1).margin(vec2(8.0, 4.0)).desired_width(ui.available_width())).changed() {
+                (c.text, touched) = (framed(&c.text), true);
+            }
+        }
+    }
+    if touched {
+        g.touched();
+    }
+    ui.add_space(12.0);
+    w::hint(ui, &tf("This is the end of the text. It costs at most US${}.", &[&format!("{:.2}", most + 0.005)]));
+    problem(ui, t(warn));
+    if long > import::ROOM {
+        problem(ui, &tf("It is {} letters long, and {} fit. Shorten it or take a file away before you send it: OpenIV doesn't cut anything off.", &[&long.to_string(), &import::ROOM.to_string()]));
+    }
+    if let Some(e) = &i.problem {
+        problem(ui, t(e));
+    }
+    let looking = g.looking.is_some();
+    if looking {
+        ui.add_space(6.0);
+        busy(ui);
+    }
+    ui.add_space(8.0);
+    let on = has_key && !looking && !touched && long <= import::ROOM && enough(&whole);
+    let text = RichText::new(t("I've Looked It Over, Send")).font(theme::semibold(BODY));
+    let b = if on { Button::new(text.color(Color32::WHITE)).fill(theme::accent()) } else { Button::new(text) };
+    if ui.add_enabled(on, b.min_size(vec2(120.0, 32.0))).clicked() {
+        i.problem = None;
+        g.agree();
+    }
+    ui.add_space(6.0);
+    if ui.add_enabled(!looking, Button::new(t(if g.changed { "Back, Without What I Changed Here" } else { "Back to the Files and Texts" }))).clicked() {
+        (m.goes, i.problem) = (None, None);
     }
 }
 
@@ -2553,7 +2780,7 @@ fn claude(ui: &mut Ui, st: &mut State) {
                 let b = ui.button(if st.removing_key { RichText::new(t("Remove?")).color(ORANGE) } else { t("Remove").into() });
                 if b.clicked() && st.removing_key {
                     st.key_problem = KEY.remove().err().map(|e| format!("{e:#}"));
-                    (st.has_key, st.removing_key) = (KEY.exists(), false);
+                    (st.has_key, st.removing_key) = (crate::interview::coach::has_key(), false);
                 } else if b.clicked() {
                     st.removing_key = true;
                 } else if b.clicked_elsewhere() {
@@ -3022,22 +3249,23 @@ mod tests {
         let sent = at(&mut st).sent();
         assert!(sent.contains("第 0 個") && sent.contains("第 1 個") && sent.matches("【Claude Code · a-file").count() == 2 && sent.contains("銷售報表") && !sent.contains("ghp_") && !sent.contains("a-project"), "{sent}");
         let shown = drawn(360.0, |ui| importing(ui, &mut st));
-        for text in ["共 2 處", "先整行拿掉", "可以放回", "不能放回", "第 1 行", "公司機密", "按下按鈕之前，什麼都不會送出", "US$", "送到 Claude 整理", "已讀入", "只給你看，不會送出"] {
+        for text in ["共 2 處", "先整行拿掉", "可以放回", "不能放回", "第 1 行", "公司機密", "現在還不會送出", "看要送出的全文", "已讀入", "只給你看，不會送出"] {
             assert!(shown.contains(text), "{text}\n{shown}");
         }
         assert!(!shown.contains("審查素材"), "no check for an AI's rules");
-        pressed(360.0, "送到 Claude 整理", |ui| importing(ui, &mut st));
+        pressed(360.0, "看要送出的全文", |ui| importing(ui, &mut st));
         at(&mut st).settle();
         let sent = drawn(360.0, |ui| importing(ui, &mut st));
         assert!(at(&mut st).drafts.is_none() && sent.contains("還沒送出") && !sent.contains("hunter22"), "what was pasted is looked through before it goes: {sent}");
         assert!(pressed(360.0, "顯示原本的內容", |ui| importing(ui, &mut st)).contains("原本是：網頁版記得：我寫過銷售報表，密碼：hunter22"));
         assert!(pressed(360.0, "不是機密，放回", |ui| importing(ui, &mut st)).contains("密碼：hunter22"));
         assert_eq!(notes(&mut st).clean(), 0, "then it may go, with what they put back");
+        assert!(at(&mut st).memory.as_ref().unwrap().goes.is_none());
         // Too long: said, not cut.
         notes(&mut st).pasted.text = "帶過 25 人。".repeat(5000);
         let shown = drawn(360.0, |ui| importing(ui, &mut st));
         assert!(shown.contains("最多只能送 30000 字") && at(&mut st).sent().chars().count() > import::ROOM, "{shown}");
-        pressed(360.0, "送到 Claude 整理", |ui| importing(ui, &mut st));
+        pressed(360.0, "看要送出的全文", |ui| importing(ui, &mut st));
         assert!(at(&mut st).drafts.is_none());
         notes(&mut st).remove(0);
         let room = import::ROOM.saturating_sub(at(&mut st).memory.as_mut().unwrap().seen().long);
@@ -3045,6 +3273,143 @@ mod tests {
         at(&mut st).settle();
         assert!(drawn(360.0, |ui| importing(ui, &mut st)).contains("放不下，沒有讀進來"));
         std::fs::remove_dir_all(home).unwrap();
+    }
+
+    /// The last page, with this pasted; what the person put back is known.
+    fn last_page(text: &str) -> State {
+        let mut st = State::new();
+        st.for_test(vec![]);
+        let mut i = Importing { memory: Some(Memory::new(vec![])), ..Importing::new(Into::Cards) };
+        i.memory.as_mut().unwrap().change().pasted.text = text.into();
+        (st.has_key, st.import) = (true, Some(i));
+        pressed(360.0, "看要送出的全文", |ui| importing(ui, &mut st));
+        st.import.as_mut().unwrap().settle();
+        st
+    }
+
+    fn goes_of(st: &mut State) -> &mut Goes {
+        st.import.as_mut().unwrap().memory.as_mut().unwrap().goes.as_mut().unwrap()
+    }
+
+    const SEND: &str = "我看過了，送出";
+
+    #[test]
+    fn all_that_goes_is_shown_and_nothing_goes_before_they_say_so() {
+        let text: String = (0..160).map(|n| format!("第 {n} 件事：我帶過 25 人的門市團隊，把 <盤點> 誤差降低。\n")).collect();
+        let mut st = last_page(&text);
+        let shown = drawn(360.0, |ui| importing(ui, &mut st));
+        assert!(st.import.as_ref().unwrap().drafts.is_none(), "shown, not sent");
+        let whole = goes_of(&mut st).whole().0.to_string();
+        // Letter for letter what is asked: also in the frame around it.
+        let asked = import::request(&whole, true)["messages"][0]["content"].as_str().unwrap().to_string();
+        assert_eq!(asked, format!("<AI記憶>\n{whole}\n</AI記憶>"));
+        let fields: Vec<String> = goes_of(&mut st).parts[0].chunks.iter().map(|c| c.text.clone() + c.then).collect();
+        assert_eq!(whole, format!("【{}】\n{}", goes_of(&mut st).parts[0].label, fields.concat()));
+        assert!(fields.len() >= 3 && fields.iter().all(|f| shown.contains(f.trim_end())), "{shown}");
+        for text in [&format!("全文共 {} 字，分成 {} 段", whole.chars().count(), fields.len()), "第 1 段，共", "第 159 件事", "全文到這裡結束", SEND] {
+            assert!(shown.contains(text), "{text}\n{shown}");
+        }
+        assert_eq!(shown.matches("自動檢查會漏，尤其是一般句子裡的人名、病情和家人資料，請自己看過").count(), 2, "above it and at the button");
+        assert!(shown.find("第 159 件事") < shown.find(SEND), "the button is below the end");
+        pressed(360.0, SEND, |ui| importing(ui, &mut st));
+        let i = st.import.as_mut().unwrap();
+        i.settle();
+        assert!(i.drafts.is_some());
+        assert_eq!(memory::whole(&i.memory.as_ref().unwrap().parts), whole, "that very text");
+    }
+
+    #[test]
+    fn a_change_after_they_said_so_needs_them_to_say_it_again() {
+        let mut st = last_page(&format!("{LONG}\n我女朋友很支持我換工作"));
+        // Changed while it is looked through once more.
+        goes_of(&mut st).agree();
+        let g = goes_of(&mut st);
+        g.parts[0].chunks[0].text = LONG.into();
+        g.touched();
+        st.import.as_mut().unwrap().settle();
+        let shown = drawn(360.0, |ui| importing(ui, &mut st));
+        assert!(st.import.as_ref().unwrap().drafts.is_none() && shown.contains("按下之後內容又改了") && shown.contains("不保留這裡的修改"), "{shown}");
+        // Said again, it goes as it is now. Back from the drafts, once more.
+        for _ in 0..2 {
+            pressed(360.0, SEND, |ui| importing(ui, &mut st));
+            let i = st.import.as_mut().unwrap();
+            i.settle();
+            let sent = memory::whole(&i.memory.as_ref().unwrap().parts);
+            assert!(i.drafts.take().is_some() && sent.contains("25 人") && !sent.contains("女朋友"), "{sent}");
+            drawn(360.0, |ui| importing(ui, &mut st));
+            assert!(st.import.as_ref().unwrap().drafts.is_none(), "not by itself");
+        }
+    }
+
+    /// As on the keyboard, in the field itself.
+    #[test]
+    fn what_goes_can_be_deleted_right_there() {
+        let mut st = last_page(LONG);
+        let id = goes_of(&mut st).parts[0].chunks[0].id;
+        let ctx = egui::Context::default();
+        crate::i18n::CHINESE_HERE.set(true);
+        theme::install_fonts(&ctx);
+        let key = |key, modifiers| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+        for (n, events) in [vec![], vec![], vec![key(egui::Key::A, egui::Modifiers::COMMAND)], vec![egui::Event::Text("我寫過 <12> 份銷售報表，都準時交出，主管很滿意。".into())]].into_iter().enumerate() {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 900.0))), time: Some(n as f64), events, focused: true, ..Default::default() };
+            let _ = ctx.run_ui(input, |ui| {
+                ui.memory_mut(|m| m.request_focus(egui::Id::new(("goes", id))));
+                importing(ui, &mut st);
+            });
+        }
+        let whole = goes_of(&mut st).whole().0;
+        assert!(whole.ends_with("我寫過 ＜12＞ 份銷售報表，都準時交出，主管很滿意。") && !whole.contains("25 人") && goes_of(&mut st).changed, "{whole}");
+    }
+
+    #[test]
+    fn what_is_typed_on_the_last_page_is_looked_through_too() {
+        let mut st = last_page(LONG);
+        let g = goes_of(&mut st);
+        let old = g.parts[0].chunks[0].id;
+        g.parts[0].chunks[0].text += "\n密碼：Zx81kQ1p";
+        g.touched();
+        pressed(360.0, SEND, |ui| importing(ui, &mut st));
+        st.import.as_mut().unwrap().settle();
+        let shown = drawn(360.0, |ui| importing(ui, &mut st));
+        assert!(st.import.as_ref().unwrap().drafts.is_none() && shown.contains("又被拿掉一些") && !shown.contains("Zx81kQ1p") && shown.contains("25 人"), "{shown}");
+        assert_ne!(goes_of(&mut st).parts[0].chunks[0].id, old, "Undo doesn't bring it back");
+        pressed(360.0, SEND, |ui| importing(ui, &mut st));
+        st.import.as_mut().unwrap().settle();
+        assert!(st.import.as_ref().unwrap().drafts.is_some());
+    }
+
+    #[test]
+    fn what_was_put_back_goes_and_a_text_too_long_does_not() {
+        let mut st = last_page(LONG);
+        let i = st.import.as_mut().unwrap();
+        let m = i.memory.as_mut().unwrap();
+        m.goes = None;
+        let n = m.change();
+        n.pasted.text = format!("{LONG}\n密碼：Zx81kQ1p\n最後一行");
+        n.clean();
+        let id = n.places()[0].id;
+        n.restore(id);
+        i.send();
+        i.settle();
+        let g = goes_of(&mut st);
+        g.parts[0].chunks[0].text = g.parts[0].chunks[0].text.replace("最後一行", "改過的一行");
+        g.touched();
+        pressed(360.0, SEND, |ui| importing(ui, &mut st));
+        let i = st.import.as_mut().unwrap();
+        i.settle();
+        let sent = memory::whole(&i.memory.as_ref().unwrap().parts);
+        assert!(i.drafts.take().is_some() && sent.contains("Zx81kQ1p") && sent.contains("改過的一行"), "{sent}");
+        let g = goes_of(&mut st);
+        g.parts[0] = Part::new("a", &"帶過 25 人。\n".repeat(5000));
+        g.touched();
+        let whole = g.whole().0;
+        assert!(whole.chars().count() > import::ROOM);
+        // Too tall for the test's window: the button's own page is enough.
+        g.parts[0].chunks.truncate(1);
+        g.whole = Some((whole, 0.1));
+        pressed(360.0, SEND, |ui| importing(ui, &mut st));
+        assert!(goes_of(&mut st).looking.is_none() && st.import.as_ref().unwrap().drafts.is_none());
+        assert!(pressed(360.0, "回上一頁，不保留這裡的修改", |ui| importing(ui, &mut st)).contains("看要送出的全文"));
     }
 
     /// A page with this pasted, and the scan in the test's hands.
@@ -3065,7 +3430,7 @@ mod tests {
     #[test]
     fn nothing_goes_while_it_is_looked_through() {
         let (mut st, tx) = scanning(LONG);
-        let shown = pressed(360.0, "送到 Claude 整理", |ui| importing(ui, &mut st));
+        let shown = pressed(360.0, "看要送出的全文", |ui| importing(ui, &mut st));
         let i = st.import.as_ref().unwrap();
         assert!(shown.matches("正在找可能是機密或個資的內容").count() == 2 && i.drafts.is_none() && i.memory.as_ref().unwrap().scan.is_some(), "{shown}");
         // It fails: said, nothing sent, and the button is back.
