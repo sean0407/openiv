@@ -408,7 +408,7 @@ pub fn apply(ctx: &egui::Context) {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
     /// macOS switching between light and dark applies the theme again: the
@@ -423,6 +423,13 @@ mod tests {
         }
     }
 
+    /// How far apart the middles of two characters may be: Heiti, on a Mac
+    /// without PingFang, puts them half a point further off.
+    pub fn level() -> f32 {
+        let pingfang = |name: &str| face_index(mapped(&font_file(name)?)?, name);
+        if pingfang("PingFangTC-Regular").is_some() { 1.0 } else { 1.5 }
+    }
+
     /// Chinese next to Latin text: in its own font, level with it and with
     /// its neighbours.
     #[test]
@@ -431,8 +438,7 @@ mod tests {
         // Heiti's own metrics put it half a point further off at 13 points on
         // a 1x display. Moving it up is as much too high at 11 points on 2x.
         for (scale, plain) in [(1.0, false), (2.0, false), (1.0, true), (2.0, true)] {
-            let pingfang = |name: &str| face_index(mapped(&font_file(name)?)?, name);
-            let off = if plain || pingfang("PingFangTC-Regular").is_none() { 1.5 } else { 1.0 };
+            let off = if plain { 1.5 } else { level() };
             let ctx = egui::Context::default();
             apply(&ctx);
             if plain {

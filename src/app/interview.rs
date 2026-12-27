@@ -3963,7 +3963,7 @@ mod tests {
         let all = written(460.0, false, &c);
         let g = &all.iter().find(|(_, g)| g.text().starts_with("思路")).unwrap().1;
         let middles: Vec<f32> = g.rows[0].glyphs.iter().filter(|g| g.chr == '思').map(|g| g.pos.y + g.uv_rect.offset.y + g.uv_rect.size.y / 2.0).collect();
-        assert!(middles.len() == 2 && (middles[0] - middles[1]).abs() <= 1.0, "{middles:?}");
+        assert!(middles.len() == 2 && (middles[0] - middles[1]).abs() <= theme::tests::level(), "{middles:?}");
     }
 
     /// Where a text is, with the room its lines take: not only what is drawn
