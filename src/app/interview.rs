@@ -1214,7 +1214,7 @@ fn practicing(ui: &mut Ui, st: &mut State) {
             let cost = format!("{:.2}", practice::most(&st.cards, &st.job, st.lang) + 0.005);
             w::hint(ui, &tf("Claude thinks of {} questions, this Mac says them aloud, and you answer. The questions cost at most US${}; suggestions while you practice cost what they do in an interview.", &[&practice::QUESTIONS.to_string(), &cost]));
         }
-        score_view::before(ui, tcc::mic_status() == Status::Granted, &st.job);
+        score_view::before(ui, tcc::mic_status(), &st.job);
         w::divider(ui);
         voicing(ui, st);
         // Why it can't start, or what will be missing.
@@ -1386,7 +1386,7 @@ fn saved(ui: &mut Ui, st: &mut State) {
         st.deleting = sure;
         ui.add_space(8.0);
         if let Some(s) = &p.score {
-            score_view::show(ui, &score::State::Done(s.clone()), None);
+            score_view::show(ui, &score::State::Done(s.clone()), None, 0.0);
         }
         if let Some(r) = &p.review {
             label(ui, "Review");
@@ -1483,10 +1483,15 @@ fn question(ui: &mut Ui, st: &State, p: &practice::Shown) {
 
 /// The score of a practice that is over; a real interview has none.
 fn scored(ui: &mut Ui, st: &mut State, log: &Log) {
-    let Some(p) = &log.practice else { return };
-    st.score.step(score::Over { agreed: Agreed::practice(), log, asked: &p.asked, job: &st.job }, Setup::real, Arc::new(super::wake));
-    if score_view::show(ui, &st.score.now(), Some(st.score.cost())) {
-        st.score = score::Auto::default();
+    if log.practice.is_none() {
+        return;
+    }
+    let over = || score::Over { agreed: Agreed::practice(), log, job: &st.job };
+    st.score.step(over(), Setup::real, Arc::new(super::wake));
+    let now = st.score.now();
+    let more = if matches!(now, score::State::Failed(_)) { score::most(&over()) } else { 0.0 };
+    if score_view::show(ui, &now, Some(st.score.cost()), more) {
+        st.score.again();
     }
 }
 
