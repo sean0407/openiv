@@ -1221,4 +1221,100 @@ mod tests {
         assert_eq!(b["thinking"]["type"], "disabled");
         assert!(request(Model::Sonnet, &c, "", "", None)["thinking"].is_null(), "Sonnet refuses it");
     }
+
+    /// What the window writes for an answer (`suggestions` in
+    /// `app/interview.rs`), in Chinese and as text.
+    fn as_shown(r: &Reading) -> String {
+        let t = |key: &'static str| crate::i18n::translate(true, key);
+        let a = &r.answer;
+        if r.none {
+            return "（NOQ：App 不顯示任何內容）\n".into();
+        }
+        let mut out = vec![a.question.clone()];
+        if !a.parts.is_empty() {
+            out.push(format!("{}：{}", t("What they want to know"), a.parts));
+        }
+        if !a.points.is_empty() {
+            out.push(format!("{}：", t("Suggested answer")));
+        }
+        if a.nothing {
+            out.push(t("Your cards have nothing on this. Say so, and how you would go about it.").into());
+        } else if a.points.is_empty() && a.dropped > 0 {
+            out.push(t("Left out: the points didn't match your cards.").into());
+        }
+        for (i, p) in a.points.iter().enumerate() {
+            let from = if p.idea { t("Approach").into() } else if p.screen { t("On their screen").into() } else { t("From {}: {}").replacen("{}", &(i + 1).to_string(), 1).replacen("{}", &p.source, 1) };
+            out.push(format!("{}. {}［{from}］", i + 1, p.text));
+        }
+        if a.dropped > 0 && !a.points.is_empty() {
+            out.push(t("Left out: {} that didn't match your cards. The answer may have a gap.").replace("{}", &a.dropped.to_string()));
+        }
+        if !a.gap.is_empty() {
+            out.push(t("Add this yourself: {}").replace("{}", &a.gap));
+        }
+        if a.points.iter().any(|p| p.idea) {
+            out.push(t("Approaches are not your experience.").into());
+        }
+        out.join("\n") + "\n"
+    }
+
+    /// Reads it as the app does; also each line that doesn't show, and why.
+    fn dry(raw: &str, cards: &[Card]) -> (Reading, Vec<String>) {
+        let (mut r, mut lost) = (Reading::default(), vec![]);
+        for line in raw.lines() {
+            let before = r.answer.clone();
+            r.add(&format!("{line}\n"), cards);
+            let (line, a) = (line.trim(), &r.answer);
+            if line.is_empty() || matches!(line, "NOQ" | "NOCARD") {
+            } else if line.starts_with("Q:") || line.starts_with("Q：") {
+                lost.extend(before.points.iter().map(|p| format!("後面又有一個 Q：{}", p.text)));
+            } else if a.dropped > before.dropped {
+                lost.push(format!("沒通過檢查：{line}"));
+            } else if *a == before {
+                lost.push(format!("沒有採用（超過句數、重複或有新數字）：{line}"));
+            } else if [a.points.last().map(|p| p.text.as_str()), Some(&a.parts), Some(&a.gap)].iter().flatten().any(|s| s.ends_with('…') && !line.ends_with('…') && line.contains(s.trim_end_matches('…'))) {
+                lost.push(format!("太長，後面截掉：{line}"));
+            }
+        }
+        r.end(true, cards);
+        (r, lost)
+    }
+
+    #[test]
+    fn a_dry_run_shows_what_the_app_would() {
+        let (r, lost) = dry("Q: 怎麼省錢\nW: 做法\n- [2] 費用下降四成\n- [2] 費用下降五成\n- [思路] 我會先看帳單\n? 怎麼算的", &cards());
+        assert_eq!(as_shown(&r), "怎麼省錢\n拆解問題：做法\n建議回答：\n1. 費用下降四成［出處 1：成本］\n2. 我會先看帳單［思路］\n有 1 句和經歷卡對不上，沒有顯示；回答可能不連貫。\n請自己補上：怎麼算的\n「思路」是處理方式，不是你的經歷。\n");
+        assert_eq!(lost, ["沒通過檢查：- [2] 費用下降五成"]);
+        assert!(as_shown(&dry("Q: 省錢\n- [2] 費用下降五成", &cards()).0).contains("重點和經歷卡對不上"));
+        assert!(as_shown(&dry("Q: 省錢\nNOCARD", &cards()).0).contains("經歷卡沒有相關內容"));
+        let long = format!("Q: 省錢\n- [思路] 我會{}", "先看帳單".repeat(20));
+        assert!(dry(&long, &cards()).1[0].starts_with("太長"));
+    }
+
+    /// For answers written without the app: from DRY_IN's NAME.txt (Claude's
+    /// words), NAME.q (the question) and NAME.cards to what would show, in
+    /// DRY_OUT's NAME.txt, and dropped.log.
+    #[test]
+    #[ignore = "a tool: needs DRY_IN and DRY_OUT"]
+    fn dry_run() {
+        let (Some(from), Some(to)) = (std::env::var_os("DRY_IN"), std::env::var_os("DRY_OUT")) else { return };
+        let (from, to) = (PathBuf::from(from), PathBuf::from(to));
+        std::fs::create_dir_all(&to).unwrap();
+        assert_ne!(from.canonicalize().unwrap(), to.canonicalize().unwrap(), "it would write over what it reads");
+        let mut all: Vec<PathBuf> = std::fs::read_dir(&from).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "txt")).collect();
+        all.sort();
+        assert!(!all.is_empty(), "no .txt in {}", from.display());
+        let mut log = String::new();
+        for p in &all {
+            let name = p.file_stem().unwrap().to_string_lossy();
+            let text = |p: &std::path::Path| std::fs::read_to_string(p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+            // As `follow` does.
+            let cards: Vec<Card> = serde_json::from_str::<Vec<Card>>(&text(&p.with_extension("cards"))).unwrap_or_else(|e| panic!("{name}.cards: {e}")).into_iter().filter(|c| !c.points.trim().is_empty()).collect();
+            let (r, lost) = dry(&text(p), &cards);
+            std::fs::write(to.join(format!("{name}.txt")), format!("面試官問：{}\n\n{}", text(&p.with_extension("q")).trim(), as_shown(&r))).unwrap();
+            log += &format!("## {name}：{} 句\n{}", lost.len(), lost.iter().map(|l| format!("{l}\n")).collect::<String>());
+        }
+        std::fs::write(to.join("dropped.log"), log).unwrap();
+        println!("{} answers in {}", all.len(), to.display());
+    }
 }
