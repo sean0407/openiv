@@ -18,20 +18,149 @@
 //! - `Failed`: why, and a button to try again.
 //!
 //! Every text is wrapped, none cut short, and each has its place in `i18n`.
-#![allow(dead_code, unused_variables)] // Until it is built and the window uses it.
 
-use egui::Ui;
+use egui::{Align, Color32, CornerRadius, Label, Layout, RichText, Sense, Ui, vec2};
 
-use crate::interview::score::State;
+use super::{GREEN, ORANGE, bullet, label};
+use crate::app::theme::{self, BODY, SECONDARY};
+use crate::app::widgets as w;
+use crate::i18n::{t, tf};
+use crate::interview::score::{self, Item, Score, State, Why};
+
+/// In the order of `score::ASPECTS`.
+fn aspects() -> [&'static str; 5] {
+    [t("To the point"), t("Specific"), t("Structure"), t("Results"), t("Fits the job")]
+}
+
+fn text(ui: &mut Ui, s: impl Into<String>, size: f32, color: Color32) {
+    ui.add(Label::new(RichText::new(s).size(size).color(color)).wrap());
+}
+
+fn small(ui: &mut Ui, s: impl Into<String>) {
+    text(ui, s, SECONDARY + 1.0, theme::pal(ui).secondary);
+}
 
 /// Returns whether they want it to try again.
 pub(super) fn show(ui: &mut Ui, state: &State, cost: Option<f64>) -> bool {
-    false
+    let mut again = false;
+    if *state != State::Idle {
+        label(ui, "Score");
+    }
+    match state {
+        State::Idle => return false,
+        State::Working => text(ui, t("Scoring your answers…"), SECONDARY + 1.0, theme::accent()),
+        State::Done(s) => done(ui, s),
+        State::Failed(why) => {
+            let why = match why {
+                Why::NoKey => t("There is no Claude API key, so it wasn't scored.").into(),
+                Why::Limit => t("The month's limit for Claude is in the way, so it wasn't scored.").into(),
+                Why::Late => t("Scoring took too long and was stopped.").into(),
+                Why::Unreadable => t("Claude's answer couldn't be read, so there is no score.").into(),
+                Why::Refused(e) => tf("Claude didn't answer: {}", &[&t(e)]),
+            };
+            text(ui, why, SECONDARY + 1.0, ORANGE);
+            again = ui.button(t("Try Again")).clicked();
+        }
+    }
+    // One that failed may have cost something too.
+    if *state != State::Working
+        && let Some(c) = cost.filter(|c| *c > 0.0)
+    {
+        small(ui, tf("The score cost US${}.", &[&format!("{c:.2}")]));
+    }
+    ui.add_space(12.0);
+    again
+}
+
+fn done(ui: &mut Ui, s: &Score) {
+    let (n, of) = (s.items.iter().filter(|i| i.points.is_some()).count(), s.items.len());
+    let Some(total) = s.total else {
+        w::card(ui, |ui| text(ui, t("No answer was heard, so there is nothing to score."), BODY, theme::pal(ui).text));
+        return;
+    };
+    w::card(ui, |ui| {
+        let p = theme::pal(ui);
+        ui.add(Label::new(RichText::new(tf("{} out of 100", &[&total])).font(theme::semibold(BODY + 6.0)).color(p.text)).wrap());
+        text(ui, tf("Answered {} of {} questions", &[&n, &of]), BODY, p.text);
+        if n * 2 < of {
+            text(ui, t("Few questions were answered, so the score is only a rough guide."), SECONDARY + 1.0, ORANGE);
+        }
+        // All the same: none is the best.
+        if let Some((best, worst)) = s.ends().filter(|(best, worst)| best != worst) {
+            text(ui, tf("Best: question {}", &[&(best + 1)]), BODY, GREEN);
+            text(ui, tf("Weakest: question {}", &[&(worst + 1)]), BODY, ORANGE);
+        }
+        if !s.next.is_empty() {
+            w::divider(ui);
+            ui.label(RichText::new(t("Practice next")).font(theme::semibold(BODY)));
+            for next in &s.next {
+                bullet(ui, |ui| text(ui, next, BODY, p.text));
+            }
+        }
+    });
+    ui.add_space(8.0);
+    for (i, item) in s.items.iter().enumerate() {
+        w::card(ui, |ui| question(ui, i + 1, item));
+        ui.add_space(8.0);
+    }
+    if s.cut {
+        small(ui, t("An answer was very long, so only its beginning was scored."));
+    }
+    if s.dropped > 0 {
+        small(ui, tf("{} remarks were left out: they had no basis or weren't fair.", &[&s.dropped]));
+    }
+    small(ui, t("For practice only. It isn't what an interviewer would say."));
+}
+
+/// Something on the left, and a number of so many on the right.
+fn points(ui: &mut Ui, left: RichText, n: u32, of: u32, more: impl FnOnce(&mut Ui)) {
+    ui.allocate_ui_with_layout(vec2(ui.available_width(), 22.0), Layout::right_to_left(Align::Center), |ui| {
+        ui.label(RichText::new(format!("{n}/{of}")).font(theme::semibold(SECONDARY + 1.0)));
+        more(ui);
+        ui.with_layout(Layout::left_to_right(Align::Center), |ui| ui.label(left));
+    });
+}
+
+fn question(ui: &mut Ui, n: usize, item: &Item) {
+    let p = theme::pal(ui);
+    let name = RichText::new(tf("Question {}", &[&n])).font(theme::semibold(SECONDARY + 1.0)).color(p.secondary);
+    match item.points {
+        Some(of_100) => points(ui, name, of_100, 100, |_| {}),
+        None => _ = ui.label(name),
+    }
+    ui.add(Label::new(RichText::new(&item.question).font(theme::semibold(BODY)).color(p.text)).wrap());
+    if item.points.is_none() {
+        small(ui, t("Not answered, not scored"));
+    }
+    if !item.gist.is_empty() {
+        text(ui, &item.gist, BODY, p.text);
+    }
+    for (name, (mark, note)) in aspects().into_iter().zip(&item.marks) {
+        w::divider(ui);
+        points(ui, RichText::new(name).font(theme::semibold(SECONDARY + 1.0)).color(p.text), *mark as u32, 5, |ui| {
+            // From right to left.
+            for i in (1..=5).rev() {
+                let (r, _) = ui.allocate_exact_size(vec2(10.0, 4.0), Sense::hover());
+                ui.painter().rect_filled(r, CornerRadius::same(2), if i <= *mark { theme::accent() } else { p.secondary.gamma_multiply(0.3) });
+            }
+        });
+        if let Some(note) = note {
+            text(ui, &note.text, BODY, p.text);
+            small(ui, tf("You said: “{}”", &[&note.quote]));
+        }
+    }
 }
 
 /// Before a practice: that it will be scored and what that costs at most; or,
 /// without the microphone (`mic`), that it can't be. It holds nothing up.
-pub(super) fn before(ui: &mut Ui, mic: bool, job: &str) {}
+pub(super) fn before(ui: &mut Ui, mic: bool, job: &str) {
+    if mic {
+        let most = format!("{:.2}", score::ahead(job) + 0.005);
+        text(ui, tf("When it ends it is scored by itself: the questions, your answers and the job go to Claude. That costs at most US${}.", &[&most]), SECONDARY, theme::pal(ui).secondary);
+    } else {
+        text(ui, t("The microphone is off, so it can't be scored when it ends."), SECONDARY + 1.0, ORANGE);
+    }
+}
 
 #[cfg(test)]
 mod tests {

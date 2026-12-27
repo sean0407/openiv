@@ -29,6 +29,7 @@ use crate::interview::past::{self, Past};
 use crate::interview::practice;
 use crate::interview::prefs::Prefs;
 use crate::interview::review::{self, Review};
+use crate::interview::score;
 use crate::interview::secrets;
 use crate::interview::vet::{self, Basic, Done, Finding, Vet};
 use crate::interview::voice::{self, Pace, Tone, Trial, Voice};
@@ -96,6 +97,8 @@ pub struct State {
     review: Option<Running<Review>>,
     /// The review is in the saved file.
     review_saved: bool,
+    /// Of a practice, by itself.
+    score: score::Auto,
     /// Interviews saved on this Mac, and how many can't be read.
     past: (Vec<(std::path::PathBuf, Past)>, usize),
     folder: std::path::PathBuf,
@@ -725,6 +728,7 @@ impl State {
             trial: None,
             review: None,
             review_saved: false,
+            score: score::Auto::default(),
             past: past::list(&past::dir()),
             folder: past::dir(),
             closing: vec![],
@@ -958,6 +962,7 @@ impl State {
     /// Ready for the next one, which needs its own consent.
     fn again(&mut self) {
         self.live = None;
+        self.score = score::Auto::default();
         (self.marking, self.asking, self.review, self.trial) = (None, None, None, None);
         (self.review_saved, self.looking, self.deleting, self.past_problem) = (false, None, false, None);
         self.key.clear();
@@ -1209,6 +1214,7 @@ fn practicing(ui: &mut Ui, st: &mut State) {
             let cost = format!("{:.2}", practice::most(&st.cards, &st.job, st.lang) + 0.005);
             w::hint(ui, &tf("Claude thinks of {} questions, this Mac says them aloud, and you answer. The questions cost at most US${}; suggestions while you practice cost what they do in an interview.", &[&practice::QUESTIONS.to_string(), &cost]));
         }
+        score_view::before(ui, tcc::mic_status() == Status::Granted, &st.job);
         w::divider(ui);
         voicing(ui, st);
         // Why it can't start, or what will be missing.
@@ -1379,6 +1385,9 @@ fn saved(ui: &mut Ui, st: &mut State) {
         }
         st.deleting = sure;
         ui.add_space(8.0);
+        if let Some(s) = &p.score {
+            score_view::show(ui, &score::State::Done(s.clone()), None);
+        }
         if let Some(r) = &p.review {
             label(ui, "Review");
             review_items(ui, r);
@@ -1470,6 +1479,15 @@ fn question(ui: &mut Ui, st: &State, p: &practice::Shown) {
             ui.add(Label::new(RichText::new(changed_voice(c, st.lang)).size(SECONDARY).color(ORANGE)).wrap());
         }
     });
+}
+
+/// The score of a practice that is over; a real interview has none.
+fn scored(ui: &mut Ui, st: &mut State, log: &Log) {
+    let Some(p) = &log.practice else { return };
+    st.score.step(score::Over { agreed: Agreed::practice(), log, asked: &p.asked, job: &st.job }, Setup::real, Arc::new(super::wake));
+    if score_view::show(ui, &st.score.now(), Some(st.score.cost())) {
+        st.score = score::Auto::default();
+    }
 }
 
 /// After an interview: how it went.
@@ -2934,6 +2952,7 @@ fn running(ui: &mut Ui, st: &mut State, log: &Log) {
         ui.add_space(if low(ui) { 4.0 } else { 14.0 });
         if matches!(log.phase, Phase::Ended(_)) {
             kept(ui, st, log);
+            scored(ui, st, log);
             reviewed(ui, st, log);
         }
         let c = &log.coach;

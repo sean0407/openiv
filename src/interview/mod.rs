@@ -403,7 +403,7 @@ impl Log {
     /// To save it.
     pub fn past(&self, title: String, at: i64) -> past::Past {
         let secs = self.lines.iter().map(|l| l.end).fold(0.0, f64::max) as u64;
-        past::Past { at, secs, title, practice: self.practice.is_some(), lines: self.lines.clone(), review: None }
+        past::Past { at, secs, title, practice: self.practice.is_some(), lines: self.lines.clone(), review: None, score: None }
     }
 
     /// What both said lately, for Claude; without the microphone, only theirs.
@@ -570,7 +570,7 @@ impl Interview {
         let terms = Arc::new(Terms::new(&cards, &job));
         let mine = Mine { on: mic.is_some(), ..Mine::default() };
         let practice = match &source {
-            Source::Practice(questions, aloud) => Some(practice::Shown { questions: questions.clone(), aloud: *aloud, say, ..practice::Shown::default() }),
+            Source::Practice(questions, aloud) => Some(practice::Shown { questions: questions.clone(), aloud: *aloud, say, asked: vec![0.0], ..practice::Shown::default() }),
             _ => None,
         };
         let look = look::Shown { on: agreed.screen(), ..look::Shown::default() };
@@ -623,10 +623,12 @@ impl Interview {
     /// The next question of a practice interview; after the last it ends.
     pub fn next(&self) {
         let mut l = self.log();
+        let now = l.since.map_or(0.0, |s| s.elapsed().as_secs_f64());
         let Some(p) = &mut l.practice else { return };
         let last = p.at + 1 >= p.questions.len();
         if !last {
             p.at += 1;
+            p.asked.push(now);
         }
         drop(l);
         if last {

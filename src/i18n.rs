@@ -447,6 +447,32 @@ const ZH: &[(&str, &str)] = &[
         "這台 Mac 目前只有基本聲音，聽起來比較像機器。想要自然一點，請到「系統設定 > 輔助使用 > 語音內容 > 系統聲音」，選「管理聲音」，下載標示「高音質」或「增強音質」的聲音，例如美佳。OpenIV 不能代你下載；下載好後重新打開這個視窗就會自動用上。",
     ),
     ("Practice next", "下次先練"),
+    ("Score", "評分"),
+    ("Scoring your answers…", "正在評分…"),
+    ("{} out of 100", "{} 分（滿分 100）"),
+    ("Answered {} of {} questions", "答了 {}／共 {} 題"),
+    ("Few questions were answered, so the score is only a rough guide.", "回答的題數不多，分數僅供參考"),
+    ("Best: question {}", "最好：第 {} 題"),
+    ("Weakest: question {}", "最弱：第 {} 題"),
+    ("Question {}", "第 {} 題"),
+    ("To the point", "切題"),
+    ("Specific", "具體"),
+    ("Structure", "結構"),
+    ("Results", "成果"),
+    ("Fits the job", "職位相關"),
+    ("You said: “{}”", "你說的：「{}」"),
+    ("Not answered, not scored", "沒有回答，不計分"),
+    ("No answer was heard, so there is nothing to score.", "沒有聽到回答，無法評分。"),
+    ("An answer was very long, so only its beginning was scored.", "有回答太長，只評了前段。"),
+    ("{} remarks were left out: they had no basis or weren't fair.", "略過 {} 則沒有根據或不合適的評語。"),
+    ("For practice only. It isn't what an interviewer would say.", "只供練習參考，不代表面試官的評價。"),
+    ("The score cost US${}.", "這次評分花費 US${}。"),
+    ("There is no Claude API key, so it wasn't scored.", "沒有 Claude API 金鑰，沒有評分。"),
+    ("The month's limit for Claude is in the way, so it wasn't scored.", "會超過本月的 Claude 費用上限，沒有評分。"),
+    ("Scoring took too long and was stopped.", "評分太久，已經停止。"),
+    ("Claude's answer couldn't be read, so there is no score.", "看不懂 Claude 的回覆，沒有評分。"),
+    ("When it ends it is scored by itself: the questions, your answers and the job go to Claude. That costs at most US${}.", "結束後會自動評分：題目、你的回答和職缺會送給 Claude，最多花費 US${}。"),
+    ("The microphone is off, so it can't be scored when it ends.", "沒有開麥克風，結束後無法評分"),
     ("{} lines were left out: their numbers or cards don't exist.", "已略過 {} 行：數字或經歷卡對不上。"),
     ("macOS can't say the question", "macOS 無法唸出題目"),
     ("Reading what they show on the screen", "讀取對方分享的畫面"),
@@ -893,7 +919,7 @@ mod tests {
             "MPEG-4 (.mp4)", "HOME", "REC_DEBUG_PREVIEW", "RecMenuTarget", "4K", "Sonnet 5.6", "Haiku 5.5", "US$", "US${:.2}",
         ];
         let known: std::collections::HashSet<&str> = ZH.iter().map(|(en, _)| *en).collect();
-        let missing: Vec<String> = [include_str!("app/ui.rs"), include_str!("app/menubar.rs"), include_str!("app/interview.rs")]
+        let missing: Vec<String> = [include_str!("app/ui.rs"), include_str!("app/menubar.rs"), include_str!("app/interview.rs"), include_str!("app/interview/score_view.rs")]
             .iter()
             .flat_map(|src| literals(src))
             .filter(|l| l.chars().next().is_some_and(|c| c.is_uppercase()) || l.contains(' '))
@@ -943,7 +969,7 @@ mod tests {
     /// egui's own widgets don't translate: their text must come through t.
     #[test]
     fn no_text_goes_to_egui_untranslated() {
-        let ui = [include_str!("app/ui.rs"), include_str!("app/interview.rs")].map(|s| s.split("#[cfg(test)]").next().unwrap()).concat();
+        let ui = [include_str!("app/ui.rs"), include_str!("app/interview.rs"), include_str!("app/interview/score_view.rs")].map(|s| s.split("#[cfg(test)]").next().unwrap()).concat();
         for call in ["ui.label(\"", ".button(\"", "Button::new(\"", "RichText::new(\"", "on_hover_text(\"", "hint_text(\""] {
             for (i, _) in ui.match_indices(call) {
                 let text = ui[i + call.len()..].split('"').next().unwrap();

@@ -1,5 +1,6 @@
 //! A single question to Claude that may take a while, outside an interview.
 
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -19,39 +20,57 @@ pub fn worst(model: Model, body: &Value) -> f64 {
     model.cost(Usage { cache_write: body.to_string().len() as u64, output, ..Default::default() })
 }
 
-/// Sends `body` and hands over the answer as it comes. Returns whether it is
-/// whole (not cut off at the length limit). Setting `stop` cancels it.
-pub fn ask(setup: Setup, model: Model, body: &Value, stop: &AtomicBool, mut text: impl FnMut(&str)) -> Result<bool> {
-    let key = (setup.key)()?.filter(|k| !k.trim().is_empty()).context("there is no API key")?;
-    if stop.load(Ordering::SeqCst) {
-        bail!("cancelled");
+/// How a call ended.
+pub(super) enum End {
+    /// All of it arrived; the reason it stopped.
+    Done(String),
+    Failed(Trouble),
+    /// `stop` said so.
+    Stopped,
+}
+
+/// One call, written into the book before it is sent and set right after.
+/// Returns how it ended and what it cost; None if the limit is in the way.
+pub(super) fn call(client: &Client, book: &Path, model: Model, body: &Value, stop: impl Fn() -> bool, mut text: impl FnMut(&str)) -> Result<Option<(End, f64)>> {
+    if stop() {
+        return Ok(Some((End::Stopped, 0.0)));
     }
     let worst = worst(model, body);
-    let reserved = budget::reserve(&setup.book, worst)?.context("the month's limit is in the way")?;
-    let client = Client::new(&setup.url, key.trim().into(), Duration::from_secs(300))?;
+    let Some(reserved) = budget::reserve(book, worst)? else { return Ok(None) };
     let mut call = client.send(body);
     let end = 'end: loop {
-        if stop.load(Ordering::SeqCst) {
-            break Err("cancelled".to_string());
+        if stop() {
+            break End::Stopped;
         }
         for o in call.poll() {
             match o {
                 Out::Text(t) => text(&t),
-                Out::Done(reason) => break 'end Ok(reason),
-                Out::Failed(Trouble::Later(_, why) | Trouble::Never(why)) => break 'end Err(why),
+                Out::Done(reason) => break 'end End::Done(reason),
+                Out::Failed(t) => break 'end End::Failed(t),
             }
         }
         std::thread::sleep(Duration::from_millis(30));
     };
     let cost = match (&end, call.usage) {
-        (Ok(_), Some(u)) => model.cost(u),
-        _ if call.reached || end.as_ref().is_err_and(|e| e == "cancelled") => worst,
-        _ => 0.0,
+        (End::Done(_), Some(u)) => model.cost(u),
+        (End::Failed(_), _) if !call.reached => 0.0,
+        // Nobody knows: the most.
+        _ => worst,
     };
-    budget::settle(&setup.book, reserved, cost)?;
+    budget::settle(book, reserved, cost)?;
+    Ok(Some((end, cost)))
+}
+
+/// Sends `body` and hands over the answer as it comes. Returns whether it is
+/// whole (not cut off at the length limit). Setting `stop` cancels it.
+pub fn ask(setup: Setup, model: Model, body: &Value, stop: &AtomicBool, text: impl FnMut(&str)) -> Result<bool> {
+    let key = (setup.key)()?.filter(|k| !k.trim().is_empty()).context("there is no API key")?;
+    let client = Client::new(&setup.url, key.trim().into(), Duration::from_secs(300))?;
+    let (end, _) = call(&client, &setup.book, model, body, || stop.load(Ordering::SeqCst), text)?.context("the month's limit is in the way")?;
     match end {
-        Ok(reason) => Ok(reason == "end_turn"),
-        Err(why) => bail!("{why}"),
+        End::Done(reason) => Ok(reason == "end_turn"),
+        End::Failed(Trouble::Later(_, why) | Trouble::Never(why)) => bail!("{why}"),
+        End::Stopped => bail!("cancelled"),
     }
 }
 
