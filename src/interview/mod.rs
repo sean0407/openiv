@@ -22,6 +22,9 @@ pub mod secrets;
 pub mod terms;
 pub mod vet;
 pub mod voice;
+// Until the window uses all of it.
+#[allow(dead_code)]
+pub mod yours;
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::fd::AsRawFd;

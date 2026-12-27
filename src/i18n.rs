@@ -828,6 +828,27 @@ const ZH: &[(&str, &str)] = &[
     ("could not open the USB device", "無法開啟 USB 裝置"),
     ("could not open the USB device (IOKit error {})", "無法開啟 USB 裝置 (IOKit 錯誤 {})"),
     ("could not read the USB device (IOKit error {})", "無法讀取 USB 裝置 (IOKit 錯誤 {})"),
+    // The questions that only the person can answer.
+    ("Six questions only you can answer", "只有你知道的 6 題"),
+    ("What you fill in here goes to Claude when you practice and in the interview.", "填了的內容，面試和練習時會送給 Claude。"),
+    ("Question {} of {}", "第 {} 題，共 {} 題"),
+    ("In your own text: {}", "根據你的資料：{}"),
+    ("Not from what you gave: a direction only", "不是從你的資料來的，只是方向"),
+    ("Add a sentence about your own situation.", "請補一句你自己的情況。"),
+    ("Only you know this one. Things to think about:", "這題只有你知道，可以想想："),
+    ("Write It Myself", "自己寫"),
+    ("This Is True, Save It", "這是真的，存起來"),
+    ("Saved as an experience card", "已存成經歷卡"),
+    ("Skip", "跳過"),
+    ("Previous", "上一題"),
+    ("Delete This Answer", "刪除這題的回答"),
+    ("Really Delete It?", "確定刪除？"),
+    ("Make Choices", "產生選項"),
+    ("Make New Choices", "重新產生選項"),
+    ("The text you looked over and sent goes to Claude once more. It costs at most US${}.", "你看過並送出的那份內容會再送給 Claude 一次，最多花費 US${}。"),
+    ("Claude is making choices…", "Claude 正在整理選項…"),
+    ("{} of the six questions only you can answer are still open. You can start anyway.", "只有你知道的 6 題，還有 {} 題沒填。不填也可以開始。"),
+    ("The opening sentence isn't shown. Answer in your own words first, then go on with this.", "開頭那句沒有顯示，請先用自己的話回答，再接下面。"),
 ];
 
 #[cfg(test)]
