@@ -9,6 +9,7 @@ use super::budget::Model;
 use super::cards::Card;
 use super::coach::{Setup, about, holds, letters, plain};
 use super::once::{self, Running};
+use super::yours::{Ask, NO_MERITS};
 use super::{Line, Wake, Who};
 
 const MODEL: Model = Model::Sonnet;
@@ -68,7 +69,7 @@ fn request(lines: &[Line], cards: &[Card], job: &str) -> Value {
         "max_tokens": 12_000,
         "stream": true,
         "output_config": {"effort": "medium"},
-        "system": RULES,
+        "system": format!("{RULES}\n\n{NO_MERITS}"),
         "messages": [{"role": "user", "content": format!("{}<面試紀錄>\n{}</面試紀錄>", about(cards, job), plain(&talk(lines).0))}],
     })
 }
@@ -116,6 +117,8 @@ fn take(r: &mut Review, line: &str, cards: &[Card], known: &Card) {
     if "!！".contains(kind) {
         let found = text.strip_prefix('[').and_then(|t| t.split_once(']')).and_then(|(n, t)| Some((cards.get(n.trim().parse::<usize>().ok()?.checked_sub(1)?)?, t)));
         match found {
+            // A weakness is only an answer where they asked for one.
+            Some((card, _)) if Ask::of(card).is_some_and(|a| a.no_merit() && !a.asked(&i.question)) => {}
             Some((card, t)) if letters(t) > 0 && holds(t, card) => {
                 if i.missed.len() < 2 {
                     i.missed.push((short(t), card.title.trim().into()));

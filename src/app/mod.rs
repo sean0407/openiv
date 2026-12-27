@@ -2052,6 +2052,11 @@ impl SelfTest {
                     if let Some(f) = std::env::var_os("REC_INTERVIEW_IMPORT") {
                         iv.import_for_test(f.into());
                     }
+                    // How to fill the six questions, and how far down: "choices 300".
+                    if let Ok(how) = std::env::var("REC_INTERVIEW_YOURS") {
+                        let (how, down) = how.split_once(' ').unwrap_or((&how, "0"));
+                        iv.yours_for_test(how, down.parse().unwrap_or(0.0));
+                    }
                     // How many files to read of REC_INTERVIEW_HOME, a made-up
                     // home folder; "2 last" goes on to the last page, "2 send" also
                     // asks the stand-in, and "2 busy" stays at looking it through.

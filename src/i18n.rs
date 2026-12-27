@@ -847,6 +847,38 @@ const ZH: &[(&str, &str)] = &[
     ("Make New Choices", "重新產生選項"),
     ("The text you looked over and sent goes to Claude once more. It costs at most US${}.", "你看過並送出的那份內容會再送給 Claude 一次，最多花費 US${}。"),
     ("Claude is making choices…", "Claude 正在整理選項…"),
+    ("Next", "下一題"),
+    ("There are no new choices: {}", "沒有新的選項：{}"),
+    ("It found nothing in your text that answers these questions.", "在你的資料裡找不到能回答這些題目的句子。"),
+    ("To pick from sentences of your own, use “From an AI's Memory…” below first. OpenIV forgets what you sent when it quits: after that, import it again.", "想從自己說過的話裡挑選，請先用下方的「導入 AI 記憶…」。你送出的內容不會存檔，重開 OpenIV 後要重新導入。"),
+    ("All six are filled in. You can come back and change them any time.", "6 題都填好了，隨時可以回來改。"),
+    ("Why do you want to change jobs, or why did you leave the last one?", "你為什麼想換工作，或離開上一份工作？"),
+    ("What is a real weakness of yours, and what do you do about it now?", "你真正的缺點是什麼？現在怎麼改？"),
+    ("When did something fail or a decision turn out wrong, and what did you change afterwards?", "說一次失敗或做錯決定的經過。之後你改了什麼？"),
+    ("When did you disagree with a colleague or your manager, and how was it decided?", "說一次你和同事或主管意見不同的經過。最後怎麼決定？"),
+    ("What do you want to have reached in three to five years?", "三到五年後，你想做到什麼？"),
+    ("Why you, and not someone with more experience?", "跟更有經驗的人比，為什麼是你？"),
+    ("I want to take on more responsibility.", "我想承擔更大的職責。"),
+    ("I want to move to another industry.", "我想換到別的產業。"),
+    ("I want to learn something new.", "我想學新的東西。"),
+    ("I want a way of working that suits me better.", "我想要更適合自己的工作方式。"),
+    ("I want to go deeper into my field.", "我想在自己的專業上做得更深。"),
+    ("I want to lead people, or more of them.", "我想帶人，或帶更多人。"),
+    ("I want to be in charge of something larger.", "我想負責更大的範圍。"),
+    ("I want to move into another field.", "我想轉到別的領域。"),
+    ("What I know best is what this job needs.", "我最熟悉的事，正是這份工作需要的。"),
+    ("What I don't know yet I am willing to learn from the start.", "還不會的部分，我願意從頭學。"),
+    ("I look at the work from another side.", "我看事情的角度不一樣。"),
+    ("This job is what I really want to do.", "這份工作是我真的想做的事。"),
+    ("What do others often remind you of?", "別人常常提醒你什麼？"),
+    ("Which kind of work takes you longer than others?", "哪一類工作，你花的時間比別人多？"),
+    ("What do you do about it now?", "你現在怎麼改？"),
+    ("Which decision would you make differently today?", "哪個決定，今天的你會換個做法？"),
+    ("What came of it, and whom did it affect?", "後來怎麼樣，影響到誰？"),
+    ("What have you done differently since?", "之後你的做法有什麼不同？"),
+    ("Who saw it differently, and what was it about?", "誰的看法不同，是為了什麼事？"),
+    ("What did each of you want to do?", "你們各自想怎麼做？"),
+    ("How was it decided in the end, and what came of it?", "最後怎麼決定，結果怎麼樣？"),
     ("{} of the six questions only you can answer are still open. You can start anyway.", "只有你知道的 6 題，還有 {} 題沒填。不填也可以開始。"),
     ("The opening sentence isn't shown. Answer in your own words first, then go on with this.", "開頭那句沒有顯示，請先用自己的話回答，再接下面。"),
 ];
@@ -873,9 +905,28 @@ mod tests {
         }
     }
 
+    /// `src` without what is only there in tests, wherever that is: each
+    /// item ends with its closing brace, or on its first line.
+    fn code(src: &str) -> String {
+        let (mut out, mut lines) = (String::new(), src.lines());
+        while let Some(l) = lines.next() {
+            let Some(depth) = l.find("#[cfg(test)]").filter(|n| l[..*n].trim().is_empty()) else {
+                out += l;
+                out.push('\n');
+                continue;
+            };
+            let end = format!("{}}}", &l[..depth]);
+            let mut item = lines.by_ref().skip_while(|l| l.trim_start().starts_with("#["));
+            if item.next().is_some_and(|l| !l.ends_with([';', '}', ','])) {
+                item.find(|l| l.trim_end() == end);
+            }
+        }
+        out
+    }
+
     /// The string literals of `src`, without comments and its tests.
     fn literals(src: &str) -> Vec<String> {
-        let code = src.split("#[cfg(test)]").next().unwrap();
+        let code = code(src);
         let mut out = vec![];
         for line in code.lines() {
             let (mut cur, mut inside, mut prev) = (String::new(), false, ' ');
@@ -923,7 +974,7 @@ mod tests {
             include_str!("capture.rs"), include_str!("screen.rs"), include_str!("card.rs"), include_str!("camera.rs"),
             include_str!("writer.rs"), include_str!("uvc.rs"), include_str!("live/mod.rs"),
         ] {
-            let src = src.split("#[cfg(test)]").next().unwrap();
+            let src = code(src);
             for call in ["t(", "tf(", "set_error("] {
                 for (i, _) in src.match_indices(call) {
                     let own_name = !src[..i].chars().next_back().is_some_and(|c| c.is_alphanumeric() || c == '_');
@@ -945,9 +996,9 @@ mod tests {
         });
         keys.extend(crate::uvc::Control::ALL.iter().map(|c| c.name()));
         // What the import says went wrong: whole sentences in quotes.
-        let import = include_str!("interview/import.rs").split("#[cfg(test)]").next().unwrap();
-        let says: Vec<String> = literals(import).into_iter().filter(|l| l.ends_with('.') && l.contains(' ') && l.starts_with(char::is_uppercase)).collect();
+        let says: Vec<String> = literals(include_str!("interview/import.rs")).into_iter().filter(|l| l.ends_with('.') && l.contains(' ') && l.starts_with(char::is_uppercase)).collect();
         assert!(says.len() > 8, "{says:?}");
+        keys.extend(crate::interview::yours::Ask::ALL.iter().map(|a| a.question()));
         keys.extend(says.iter().map(String::as_str));
         for key in keys {
             assert!(known.contains(key), "no Chinese for {key:?}");

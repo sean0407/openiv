@@ -16,6 +16,7 @@ use super::cards::Card;
 use super::coach::{Setup, about, holds, letters, no_claims, plain};
 use super::import::{bare, mask};
 use super::once::{self, Running};
+use super::yours::{Ask, NO_MERITS};
 
 const MODEL: Model = Model::Sonnet;
 /// Findings and requirements shown at most.
@@ -123,7 +124,7 @@ fn request(cards: &[Card], resume: &str, job: &str) -> Value {
         "max_tokens": 10_000,
         "stream": true,
         "output_config": {"effort": "medium"},
-        "system": RULES,
+        "system": format!("{RULES}\n\n{NO_MERITS}"),
         "messages": [{"role": "user", "content": format!("<待查素材>\n{}{resume}</待查素材>", about(&cards, job))}],
     })
 }
@@ -170,6 +171,12 @@ impl Material {
         self.cards.iter().find(|c| has(&c.1, &q)).map(|c| Some(c.0.clone())).or_else(|| has(&self.resume, &q).then_some(None))
     }
 
+    /// These words prove something: a weakness or a failure doesn't.
+    fn proves(&self, quote: &str) -> bool {
+        let q = key(quote);
+        q.chars().count() > 1 && self.cards.iter().filter(|c| !Ask::titled(&c.0).is_some_and(Ask::no_merit)).map(|c| &c.1).chain([&self.resume]).any(|t| has(t, &q))
+    }
+
     /// It names nothing about the person that has no place here, and no
     /// number that isn't there.
     fn fair(&self, text: &str, quote: &str) -> bool {
@@ -181,7 +188,7 @@ impl Material {
 }
 
 /// Letters to compare, where "1.5" isn't "15" and "12%" isn't "12".
-fn key(s: &str) -> String {
+pub(super) fn key(s: &str) -> String {
     let c: Vec<char> = s.chars().collect();
     let digit = |i: usize| c.get(i).is_some_and(|c| c.is_ascii_digit());
     let kept: String = (0..c.len())
@@ -195,7 +202,7 @@ fn key(s: &str) -> String {
 }
 
 /// `q` is in `text`, and not as a part of a longer number.
-fn has(text: &str, q: &str) -> bool {
+pub(super) fn has(text: &str, q: &str) -> bool {
     let number = |c: Option<char>| c.is_some_and(|c| c.is_ascii_digit() || c == '點');
     !q.is_empty()
         && text.match_indices(q).any(|(i, _)| {
@@ -221,7 +228,7 @@ fn short(s: &str) -> String {
 }
 
 /// Quotation marks that Claude may put around a quote.
-fn unquoted(s: &str) -> &str {
+pub(super) fn unquoted(s: &str) -> &str {
     s.trim().trim_matches(['「', '」', '"', '“', '”', '『', '』'])
 }
 
@@ -235,6 +242,9 @@ fn take(v: &mut Vet, line: &str, from: &Material, skipped: &[Finding]) {
         // Without a job there is nothing to ask for.
         let (need, have) = (unquoted(need), unquoted(parts.get(1).copied().unwrap_or_default()));
         let asked = bare(need).chars().count() > 1 && from.job.contains(&bare(need));
+        if shown && from.find(have).is_some() && !from.proves(have) {
+            return;
+        }
         let ok = asked && if shown { from.find(have).is_some() } else { from.fair(have, need) };
         if !ok {
             v.dropped += 1;
@@ -277,6 +287,10 @@ fn take(v: &mut Vet, line: &str, from: &Material, skipped: &[Finding]) {
         v.dropped += 1;
         return;
     };
+    // Why they leave or what they failed at has no numbers to add.
+    if ["成果", "數字"].contains(&f.kind.as_str()) && f.at.as_deref().and_then(Ask::titled).is_some() {
+        return;
+    }
     let same = |o: &Finding| {
         let (a, b, c, d) = (key(&f.quote), key(&o.quote), key(&f.other), key(&o.other));
         o.kind == f.kind && if c.is_empty() { d.is_empty() && (a.contains(&b) || b.contains(&a)) } else { (a == b && c == d) || (a == d && c == b) }
@@ -329,7 +343,9 @@ pub fn basics(cards: &[Card]) -> Vec<Basic> {
         }
         let digit = |s: &str| s.chars().any(|c| c.is_numeric() || "一二兩三四五六七八九十百千半倍".contains(c));
         let compared = ["從", "由", "原本", "原來", "以前", "相比", "→", "from", "than", "before"].iter().any(|w| small.contains(w));
-        if !digit(&c.points) {
+        if Ask::of(c).is_some() {
+            // No numbers belong there.
+        } else if !digit(&c.points) {
             add(false, "There is no number or result to compare. What was different afterwards?");
         } else if (small.contains('%') || small.contains('％') || small.contains('倍')) && !compared {
             add(false, "There is a percentage, but not what it is compared with.");

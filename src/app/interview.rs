@@ -32,7 +32,7 @@ use crate::interview::review::{self, Review};
 use crate::interview::secrets;
 use crate::interview::vet::{self, Basic, Done, Finding, Vet};
 use crate::interview::voice::{self, Pace, Tone, Trial, Voice};
-use crate::interview::yours::Desk;
+use crate::interview::yours::{self, Ask, Desk, Offer, Pick};
 use crate::interview::{Agreed, Consent, Interview, Lang, Line, Log, Phase, Plan, Source, Who};
 use crate::settings::Settings;
 use crate::tcc::{self, Status};
@@ -56,6 +56,8 @@ pub struct State {
     cards_file: std::path::PathBuf,
     /// The questions that only they can answer.
     yours: Desk,
+    /// A self-test: scrolled to them, and this much further.
+    jump: Option<f32>,
     /// The cards on disk differ.
     unsaved: bool,
     /// Why the cards can't be read or saved.
@@ -704,6 +706,7 @@ impl State {
             cards,
             cards_file: cards::path(),
             yours: Desk::default(),
+            jump: None,
             unsaved: false,
             locked: problem.is_some(),
             testing: false,
@@ -991,6 +994,15 @@ impl State {
     /// What went wrong, if it did.
     fn save_vet(&self) -> Option<String> {
         if self.testing { None } else { vet::save(&vet::path(), &self.vet).err().map(|e| format!("{e:#}")) }
+    }
+
+    /// The six questions as `Desk::for_test` fills them, scrolled this far.
+    /// What is saved goes to a file that isn't the person's.
+    pub fn yours_for_test(&mut self, how: &str, down: f32) {
+        self.for_test(vec![]);
+        (self.locked, self.unsaved, self.jump) = (false, false, Some(down));
+        self.cards_file = std::env::temp_dir().join(format!("openiv-yours-{}", std::process::id())).join("cards.json");
+        self.yours.for_test(how, &mut self.cards);
     }
 
     /// The import page with this file read; with Claude's stand-in, its drafts.
@@ -1739,13 +1751,154 @@ fn prepare(ui: &mut Ui, st: &mut State) {
 
 /// The questions that only they can answer, one at a time: choices, a field and
 /// the button that saves. Returns whether it is being typed in.
-fn only_you(_ui: &mut Ui, st: &mut State) -> bool {
+fn only_you(ui: &mut Ui, st: &mut State) -> bool {
     st.yours.poll();
-    false
+    if let Some(y) = st.jump {
+        ui.scroll_to_rect(egui::Rect::from_min_size(ui.cursor().min + vec2(0.0, y), vec2(1.0, 1.0)), Some(Align::Min));
+    }
+    heading(ui, "Six questions only you can answer");
+    warning(ui, t("What you fill in here goes to Claude when you practice and in the interview."));
+    ui.add_space(8.0);
+    making(ui, st);
+    ui.add_space(8.0);
+    let p = theme::pal(ui);
+    let ask = st.yours.at;
+    let n = ask as usize;
+    let answered = yours::answer(ask, &st.cards).map(|c| c.points.trim().to_string());
+    let mut typing = false;
+    w::card(ui, |ui| {
+        ui.label(RichText::new(tf("Question {} of {}", &[&(n + 1).to_string(), &Ask::ALL.len().to_string()])).font(theme::semibold(SECONDARY + 1.0)).color(p.secondary));
+        ui.add(Label::new(RichText::new(t(ask.question())).font(theme::semibold(BODY + 2.0))).wrap());
+        let mut pick = None;
+        let now = st.yours.picked(ask);
+        let mut choose = |ui: &mut Ui, this: Pick, text: &str, more: &dyn Fn(&mut Ui)| {
+            if option(ui, (n, this), now == Some(this), text, more) {
+                pick = Some(this);
+            }
+        };
+        match st.yours.offer(ask) {
+            Offer::Choices(all) => {
+                for (i, c) in all.iter().enumerate() {
+                    choose(ui, Pick::Choice(i), &c.text, &|ui| {
+                        ui.add(Label::new(RichText::new(tf("In your own text: {}", &[&c.quote])).size(SECONDARY + 1.0).color(p.text)).selectable(false).wrap());
+                        ui.add(Label::new(RichText::new(tf("From: {}", &[&c.from])).size(SECONDARY).color(p.secondary)).selectable(false).truncate());
+                    });
+                }
+            }
+            Offer::Directions(all) => {
+                warning(ui, t("Not from what you gave: a direction only"));
+                for (i, text) in all.iter().enumerate() {
+                    choose(ui, Pick::Direction(i), t(text), &|_| {});
+                }
+            }
+            Offer::Hints(all) => {
+                ui.label(RichText::new(t("Only you know this one. Things to think about:")).size(SECONDARY + 1.0));
+                for text in all {
+                    bullet(ui, |ui| {
+                        ui.add(Label::new(RichText::new(t(text)).size(BODY)).wrap());
+                    });
+                }
+            }
+        }
+        choose(ui, Pick::Own, t("Write It Myself"), &|_| {});
+        let id = egui::Id::new(("yours", n));
+        if let Some(pick) = pick {
+            st.yours.pick(ask, pick);
+            if pick == Pick::Own {
+                ui.memory_mut(|m| m.request_focus(id));
+            }
+        }
+        let text = st.yours.field(ask, &st.cards);
+        typing = ui.add(TextEdit::multiline(text).id(id).hint_text(t("Your answer: only what is true")).char_limit(600).desired_rows(3).margin(vec2(8.0, 4.0)).desired_width(ui.available_width())).has_focus();
+        let some = text.chars().any(char::is_alphanumeric);
+        let saved = answered.as_deref() == Some(text.trim());
+        if st.yours.bare(ask) {
+            warning(ui, t("Add a sentence about your own situation."));
+        }
+        if saved {
+            ui.label(RichText::new(t("Saved as an experience card")).font(theme::semibold(SECONDARY + 1.0)));
+        }
+        let on = some && !st.locked;
+        let yes = RichText::new(t("This Is True, Save It")).font(theme::semibold(BODY));
+        let yes = if on && !saved { Button::new(yes.color(Color32::WHITE)).fill(theme::accent()) } else { Button::new(yes) };
+        let mut changed = ui.add_enabled(on, yes.min_size(vec2(120.0, 32.0))).clicked() && st.yours.save(ask, &mut st.cards);
+        let mut to = None;
+        ui.horizontal_wrapped(|ui| {
+            if n > 0 && ui.button(t("Previous")).clicked() {
+                to = Some(n - 1);
+            }
+            if n + 1 < Ask::ALL.len() && ui.button(t(if answered.is_some() { "Next" } else { "Skip" })).clicked() {
+                to = Some(n + 1);
+            }
+            if answered.is_some() && !st.locked && delete_button(ui, &mut st.deleting, "Delete This Answer", "Really Delete It?") {
+                changed |= st.yours.remove(ask, &mut st.cards);
+            }
+        });
+        if let Some(to) = to {
+            (st.yours.at, st.deleting) = (Ask::ALL[to], false);
+        }
+        if changed {
+            (st.unsaved, st.removing, typing) = (true, None, false);
+        }
+        if yours::open(&st.cards).is_empty() {
+            w::divider(ui);
+            ui.add(Label::new(RichText::new(t("All six are filled in. You can come back and change them any time.")).size(SECONDARY + 1.0)).wrap());
+        }
+    });
+    typing
+}
+
+/// Has Claude make choices from what they sent, at a price that is said first.
+fn making(ui: &mut Ui, st: &mut State) {
+    let Some(most) = st.yours.most() else {
+        w::hint(ui, "To pick from sentences of your own, use “From an AI's Memory…” below first. OpenIV forgets what you sent when it quits: after that, import it again.");
+        return;
+    };
+    w::card(ui, |ui| {
+        if st.yours.busy() {
+            ui.label(RichText::new(t("Claude is making choices…")).size(SECONDARY + 1.0).color(theme::accent()));
+            if ui.button(t("Cancel")).clicked() {
+                st.yours.cancel();
+            }
+            return;
+        }
+        let again = Ask::ALL.iter().any(|a| matches!(st.yours.offer(*a), Offer::Choices(_)));
+        // One question to Claude at a time.
+        let ready = st.has_key && st.asking.is_none();
+        if ui.add_enabled(ready, Button::new(t(if again { "Make New Choices" } else { "Make Choices" })).min_size(vec2(120.0, 32.0))).clicked() {
+            st.yours.make(Arc::new(super::wake));
+        }
+        w::hint(ui, &tf("The text you looked over and sent goes to Claude once more. It costs at most US${}.", &[&format!("{:.2}", most + 0.005)]));
+        let why = if st.has_key { st.yours.problem().map(|e| tf("There are no new choices: {}", &[&t(e)])) } else { Some(t("To start, save a Claude API key above.").into()) };
+        if let Some(why) = why {
+            ui.add(Label::new(RichText::new(why).size(SECONDARY + 1.0).color(ORANGE)).wrap());
+        }
+    });
+}
+
+/// A large card to pick, with the mouse or the keyboard. True when it is.
+fn option(ui: &mut Ui, id: (usize, Pick), on: bool, text: &str, more: &dyn Fn(&mut Ui)) -> bool {
+    let r = ui.scope_builder(egui::UiBuilder::new().id_salt(id).sense(Sense::click()), |ui| {
+        let (p, r) = (theme::pal(ui), ui.response());
+        let fill = if on { theme::accent().gamma_multiply(0.12) } else if r.hovered() { p.hover } else { p.control };
+        let line = if on || r.has_focus() { egui::Stroke::new(2.0, theme::accent()) } else { egui::Stroke::new(1.0, p.separator) };
+        egui::Frame::new().fill(fill).stroke(line).corner_radius(8).inner_margin(Margin::symmetric(12, 10)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.add(Label::new(RichText::new(text).font(theme::semibold(BODY + 1.0)).color(p.text)).selectable(false).wrap());
+            more(ui);
+        });
+    });
+    r.response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }
 
 /// How many of them are still open, before it starts. It never holds it up.
-fn still_open(_ui: &mut Ui, _st: &State) {}
+fn still_open(ui: &mut Ui, st: &State) {
+    let n = yours::open(&st.cards).len();
+    if n > 0 {
+        ui.add_space(8.0);
+        warning(ui, &tf("{} of the six questions only you can answer are still open. You can start anyway.", &[&n.to_string()]));
+    }
+}
 
 /// What this interview is for: an address, the job's text or just its name.
 /// Returns whether it is being typed in.
@@ -1863,6 +2016,10 @@ fn importing(ui: &mut Ui, st: &mut State) {
             ui.add(Label::new(RichText::new(text).size(SECONDARY + 1.0).color(ORANGE)).wrap());
         };
         if i.drafts.is_some() {
+            // What they just sent, and only that, may make choices as well.
+            if let Some(m) = &i.memory {
+                st.yours.approve(&m.parts);
+            }
             drafts(ui, st, &mut i, &mut over);
             return;
         }
@@ -3110,6 +3267,7 @@ fn ai(ui: &mut Ui, c: &Shown) {
             });
         }
         if a.dropped > 0 && !a.points.is_empty() && !c.thinking {
+            // Until the answer says whether its first sentence is among them.
             ui.add(small(left_out(a.dropped, false), ORANGE));
             ui.add_space(4.0);
         }
@@ -3139,8 +3297,13 @@ fn ai(ui: &mut Ui, c: &Shown) {
 
 /// What is said about sentences that aren't shown. `opening`: the first one is
 /// among them, so the rest has no beginning.
-fn left_out(n: usize, _opening: bool) -> String {
-    tf("Left out: {} that didn't match your cards. The answer may have a gap.", &[&n.to_string()])
+fn left_out(n: usize, opening: bool) -> String {
+    let rest = |n: usize| tf("Left out: {} that didn't match your cards. The answer may have a gap.", &[&n.to_string()]);
+    match (opening, t("The opening sentence isn't shown. Answer in your own words first, then go on with this.")) {
+        (false, _) => rest(n),
+        (true, first) if n > 1 => [first, &rest(n - 1)].join(" "),
+        (true, first) => first.into(),
+    }
 }
 
 /// Each card that the answer uses, once, with the sentences it is behind.
