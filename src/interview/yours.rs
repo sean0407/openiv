@@ -293,6 +293,8 @@ pub struct Place {
     pub near: Range<usize>,
     /// The headings it is under, the outermost first, without their #.
     pub heads: Vec<Range<usize>>,
+    /// Lines before `near` that aren't blank.
+    pub above: usize,
 }
 
 impl Place {
@@ -313,6 +315,11 @@ impl Place {
         self.heads.iter().map(|h| &self.whole[h.clone()])
     }
 
+    /// Those of them that `before` doesn't show anyway.
+    pub fn farther(&self) -> impl Iterator<Item = &str> {
+        self.heads.iter().filter(|h| h.start < self.near.start).map(|h| &self.whole[h.clone()])
+    }
+
     /// Whether its text says more than `near`.
     pub fn more(&self) -> bool {
         !(self.whole[..self.near.start].trim().is_empty() && self.whole[self.near.end..].trim().is_empty())
@@ -327,7 +334,8 @@ fn unmarked(line: &str) -> &str {
         let rest = match line.chars().next() {
             Some('#') => line.trim_start_matches('#'),
             Some(c @ ('>' | '-' | '*' | '•')) => &line[c.len_utf8()..],
-            Some(_) if number.len() < line.len() && number.starts_with(['.', ')']) => &number[1..],
+            // More digits are a year.
+            Some(_) if (1..=3).contains(&(line.len() - number.len())) && number.starts_with(['.', ')']) => &number[1..],
             _ => return line,
         };
         if !rest.starts_with(char::is_whitespace) {
@@ -339,18 +347,96 @@ fn unmarked(line: &str) -> &str {
 
 /// The level and the words of a heading.
 fn heading(line: &str) -> Option<(usize, &str)> {
-    let rest = line.trim_start().trim_start_matches('#');
-    let level = line.trim_start().len() - rest.len();
+    let rest = line.trim_start_matches('#');
+    let level = line.len() - rest.len();
     ((1..=6).contains(&level) && rest.starts_with(char::is_whitespace)).then(|| (level, rest.trim()))
+}
+
+/// Whether this is the first line of a block of code, or the last one if there
+/// is nothing else in it: its sign, how many of them, and what is behind.
+fn fence(line: &str) -> Option<(char, usize, &str)> {
+    let line = line.trim();
+    let mark = line.chars().next().filter(|c| matches!(c, '`' | '~'))?;
+    let rest = line.trim_start_matches(mark);
+    let many = line.len() - rest.len();
+    // `code` in the middle of a line is no block.
+    (many >= 3 && !(mark == '`' && rest.contains('`'))).then_some((mark, many, rest))
+}
+
+/// Which of the lines are code, with the two around it.
+fn code(lines: &[&str]) -> Vec<bool> {
+    let fences: Vec<_> = lines.iter().map(|l| fence(l)).collect();
+    // The longest end of each sign from a line on: whether there is one is
+    // known without looking for it.
+    let (mut most, mut far) = (vec![[0; 2]; lines.len() + 1], [0; 2]);
+    for (n, f) in fences.iter().enumerate().rev() {
+        if let Some((mark, many, "")) = f {
+            let m = &mut far[(*mark == '~') as usize];
+            *m = (*m).max(*many);
+        }
+        most[n] = far;
+    }
+    let (mut out, mut open) = (vec![], None);
+    for (n, f) in fences.into_iter().enumerate() {
+        let was = open.is_some();
+        match (open, f) {
+            (None, Some((mark, many, _))) if most[n + 1][(mark == '~') as usize] >= many => open = Some((mark, many)),
+            (Some((mark, many)), Some((m, k, ""))) if m == mark && k >= many => open = None,
+            _ => {}
+        }
+        out.push(was || open.is_some());
+    }
+    out
+}
+
+/// Quotation marks and brackets, each kind with what closes it.
+const PAIRS: [(&[char], &[char]); 5] = [(&['「'], &['」']), (&['『'], &['』']), (&['“'], &['”']), (&['"'], &['"']), (&['（', '('], &['）', ')'])];
+
+/// Where a line has something in quotation marks or brackets, by their start.
+fn quoted(line: &str) -> Vec<Range<usize>> {
+    let (mut out, mut open) = (vec![], <[Vec<usize>; 5]>::default());
+    for (i, c) in line.char_indices() {
+        let Some(k) = PAIRS.iter().position(|(a, b)| a.contains(&c) || b.contains(&c)) else { continue };
+        // The two of "" are the same.
+        if PAIRS[k].1.contains(&c) && (c != '"' || !open[k].is_empty()) {
+            out.extend(open[k].pop().map(|from| from..i));
+        } else {
+            open[k].push(i);
+        }
+    }
+    out.sort_by_key(|r| r.start);
+    out
+}
+
+/// Whether the full stop behind this belongs to a word or to the number that
+/// the line starts with.
+fn short(before: &str) -> bool {
+    // Not what is written without blanks beside them.
+    let letter = |c: char| c.is_alphabetic() && c < '\u{250}';
+    let word = before.trim_end_matches(|c: char| letter(c) || c.is_ascii_digit() || matches!(c, '\'' | '’'));
+    let word = before[word.len()..].trim_start_matches(['\'', '’']);
+    let mut letters = word.chars();
+    let one = letters.next().is_some_and(letter) && letters.next().is_none();
+    let number = !before.is_empty() && word.len() == before.len() && word.bytes().all(|b| b.is_ascii_digit());
+    one || number || word == "No" || ["approx", "etc", "vs", "mr", "mrs", "ms", "dr", "prof", "inc", "ltd", "co"].iter().any(|s| word.eq_ignore_ascii_case(s))
 }
 
 /// The sentences of a line, with their ends.
 fn sentences(line: &str) -> Vec<&str> {
     let (mut out, mut from) = (vec![], 0);
+    let (mut quoted, mut held) = (quoted(line).into_iter().peekable(), 0);
     let mut letters = line.char_indices().peekable();
     while let Some((i, c)) = letters.next() {
+        while let Some(q) = quoted.next_if(|q| q.start <= i) {
+            held = held.max(q.end);
+        }
         let next = letters.peek();
-        if matches!(c, '。' | '！' | '？') || matches!(c, '.' | '!' | '?') && next.is_none_or(|n| n.1.is_whitespace()) || next.is_none() {
+        let end = match c {
+            '。' | '！' | '？' => true,
+            '.' | '!' | '?' => next.is_none_or(|n| n.1.is_whitespace()) && !(c == '.' && short(&line[..i])),
+            _ => false,
+        };
+        if end && i >= held || next.is_none() {
             let to = i + c.len_utf8();
             out.push(line[from..to].trim());
             from = to;
@@ -362,6 +448,12 @@ fn sentences(line: &str) -> Vec<&str> {
 /// What makes two sentences the same.
 fn key(sentence: &str) -> &str {
     sentence.trim_end_matches(['。', '.', '！', '!'])
+}
+
+/// The same without blanks at its ends and whatever ends it: nobody made it
+/// their own by that.
+fn core(text: &str) -> &str {
+    text.trim_start().trim_end_matches(|c: char| c.is_whitespace() || "。．.！!？?…，,、；;：:".contains(c))
 }
 
 /// What they sent, cut into lines and sentences once, however many choices are
@@ -380,20 +472,15 @@ impl Texts {
                 at..at + part.len()
             };
             // The lines that aren't blank, with the headings over each.
-            let (mut lines, mut over, mut code) = (vec![], Vec::<(usize, &str)>::new(), None);
-            for line in text.lines().map(str::trim_end).filter(|l| !l.is_empty()) {
-                let title = heading(line).filter(|_| code.is_none());
+            let (mut lines, mut over) = (vec![], Vec::<(usize, &str)>::new());
+            let all_lines: Vec<&str> = text.lines().map(str::trim_end).filter(|l| !l.is_empty()).collect();
+            for (line, code) in all_lines.iter().zip(code(&all_lines)) {
+                let title = heading(line).filter(|_| !code);
                 if let Some((level, _)) = title {
                     over.retain(|h| h.0 < level);
                 }
-                lines.push((line, over.iter().map(|h| range(h.1)).collect::<Vec<_>>()));
+                lines.push((*line, over.iter().map(|h| range(h.1)).collect::<Vec<_>>()));
                 over.extend(title.filter(|h| !h.1.is_empty()));
-                let bare = line.trim_start();
-                code = match code {
-                    Some(mark) => Some(mark).filter(|m| !bare.starts_with(m)),
-                    // Not if the same line ends it.
-                    None => ["```", "~~~"].into_iter().find(|m| bare.strip_prefix(m).is_some_and(|rest| !rest.contains(m))),
-                };
             }
             for (n, (line, heads)) in lines.iter().enumerate() {
                 let near = range(lines[n.saturating_sub(NEAR)].0).start..range(lines[(n + NEAR).min(lines.len() - 1)].0).end;
@@ -406,7 +493,7 @@ impl Texts {
                     let places = all.entry(key.into()).or_default();
                     // A line that is one sentence is one place.
                     if places.last().is_none_or(|p| p.at.start != at.start || !Arc::ptr_eq(&p.whole, &whole)) {
-                        places.push(Place { whole: whole.clone(), from: from.clone(), at, near: near.clone(), heads: heads.clone() });
+                        places.push(Place { whole: whole.clone(), from: from.clone(), at, near: near.clone(), heads: heads.clone(), above: n.saturating_sub(NEAR) });
                     }
                 }
             }
@@ -417,8 +504,11 @@ impl Texts {
     /// The lines and sentences that are this one, if it may be a choice.
     pub fn find(&self, said: &str) -> Option<Choice> {
         // In the middle of a line a mark is a part of the sentence.
-        let places = [unmarked(said), said.trim()].into_iter().find_map(|s| self.0.get(key(s)))?;
-        Some(Choice { places: places.clone() })
+        [unmarked(said), said.trim()].into_iter().find_map(|s| self.exact(s))
+    }
+
+    fn exact(&self, said: &str) -> Option<Choice> {
+        Some(Choice { places: self.0.get(key(said))?.clone() })
     }
 }
 
@@ -479,6 +569,15 @@ struct Field {
     was: String,
     /// What they wrote, while something else is picked.
     own: String,
+    /// The choice that is picked.
+    held: Option<Held>,
+}
+
+/// It stays, whatever becomes of the others and of the text it is from.
+struct Held {
+    choice: Choice,
+    /// It isn't in the texts any more.
+    gone: bool,
 }
 
 impl Field {
@@ -489,12 +588,20 @@ impl Field {
         }
     }
 
-    /// The choices are others now: none of them is the one that was picked.
-    /// What is in the field stays.
-    fn loosen(&mut self) {
-        if let Some(Pick::Choice(i)) = &mut self.picked {
-            *i = usize::MAX;
-        }
+    /// The choices for its question or the texts are others now: what is
+    /// picked shows as it is in those, among them or behind them. What is in
+    /// the field stays.
+    fn settle(&mut self, choices: &[&Choice], texts: &Texts) {
+        let (Some(Pick::Choice(i)), Some(held)) = (&mut self.picked, &mut self.held) else { return };
+        let now = texts.exact(held.choice.text());
+        held.gone = now.is_none();
+        held.choice = now.unwrap_or_else(|| held.choice.clone());
+        *i = choices.iter().position(|c| **c == held.choice).unwrap_or(choices.len());
+    }
+
+    /// Only the sentence that was taken out of the texts, nothing of their own.
+    fn withdrawn(&self) -> bool {
+        self.held.as_ref().is_some_and(|h| h.gone && core(&self.text) == core(h.choice.text()))
     }
 }
 
@@ -525,7 +632,7 @@ impl Desk {
 
     /// The texts exactly as they went from the last page of the import. Others
     /// than before end what is under way and take the choices from the old
-    /// ones away; the same ones change nothing.
+    /// ones away, but for what is picked; the same ones change nothing.
     pub fn approve(&mut self, parts: &[(String, String)]) {
         if self.parts != parts {
             (self.parts, self.running, self.problem) = (parts.to_vec(), None, None);
@@ -536,7 +643,10 @@ impl Desk {
 
     fn replace(&mut self, choices: Choices) {
         self.choices = choices;
-        self.fields.iter_mut().for_each(Field::loosen);
+        for (ask, f) in Ask::ALL.into_iter().zip(&mut self.fields) {
+            let own: Vec<_> = self.choices.iter().filter(|c| c.0 == ask).map(|c| &c.1).collect();
+            f.settle(&own, &self.texts);
+        }
     }
 
     #[cfg(test)]
@@ -588,7 +698,12 @@ impl Desk {
     }
 
     pub fn offer(&self, ask: Ask) -> Offer {
-        let own: Vec<Choice> = self.choices.iter().filter(|c| c.0 == ask).map(|c| c.1.clone()).collect();
+        let mut own: Vec<Choice> = self.choices.iter().filter(|c| c.0 == ask).map(|c| c.1.clone()).collect();
+        let f = &self.fields[ask as usize];
+        if let (Some(Pick::Choice(i)), Some(held)) = (f.picked, &f.held) {
+            // Behind them, if it isn't one of them.
+            own.extend((i >= own.len()).then(|| held.choice.clone()));
+        }
         match own.is_empty() {
             false => Offer::Choices(own),
             true if ask.happened() => Offer::Hints(ask.hints()),
@@ -599,10 +714,10 @@ impl Desk {
     /// Puts it into the field; it isn't saved. What they wrote themselves is
     /// there again with `Own`.
     pub fn pick(&mut self, ask: Ask, pick: Pick) {
-        let text = match (pick, self.offer(ask)) {
-            (Pick::Own, _) => None,
-            (Pick::Choice(i), Offer::Choices(c)) if i < c.len() => Some(c[i].text().to_string()),
-            (Pick::Direction(i), Offer::Directions(d)) if i < d.len() => Some(t(d[i]).to_string()),
+        let (text, choice) = match (pick, self.offer(ask)) {
+            (Pick::Own, _) => (None, None),
+            (Pick::Choice(i), Offer::Choices(c)) if i < c.len() => (Some(c[i].text().to_string()), Some(c[i].clone())),
+            (Pick::Direction(i), Offer::Directions(d)) if i < d.len() => (Some(t(d[i]).to_string()), None),
             _ => return,
         };
         let f = &mut self.fields[ask as usize];
@@ -611,6 +726,8 @@ impl Desk {
             f.keep();
             f.text = text.unwrap_or_else(|| f.own.clone());
             (f.was, f.picked) = (f.text.clone(), Some(pick));
+            // Another one: any that is offered is in the texts.
+            f.held = choice.map(|choice| Held { choice, gone: false });
         }
     }
 
@@ -625,6 +742,16 @@ impl Desk {
         matches!(f.picked, Some(Pick::Direction(_))) && f.text.trim() == f.was
     }
 
+    /// What is picked isn't in the texts any more.
+    pub fn gone(&self, ask: Ask) -> bool {
+        self.fields[ask as usize].held.as_ref().is_some_and(|h| h.gone)
+    }
+
+    /// And it is in the field as it was: it can't be saved.
+    pub fn withdrawn(&self, ask: Ask) -> bool {
+        self.fields[ask as usize].withdrawn()
+    }
+
     /// What is in the field; what the card says until they pick or type.
     pub fn field(&mut self, ask: Ask, cards: &[Card]) -> &mut String {
         let f = &mut self.fields[ask as usize];
@@ -636,10 +763,11 @@ impl Desk {
     }
 
     /// "This is true, save it": the field as it is now becomes the question's
-    /// card, in place of the one from before. False if there is nothing in it.
+    /// card, in place of the one from before. False if there is nothing in it, or
+    /// only what is `withdrawn`.
     pub fn save(&mut self, ask: Ask, cards: &mut Vec<Card>) -> bool {
         let text = self.field(ask, cards).trim().to_string();
-        if letters(&text) == 0 {
+        if letters(&text) == 0 || self.withdrawn(ask) {
             return false;
         }
         let card = ask.card(&text);
@@ -668,7 +796,9 @@ impl Desk {
     /// "directions" to pick from, one of them "picked", "saved" or a
     /// "direction" that was, "hints", two cards with the same title
     /// ("second"), "none" found, or all six "done", also "unfolded". And
-    /// one choice with "much" around it, or in three places, "often".
+    /// one choice with "much" around it, or in three places, "often". And one
+    /// that was picked before others came, "kept", or before it was taken out
+    /// of the texts, "gone".
     pub fn for_test(&mut self, how: &str, cards: &mut Vec<Card>) {
         let long = "我想帶更大的團隊，也想把排班、盤點和客訴處理都做得更好，並且把這幾年學到的做法整理成一份大家都看得懂的手冊，教給剛進門市的新人，讓每一家店都用同一套方法，遇到突發狀況時也知道先找誰、先做什麼";
         if ["choices", "picked", "saved", "none"].contains(&how) {
@@ -686,6 +816,20 @@ impl Desk {
             self.approve(&[vec![("Claude Code · work.md".into(), a)], b].concat());
             let mut out = vec![];
             take(&mut out, "- [1] 帶過海外團隊", &self.texts);
+            self.replace(out);
+        }
+        if ["kept", "gone"].contains(&how) {
+            let text = "# 工作經歷\n排過三家店的班。\n## 門市\n以下是我在門市做的：\n- 帶過 25 人的團隊\n- 教過新人\n- 帶過海外團隊\n- 開過新店\n我想帶更大的團隊。\n";
+            let mut out = vec![];
+            self.approve(&[("Claude Code · work.md".into(), text.into())]);
+            take(&mut out, "- [1] 帶過海外團隊", &self.texts);
+            self.replace(out);
+            self.pick(Ask::Leaving, Pick::Choice(0));
+            if how == "gone" {
+                self.approve(&[("Claude Code · work.md".into(), text.replace("- 帶過海外團隊\n", ""))]);
+            }
+            let mut out = vec![];
+            take(&mut out, "- [1] 我想帶更大的團隊。", &self.texts);
             self.replace(out);
         }
         match how {

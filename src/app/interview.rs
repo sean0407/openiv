@@ -1817,7 +1817,9 @@ fn only_you(ui: &mut Ui, st: &mut State) -> bool {
                 pick = Some(this);
             }
         };
-        match st.yours.offer(ask) {
+        let offer = st.yours.offer(ask);
+        let theirs = matches!(offer, Offer::Choices(_));
+        match offer {
             Offer::Choices(all) => {
                 for (i, c) in all.iter().enumerate() {
                     choose(ui, Pick::Choice(i), c.text(), Some(c));
@@ -1859,14 +1861,18 @@ fn only_you(ui: &mut Ui, st: &mut State) -> bool {
         if st.yours.bare(ask) {
             warning(ui, t("Add a sentence about your own situation."));
         }
+        if st.yours.gone(ask) {
+            warning(ui, t("This sentence isn't in what you gave any more. Change it into your own words to save it."));
+        }
         if saved {
             ui.label(RichText::new(t("Saved as an experience card")).font(theme::semibold(SECONDARY + 1.0)));
         }
         if st.another || st.cards.iter().filter(|c| Ask::of(c) == Some(ask)).count() > 1 {
             ui.add(Label::new(RichText::new(t("There is another card with this title. What shows here is the first one under “My experience cards”.")).size(SECONDARY + 1.0).color(p.text)).wrap());
         }
-        ui.add(Label::new(RichText::new(t("Please read what is around it, and make sure that you did this yourself.")).size(SECONDARY + 1.0).color(p.text)).wrap());
-        let mut changed = large(ui, some && !saved && !st.locked, true, "This Is True, Save It") && st.yours.save(ask, &mut st.cards);
+        let look = if theirs { "Please read what is around it, and make sure that you did this yourself." } else { "Write only what you really did." };
+        ui.add(Label::new(RichText::new(t(look)).size(SECONDARY + 1.0).color(p.text)).wrap());
+        let mut changed = large(ui, some && !saved && !st.locked && !st.yours.withdrawn(ask), true, "This Is True, Save It") && st.yours.save(ask, &mut st.cards);
         if changed {
             st.another = false;
         }
@@ -1942,13 +1948,19 @@ fn around(ui: &Ui, before: &str, sentence: &str, after: &str) -> (LayoutJob, usi
     (job, before.chars().count())
 }
 
-/// The headings over a place, and the text that it is from.
-fn headings(ui: &mut Ui, at: &Place) {
-    for h in at.headings() {
+/// The headings over a place.
+fn headings<'a>(ui: &mut Ui, all: impl Iterator<Item = &'a str>) {
+    for h in all {
         ui.add(Label::new(RichText::new(h).font(theme::semibold(SECONDARY + 1.0)).color(theme::pal(ui).text)).selectable(false).wrap());
     }
 }
 
+/// How much of its text is above what shows.
+fn above(at: &Place) -> Option<String> {
+    (at.above > 0).then(|| tf("More lines above: {}", &[&at.above.to_string()]))
+}
+
+/// The text that a place is from.
 fn source(ui: &mut Ui, at: &Place) {
     ui.add(Label::new(RichText::new(tf("From: {}", &[&at.from])).size(SECONDARY).color(theme::pal(ui).secondary)).selectable(false).wrap());
 }
@@ -1967,7 +1979,10 @@ fn option(ui: &mut Ui, id: (usize, Pick), on: bool, text: &str, choice: Option<&
                 return;
             };
             let at = &c.places[0];
-            headings(ui, at);
+            headings(ui, at.farther());
+            if let Some(more) = above(at) {
+                ui.add(Label::new(RichText::new(more).size(SECONDARY).color(p.secondary)).selectable(false).wrap());
+            }
             ui.add(Label::new(around(ui, at.before(), text, at.after()).0).selectable(false).wrap());
             source(ui, at);
             if c.places.len() > 1 {
@@ -1976,7 +1991,10 @@ fn option(ui: &mut Ui, id: (usize, Pick), on: bool, text: &str, choice: Option<&
         });
     });
     r.response.widget_info(|| {
-        let said = choice.map_or(text.to_string(), |c| c.places[0].headings().chain([&c.places[0].whole[c.places[0].near.clone()]]).collect::<Vec<_>>().join("\n"));
+        let said = choice.map_or(text.to_string(), |c| {
+            let at = &c.places[0];
+            at.farther().map(str::to_string).chain(above(at)).chain([at.whole[at.near.clone()].to_string()]).collect::<Vec<_>>().join("\n")
+        });
         egui::WidgetInfo::selected(egui::WidgetType::Button, true, on, said)
     });
     r.response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
@@ -2007,7 +2025,7 @@ fn whole_text(ui: &mut Ui, c: &Choice, reading: &mut Option<Reading>) {
         });
     }
     let at = &c.places[r.at];
-    headings(ui, at);
+    headings(ui, at.headings());
     source(ui, at);
     let p = theme::pal(ui);
     egui::Frame::new().stroke(egui::Stroke::new(1.0, p.separator)).corner_radius(8).inner_margin(Margin::same(8)).show(ui, |ui| {
