@@ -71,7 +71,16 @@ enum Cmd {
     /// the cards it brings up, with their times (self-test).
     #[command(hide = true)]
     InterviewCheck {
-        file: PathBuf,
+        #[arg(required_unless_present = "batch")]
+        file: Option<PathBuf>,
+        /// Instead of FILE: several questions with Claude, one after the
+        /// other, with the key read once. A line each: sound, cards,
+        /// settings, language and output file, with a tab between them.
+        #[arg(long, requires = "max_cost", conflicts_with_all = ["file", "cards", "mic", "locale", "switch"])]
+        batch: Option<PathBuf>,
+        /// US dollars that all of them together may cost.
+        #[arg(long, requires = "batch", conflicts_with = "file")]
+        max_cost: Option<f64>,
         /// Cards to pick from (default: the app's).
         #[arg(long)]
         cards: Option<PathBuf>,
@@ -746,8 +755,9 @@ fn main() {
             r
         }
         Cmd::Stop => record::stop_running(),
-        Cmd::InterviewCheck { file, mic, cards, locale, switch, claude } => {
-            interview::cards::load(&cards.unwrap_or_else(interview::cards::path)).and_then(|c| interview::check(file, mic, c, locale, switch, claude))
+        Cmd::InterviewCheck { batch: Some(list), max_cost, .. } => interview::batch::run(&list, max_cost.unwrap_or(0.0)),
+        Cmd::InterviewCheck { file, mic, cards, locale, switch, claude, .. } => {
+            interview::cards::load(&cards.unwrap_or_else(interview::cards::path)).and_then(|c| interview::check(file.expect("a file or a batch"), mic, c, locale, switch, claude))
         }
         Cmd::MaterialCheck { cards, resume, job, claude } => {
             let resume = resume.map_or(Ok(Default::default()), |r| interview::import::read_file(&r));
@@ -796,6 +806,17 @@ mod tests {
         assert_eq!(a.webcam.as_deref(), Some(""));
         assert_eq!(a.output, Some(PathBuf::from("file.mp4")));
         assert_eq!(a.duration, Some(10.0));
+    }
+
+    #[test]
+    fn several_questions_need_a_limit_and_one_is_as_it_was() {
+        let parse = |a: &[&str]| Cli::try_parse_from([&["openiv", "interview-check"], a].concat());
+        for good in [&["a.wav"][..], &["a.wav", "--cards", "c.json", "--mic", "m.wav", "--locale", "en-US", "--switch", "3", "--claude"], &["--batch", "l.txt", "--max-cost", "0.5"]] {
+            assert!(parse(good).is_ok(), "{good:?}");
+        }
+        for bad in [&[][..], &["--batch", "l.txt"], &["a.wav", "--max-cost", "1"], &["a.wav", "--batch", "l.txt", "--max-cost", "1"], &["--batch", "l.txt", "--max-cost", "1", "--locale", "en-US"]] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

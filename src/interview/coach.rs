@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
-use super::budget::{self, Book, Model, Reserved, Usage};
+use super::budget::{self, Book, Model, Purse, Reserved, Usage};
 use super::cards::{Card, POINTS};
 use super::claude::{Call, Client, KEY, Out, Trouble};
 use super::look::Picture;
@@ -1104,7 +1104,7 @@ impl Reading {
                             a.opening |= first;
                             // For `interview-check`: which one, to see why.
                             if std::env::var_os("REC_CLAUDE_DROPS").is_some() {
-                                println!("left out: {line}");
+                                super::batch::left_out(line);
                             }
                         }
                     }
@@ -1138,6 +1138,8 @@ struct Coach {
     log: Arc<Mutex<Log>>,
     wake: Wake,
     now: Option<Asking>,
+    /// What it may cost together with others.
+    purse: Option<Arc<Purse>>,
 }
 
 impl Coach {
@@ -1156,6 +1158,11 @@ impl Coach {
             self.show(|s| s.ai = Ai::Limit);
             return Ok(false);
         };
+        if self.purse.as_ref().is_some_and(|p| !p.reserve(worst)) {
+            budget::settle(&self.book, reserved, 0.0)?;
+            self.show(|s| s.ai = Ai::Limit);
+            return Ok(false);
+        }
         self.now = Some(Asking { call: self.client.send(&body), reading: Reading { screen: picture.is_some(), ..Reading::default() }, reserved: Some(reserved), worst, model, since, looked: picture.is_some_and(|p| !p.auto), fresh });
         self.show(|s| s.thinking = true);
         Ok(true)
@@ -1171,6 +1178,9 @@ impl Coach {
             None if a.call.reached || whole.is_none() => a.worst,
             None => 0.0,
         };
+        if let Some(p) = &self.purse {
+            p.settle(a.worst, dollars);
+        }
         let r = budget::settle(&self.book, a.reserved.take().unwrap(), dollars);
         let warn = Book::load(&self.book).map(|b| b.warn).unwrap_or(0.0);
         self.show(|s| {
@@ -1249,18 +1259,18 @@ impl Coach {
 }
 
 /// Follow the log until the interview stops.
-pub fn run(setup: Setup, cards: Vec<Card>, job: String, log: Arc<Mutex<Log>>, stop: Arc<AtomicBool>, wake: Wake) {
+pub fn run(setup: Setup, cards: Vec<Card>, job: String, log: Arc<Mutex<Log>>, stop: Arc<AtomicBool>, wake: Wake, purse: Option<Arc<Purse>>) {
     let say = |ai: Ai| {
         log.lock().unwrap().coach.ai = ai;
         wake();
     };
-    if let Err(e) = follow(setup, cards, job, &log, &stop, &wake) {
+    if let Err(e) = follow(setup, cards, job, &log, &stop, &wake, purse) {
         say(Ai::Stopped(format!("{e:#}")));
     }
     log.lock().unwrap().coach.thinking = false;
 }
 
-fn follow(setup: Setup, cards: Vec<Card>, job: String, log: &Arc<Mutex<Log>>, stop: &AtomicBool, wake: &Wake) -> Result<()> {
+fn follow(setup: Setup, cards: Vec<Card>, job: String, log: &Arc<Mutex<Log>>, stop: &AtomicBool, wake: &Wake, purse: Option<Arc<Purse>>) -> Result<()> {
     let say = |ai: Ai| {
         log.lock().unwrap().coach.ai = ai;
         wake();
@@ -1281,7 +1291,7 @@ fn follow(setup: Setup, cards: Vec<Card>, job: String, log: &Arc<Mutex<Log>>, st
         (l.coach.ai, l.coach.month, l.coach.warn) = (Ai::Ready, book.spent(), book.spent() >= book.warn);
     }
     wake();
-    let mut coach = Coach { client: Client::new(&setup.url, key.trim().into(), Duration::from_secs(30))?, book: setup.book, cards, job, log: log.clone(), wake: wake.clone(), now: None };
+    let mut coach = Coach { client: Client::new(&setup.url, key.trim().into(), Duration::from_secs(30))?, book: setup.book, cards, job, log: log.clone(), wake: wake.clone(), now: None, purse };
     let (mut last, mut changed) = (String::new(), Instant::now());
     // Letters that were asked about, and when.
     let (mut asked, mut asked_at, mut follow_ups) = (0, None::<Instant>, 0);
