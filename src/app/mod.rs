@@ -680,6 +680,7 @@ impl App {
             update: Default::default(),
             interview: interview::State::new(),
         };
+        std::thread::spawn(|| crate::interview::voice::tidy(&std::env::temp_dir()));
         st.live.set_config(st.settings.live_config());
         load_devices(&mut st);
         let changed = || {
@@ -758,6 +759,8 @@ impl App {
             .with_titlebar_transparent(true)
             .with_fullsize_content_view(true)
             .with_title_hidden(true)
+            // REC_GUI_UNSEEN: for REC_GUI_SHOT while someone uses this Mac.
+            .with_visible(std::env::var_os("REC_GUI_UNSEEN").is_none())
             .with_active(!background());
         let window = Arc::new(el.create_window(attrs).expect("create window"));
         // A throwaway instance creates the first surface; the shared one
@@ -2048,6 +2051,12 @@ impl SelfTest {
                     }
                     if let Some(f) = std::env::var_os("REC_INTERVIEW_IMPORT") {
                         iv.import_for_test(f.into());
+                    }
+                    // How many files to read of REC_INTERVIEW_HOME, a made-up
+                    // home folder; "2 last" goes on to the last page, "2 send" also
+                    // asks the stand-in, and "2 busy" stays at looking it through.
+                    if let (Ok(n), Some(_)) = (std::env::var("REC_INTERVIEW_MEMORY"), std::env::var_os("REC_INTERVIEW_HOME")) {
+                        iv.memory_for_test(n.split(' ').next().and_then(|n| n.parse().ok()).unwrap_or(0), n.split(' ').nth(1).unwrap_or_default());
                     }
                     if let Some(f) = std::env::var_os("REC_INTERVIEW_CHECK") {
                         let last = std::env::var_os("REC_INTERVIEW_VET").map(|p| crate::interview::vet::load(std::path::Path::new(&p)).expect("check"));

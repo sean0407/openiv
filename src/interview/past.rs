@@ -31,14 +31,18 @@ impl Past {
         now() - self.at > OLD_DAYS * 24 * 3600
     }
 
-    /// As 2026-12-26 14:05, where the Mac is.
     pub fn date(&self) -> String {
-        // SAFETY: plain C calls; localtime_r fills `tm`.
-        unsafe {
-            let mut tm: libc::tm = std::mem::zeroed();
-            libc::localtime_r(&self.at, &mut tm);
-            format!("{:04}-{:02}-{:02} {:02}:{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min)
-        }
+        date(self.at)
+    }
+}
+
+/// As 2026-12-26 14:05, where the Mac is.
+pub fn date(at: i64) -> String {
+    // SAFETY: plain C calls; localtime_r fills `tm`.
+    unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&at, &mut tm);
+        format!("{:04}-{:02}-{:02} {:02}:{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min)
     }
 }
 

@@ -11,14 +11,17 @@ pub mod coach;
 pub mod import;
 pub mod listen;
 pub mod look;
+pub mod memory;
 pub mod once;
 pub mod own;
 pub mod past;
 pub mod practice;
 pub mod prefs;
 pub mod review;
+pub mod secrets;
 pub mod terms;
 pub mod vet;
+pub mod voice;
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::fd::AsRawFd;
@@ -100,7 +103,7 @@ pub enum Lang {
 }
 
 impl Lang {
-    fn locale(self) -> &'static str {
+    pub fn locale(self) -> &'static str {
         match self {
             Lang::Chinese => "zh-TW",
             Lang::English => "en-US",
@@ -117,6 +120,8 @@ pub struct Plan {
     pub lang: Lang,
     /// The person's microphone too: its ID, or None for the Mac's choice.
     pub mic: Option<Option<String>>,
+    /// How a practice's questions are said.
+    pub say: voice::Say,
 }
 
 /// Where the sound comes from.
@@ -535,11 +540,11 @@ impl Interview {
 
     /// `keep_in`: the folder for its text, if that was agreed to.
     fn saving(helper: Result<PathBuf>, setup: coach::Setup, agreed: Agreed, source: Source, plan: Plan, wake: Wake, keep_in: PathBuf) -> Interview {
-        let Plan { cards, job, lang, mic } = plan;
+        let Plan { cards, job, lang, mic, say } = plan;
         let terms = Arc::new(Terms::new(&cards, &job));
         let mine = Mine { on: mic.is_some(), ..Mine::default() };
         let practice = match &source {
-            Source::Practice(questions, aloud) => Some(practice::Shown { questions: questions.clone(), aloud: *aloud, ..practice::Shown::default() }),
+            Source::Practice(questions, aloud) => Some(practice::Shown { questions: questions.clone(), aloud: *aloud, say, ..practice::Shown::default() }),
             _ => None,
         };
         let look = look::Shown { on: agreed.screen(), ..look::Shown::default() };
@@ -688,6 +693,15 @@ fn transcriber() -> Result<PathBuf> {
         .context("openiv-transcriber is missing")
 }
 
+/// The app leaves SIGPIPE at its default (see main): without this, a helper
+/// that dies would take the app and a recording with it.
+fn no_sigpipe(input: &impl AsRawFd) -> std::io::Result<()> {
+    // From sys/fcntl.h; the libc crate doesn't have it.
+    const F_SETNOSIGPIPE: libc::c_int = 73;
+    // SAFETY: a plain call on a file descriptor of ours.
+    if unsafe { libc::fcntl(input.as_raw_fd(), F_SETNOSIGPIPE, 1) } == -1 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
+}
+
 /// Ends the transcriber whatever happens.
 struct Helper(Child);
 
@@ -736,14 +750,7 @@ impl Ear {
         let input = child.stdin.take().unwrap();
         let output = child.stdout.take().unwrap();
         let helper = Helper(child);
-        // The app leaves SIGPIPE at its default (see main): without this, a
-        // transcriber that dies would take the app and a recording with it.
-        // From sys/fcntl.h; the libc crate doesn't have it.
-        const F_SETNOSIGPIPE: libc::c_int = 73;
-        // SAFETY: a plain call on a file descriptor of ours.
-        if unsafe { libc::fcntl(input.as_raw_fd(), F_SETNOSIGPIPE, 1) } == -1 {
-            return Err(std::io::Error::last_os_error()).context("starting the transcriber");
-        }
+        no_sigpipe(&input).context("starting the transcriber")?;
         let reader = std::thread::spawn(move || {
             for line in BufReader::new(output).lines().map_while(Result::ok) {
                 hear(&line);
@@ -889,6 +896,8 @@ fn change_language(ear: &mut Ear, next: &mut Option<Ear>, start: &dyn Fn(usize, 
 /// Sound from `source` to `ear` until it ends or is stopped.
 #[allow(clippy::too_many_arguments)]
 fn feed(source: Source, mic: Option<Option<String>>, ear: &mut Ear, start: &dyn Fn(usize, Lang) -> Result<Ear>, own: &mut Option<Own>, step: &dyn Fn(&mut Own, Lang) -> Result<()>, log: &Arc<Mutex<Log>>, stop: &Arc<AtomicBool>, wake: &Wake) -> Result<()> {
+    // Meanwhile the first question is made.
+    let mut ready = matches!(source, Source::Practice(..)).then(|| practice::prepare(log, ear.lang, stop));
     // Loading the model takes a moment, fetching it for the first time longer.
     loop {
         if stop.load(Ordering::SeqCst) {
@@ -920,9 +929,9 @@ fn feed(source: Source, mic: Option<Option<String>>, ear: &mut Ear, start: &dyn 
             r => Some(r?),
         },
         Source::Practice(..) => {
-            let (theirs, stop, lang, to) = (Arc::clone(log), stop.clone(), ear.lang, tx.clone());
+            let (theirs, stop, to, ready) = (Arc::clone(log), stop.clone(), tx.clone(), ready.take().context("no practice")?);
             std::thread::spawn(move || {
-                if let Err(e) = objc2::rc::autoreleasepool(|_| practice::ask(&theirs, lang, to.clone(), &stop)) {
+                if let Err(e) = objc2::rc::autoreleasepool(|_| practice::ask(&theirs, ready, to.clone(), &stop)) {
                     let _ = to.send(Sound::Stopped(format!("{e:#}")));
                 }
             });
@@ -1068,7 +1077,7 @@ fn read_file(path: &std::path::Path) -> Result<Vec<f32>> {
 /// what comes out, and when.
 pub fn check(file: PathBuf, mic: Option<PathBuf>, cards: Vec<Card>, lang: Lang, switch: Option<f64>, cloud: bool) -> Result<()> {
     let agreed = Consent { told: true, transcript: true, suggestions: true, cloud, screen: false, keep: false }.agreed().unwrap();
-    let plan = Plan { cards, job: cards::load_job(&cards::job_path()).unwrap_or_default(), lang, mic: mic.is_some().then_some(None) };
+    let plan = Plan { cards, job: cards::load_job(&cards::job_path()).unwrap_or_default(), lang, mic: mic.is_some().then_some(None), say: voice::Say::default() };
     let source = if let Some(m) = mic { Source::Both(file, m) } else { Source::File(file) };
     let mut iv = Interview::start(agreed, source, plan, Arc::new(|| {}));
     let mut switch = switch;

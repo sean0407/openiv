@@ -3,6 +3,7 @@
 // its own.
 //
 //   openiv-transcriber LOCALE
+//   openiv-transcriber --voice     says a practice's questions: voice.swift
 //
 // Standard input: mono 32-bit float samples at 48 kHz, until it is closed.
 // Standard output: a JSON object a line, with "type":
@@ -130,14 +131,19 @@ func run() async throws {
 }
 
 @main struct Transcriber {
-    static func main() async {
+    static func main() {
         // The app went away: end quietly instead of raising an exception.
         signal(SIGPIPE, SIG_DFL)
-        do {
-            try await run()
-        } catch {
-            emit("error", ["text": error.localizedDescription])
-            exit(1)
+        if CommandLine.arguments.dropFirst().first == "--voice" { speak() }
+        Task {
+            do {
+                try await run()
+                exit(0)
+            } catch {
+                emit("error", ["text": error.localizedDescription])
+                exit(1)
+            }
         }
+        dispatchMain()
     }
 }

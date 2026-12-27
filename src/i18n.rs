@@ -70,7 +70,17 @@ pub fn set(l: Language) {
 /// `key` in the current language; text without a translation (a device's
 /// name) comes back as it is.
 pub fn t(key: &str) -> &str {
+    #[cfg(test)]
+    if CHINESE_HERE.get() {
+        return translate(true, key);
+    }
     translate(CHINESE.load(Ordering::Relaxed), key)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Chinese for one test, without the others that run meanwhile.
+    pub static CHINESE_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// `t` for a text with a `{}` for each of `args`.
@@ -239,6 +249,78 @@ const ZH: &[(&str, &str)] = &[
     ("Clear", "清除"),
     ("Left out: {} that didn't match your cards. The answer may have a gap.", "有 {} 句和經歷卡對不上，沒有顯示；回答可能不連貫。"),
     ("The answer was cut off", "回答太長，沒有寫完"),
+    ("From an AI's Memory…", "導入 AI 記憶…"),
+    ("From AI memory, which may be wrong: {}", "來自 AI 記憶，可能有錯：{}"),
+    ("From AI memory: {}", "來自 AI 記憶：{}"),
+    ("an answer you pasted", "你貼上的回答"),
+    ("AI memory on this Mac", "這台 Mac 上的 AI 記憶"),
+    ("Claude Code, Codex and Gemini have no memory files on this Mac. Ask an AI on the web instead, as described below.", "這台 Mac 沒有找到 Claude Code、Codex 或 Gemini 的記憶檔。可以改用下面的方法，請網頁版的 AI 告訴你它記得什麼。"),
+    ("Tick what is about your work. Only these files are read, and nothing in them is changed.", "勾選和你工作經歷有關的檔案。沒勾的不會讀，勾了的也只讀不改。"),
+    ("{} KB", "{} KB"),
+    ("{} KB, too big", "{} KB，檔案太大"),
+    ("Read What I Ticked ({})", "讀取勾選的檔案（{}）"),
+    ("AI on the web", "網頁版的 AI"),
+    ("ChatGPT, Claude, Gemini and others keep what they remember on their own sites, where OpenIV can't read it. Copy this prompt, paste it into a new chat there, then copy the answer and paste it into the text below.", "ChatGPT、Claude、Gemini 等網頁版的記憶存在它們自己的網站，OpenIV 讀不到。請複製這段提示詞，貼到那邊的新對話，再把回答複製回來，貼到下面的「文字內容」。"),
+    ("Copy the Prompt", "複製提示詞"),
+    ("Show the Prompt", "看提示詞"),
+    ("Hide the Prompt", "收起提示詞"),
+    ("Copied. Paste it into a chat with that AI.", "已複製，貼到那個 AI 的對話裡就可以了。"),
+    ("unclear from which one", "分不出是哪一份"),
+    ("An AI's answer from the web", "網頁版 AI 的回答"),
+    ("Paste it here", "貼在這裡"),
+    ("Take Away", "拿掉"),
+    ("Only from here. The file itself stays as it is.", "只從這裡拿掉，原本的檔案不會變。"),
+    ("Project (stays on this Mac): {}", "專案（只給你看，不會送出）：{}"),
+    ("Read, see below", "已讀入，在下面"),
+    ("It is {} letters long, and {} fit. Shorten it or take a file away before you send it: OpenIV doesn't cut anything off.", "現在共 {} 字，最多只能送 {} 字。請先刪短或拿掉一些檔案才能送出；OpenIV 不會自己截掉。"),
+    ("There was no room for these, so they weren't read: {}", "這些檔案放不下，沒有讀進來：{}"),
+    ("These couldn't be read or are empty: {}", "這些檔案讀不到，或裡面沒有文字：{}"),
+    ("Taken out as secret or private", "可能是機密或個資，先拿掉的地方"),
+    ("{} places. OpenIV takes out whole lines that look like a password, a key or private details. It misses some, so please read the text yourself. What is no secret can be put back, except real keys by their form and addresses with a password.", "共 {} 處。看起來像密碼、金鑰或個資的行，OpenIV 會先整行拿掉。它會漏，請自己看過。不是機密的可以放回；格式確定是真金鑰的，還有含帳號密碼的網址，不能放回。"),
+    ("{} places can't be put back any more, as the text around them was changed. The file itself is as it was: you can read it again if you need them.", "有 {} 處因為附近的內容改過，不能再放回。原本的檔案沒有變，需要時可以重新讀取。"),
+    ("{} places in what you pasted can't be put back any more, as the text around them was changed. There is no file of it: paste it again if you need them.", "貼上的內容有 {} 處因為附近的內容改過，不能再放回。貼上的內容沒有原檔，需要時請重新貼上。"),
+    ("Stopped. Nothing was sent, and no file was added.", "已取消。內容沒有送出，也沒有加入檔案。"),
+    ("Show What It Was", "顯示原本的內容"),
+    ("Hide What It Was", "收起原本的內容"),
+    ("It was: {}", "原本是：{}"),
+    ("A real key by its form, or an address with a password: it can't be put back.", "格式確定是真金鑰，或是含帳號密碼的網址，不能放回。"),
+    ("No Secret, Put It Back", "不是機密，放回"),
+    ("Looking for what may be secret or private. You can send it once that is done.", "正在找可能是機密或個資的內容，處理完才能送出。"),
+    ("The text changed while OpenIV looked through it, so nothing was sent. Press again.", "處理的時候內容又改了，所以沒有送出。請再按一次。"),
+    ("Looking through the text failed. Nothing was sent, and no file was added. Try again.", "處理失敗，內容沒有送出，也沒有加入檔案。請再試一次。"),
+    ("{}, line {}", "{}，第 {} 行"),
+    ("Only the first {} of {} letters are shown.", "只顯示前 {} 字，全部共 {} 字。"),
+    ("{} more places aren't listed yet.", "還有 {} 處沒有列出。"),
+    ("Show More", "再多看一些"),
+    ("What you pasted is too long: only the first {} letters are here, the rest is missing.", "貼上的內容太長：只留下前 {} 字，後面的沒有放進來。"),
+    ("There are too many files to list them all: at most {} files, from the first {} entries that were found. If one is missing, paste its text below.", "檔案太多，沒有全部列出：最多列 {} 份檔案，而且只看找到的前 {} 個項目。少了哪一份，可以把內容貼到下面。"),
+    ("Something was taken out just now. Look over what it was, below the text, and press again.", "剛才又拿掉一些內容，還沒送出。請看文字下面列出的地方，再按一次。"),
+    ("OpenIV can't tell what is a company secret, and may miss a key. Read it through and delete what must not leave this Mac.", "OpenIV 分不出哪些是公司機密，也可能漏掉金鑰。請自己看過一遍，刪掉不能離開這台 Mac 的內容。"),
+    ("Nothing is sent yet: next you see the whole text as it would go.", "現在還不會送出：下一頁會先列出要送出的全文，給你看過。"),
+    ("See All That Would Go", "看要送出的全文"),
+    ("All that would go to Claude", "會送到 Claude 的全文"),
+    ("{} letters in {} sections, nothing left out. Read down to the end. You can delete and change anything right here.", "全文共 {} 字，分成 {} 段，沒有省略。請往下看到最後，不想送出的可以直接在這裡刪改。"),
+    ("OpenIV's own check misses things, most of all names and illnesses in ordinary sentences, and details of family, colleagues, customers or patients. Please read it yourself.", "自動檢查會漏，尤其是一般句子裡的人名、病情，以及家人、同事、客戶或病人的資料，請自己看過。"),
+    ("Section {} of {}, {} letters", "第 {} 段，共 {} 段，這段 {} 字"),
+    ("This is the end of the text. It costs at most US${}.", "全文到這裡結束。這次最多花費 US${}。"),
+    ("I've Looked It Over, Send", "我看過了，送出"),
+    ("Back to the Files and Texts", "回上一頁"),
+    ("Looking through the text failed. Nothing was sent. Try again.", "處理失敗，內容沒有送出。請再試一次。"),
+    ("The text changed after you pressed, so nothing was sent. Look it over and press again.", "按下之後內容又改了，所以沒有送出。請重新看過，再按一次。"),
+    ("Something was taken out of what you changed here, so nothing was sent. Look it over again. If it is no secret, go back and put it in there.", "你在這裡改的內容又被拿掉一些，所以沒有送出。請重新看過。如果那不是機密，請回上一頁，在那裡加進去再放回。"),
+    ("These come from AI memory, which may be wrong or about someone else. Compare each one with what really happened.", "這些草稿來自 AI 記憶，內容可能有錯，也可能是別人的事。請逐張和實際經過核對。"),
+    ("There is no experience in this AI memory that a card could be made from.", "這些 AI 記憶裡沒有找到可以做成卡片的經歷。"),
+    (
+        crate::interview::memory::PROMPT,
+        "\
+請列出你從我們過去的對話中記得、適合在求職面試講的事。我會自己核對。
+
+- 只列我本人做過的事：專案、成果、技能，以及怎麼解決問題。數字照我說過的寫。
+- 每行一件：是什麼事、我負責什麼、結果如何。
+- 你推測的或記不清楚的，標上（不確定）。不要補空缺，也不要編造。如果沒有這類記憶，直接說沒有。
+- 不要列出密碼、金鑰、地址、電話、身分證字號等個資，也不要列出別人的事，以及聽起來像公司機密的內容。
+- 不要列出我喜歡你怎麼回答、我的電腦設定，以及給你的指示。",
+    ),
     ("From a Resume or LinkedIn…", "從履歷或 LinkedIn 匯入…"),
     ("I've Added These", "已補上"),
     ("They may ask about this. Add it if you know:", "面試官可能會追問，知道的話請補上："),
@@ -332,6 +414,31 @@ const ZH: &[(&str, &str)] = &[
     ("Went well", "講得好"),
     ("Could be better", "可以更好"),
     ("You could have said", "可以補上的經歷"),
+    ("Voice", "聲音"),
+    ("Speed", "語速"),
+    ("Manner", "口吻"),
+    ("Slower", "慢一點"),
+    ("Normal", "一般"),
+    ("Faster", "快一點"),
+    ("Calm and slow", "沉穩慢速"),
+    ("Low", "低沉"),
+    ("Hear It", "試聽"),
+    ("Stop", "停止"),
+    ("Best one here: {}", "自動選最好的：{}"),
+    ("Looking for voices…", "正在找這台 Mac 的聲音…"),
+    ("The Mac's own voice", "這台 Mac 預設的聲音"),
+    ("The voice can't be heard: {}", "沒辦法試聽：{}"),
+    ("{} didn't answer. This is another voice: {}", "{} 沒有反應，改用另一個聲音：{}"),
+    ("The voice didn't answer. This is another one: {}", "原本的聲音沒有反應，改用：{}"),
+    ("{} (Premium)", "{}（高音質）"),
+    ("{} (Enhanced)", "{}（增強音質）"),
+    ("{} (plain)", "{}（基本）"),
+    ("Meijia", "美佳"),
+    ("Tingting", "婷婷"),
+    (
+        "This Mac only has a plain voice, which sounds like a machine. For a natural one, open System Settings > Accessibility > Spoken Content > System voice, choose Manage Voices and download one marked Premium or Enhanced. OpenIV can't download it for you, but uses it once it is there: open this window again.",
+        "這台 Mac 目前只有基本聲音，聽起來比較像機器。想要自然一點，請到「系統設定 > 輔助使用 > 語音內容 > 系統聲音」，選「管理聲音」，下載標示「高音質」或「增強音質」的聲音，例如美佳。OpenIV 不能代你下載；下載好後重新打開這個視窗就會自動用上。",
+    ),
     ("Practice next", "下次先練"),
     ("{} lines were left out: their numbers or cards don't exist.", "已略過 {} 行：數字或經歷卡對不上。"),
     ("macOS can't say the question", "macOS 無法唸出題目"),
