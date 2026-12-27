@@ -9,15 +9,18 @@
 //! - It needs [`Agreed::cloud`]. Without it nothing is made: no `Setup` (which
 //!   may read the key), no call, no file.
 //! - An answer is what the person said (`Who::Me`) from when the question's
-//!   turn came until the next one's. Fewer than [`ANSWER`] letters are none: no
-//!   points, and it doesn't count in the total. With no answer at all there is
-//!   no call.
+//!   turn came until the next one's; for the first question, from when it was
+//!   said aloud. Without what only leads on ("好，下一題，謝謝") it has six
+//!   letters or more, or it is none: no points, and it doesn't count in the
+//!   total. With no answer at all there is no call.
 //! - What goes to Claude: the questions, the answers and the job. No cards.
 //!   All of it is data: `<` and `>` are replaced as everywhere, and the rules
 //!   ("system") hold nothing of it.
 //! - At most [`TRIES`] calls, all of them within [`WITHIN`]. A second one only
-//!   after `Trouble::Later` or an answer that can't be read. Each is written
-//!   into the month's book before it is sent, as in `once::ask`.
+//!   after `Trouble::Later` or an answer that can't be read, and only with
+//!   twenty seconds left. Each is written into the month's book before it is
+//!   sent, as in `once::ask`. When they want another go ([`Auto::again`]) what
+//!   was paid stays in [`Auto::cost`]; [`most`] is what it can cost.
 //! - Nothing halfway is shown: a whole score, or why there is none.
 //! - The score stays in memory. It goes into the interview's own file, as
 //!   "score" beside "review", only while `Log::saved` says that there is one:
@@ -40,11 +43,15 @@
 //! The number is the question's, from 1. It can be read if every answered
 //! question is there once, with its S and each of [`ASPECTS`] once, a whole
 //! number from 1 to 5, and there is an N. What it says of a question without
-//! an answer is ignored. A comment is left out (its points stay) if its quote
-//! has fewer than [`QUOTE`] letters or isn't in that very answer, letter for
-//! letter apart from signs and spaces; if it has numbers that are neither in
-//! the answer nor in the job (`coach::holds`); or if it has any of [`NEVER`].
-//! The last two go for S and N as well (for N: any answer).
+//! an answer is ignored. A comment is left out, and its mark counts for nothing,
+//! if its quote has fewer than [`QUOTE`] letters or more than forty; if it isn't
+//! in that very answer, letter for letter apart from signs and spaces, or
+//! leaves out a 不, 沒, 無, 未 or 別 right before it or a part of an English word;
+//! if the comment has numbers that are neither in the answer nor in the job,
+//! apart from up to five things to list ("兩個例子", "第二題"); if it says what
+//! will become of them; or if it puts down in words that aren't their own. The
+//! last three go for S and N as well (for N: any answer). The points are the
+//! mean of the marks that count; a question without any has none.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};

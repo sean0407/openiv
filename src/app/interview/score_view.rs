@@ -8,14 +8,15 @@
 //! what it cost isn't known (`cost` is None).
 //!
 //! - `Idle`: nothing at all.
-//! - `Working`: the heading and one line.
+//! - `Working`: the heading, one line, and what leaving means.
 //! - `Done`: the total, and right by it how many questions were answered. With
 //!   fewer than half, that it is only a rough guide. The best and the weakest
 //!   question, what to practice first, then each question with its points, what
 //!   was said, the five marks, and below each comment the person's own words.
 //!   Then what was left out, that it is for practice only, and the cost.
 //!   With no answer at all: one line that says so, and no total.
-//! - `Failed`: why, and a button to try again.
+//!   A mark without words of theirs behind it isn't shown; it says why.
+//! - `Failed`: why, a button to try again, and what that costs at most.
 //!
 //! Every text is wrapped, none cut short, and each has its place in `i18n`.
 
