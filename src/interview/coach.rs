@@ -508,9 +508,9 @@ fn speaks(c: &str) -> bool {
     c.split_once('我').is_some_and(|(_, rest)| letters(rest) > 0) || has(c, &[" i ", " my "])
 }
 
-/// "我沒做過的話換掉": what to do about a sentence.
-fn reminds(c: &str) -> bool {
-    has(c, &["的話", "換掉", "換成", "改成", "補上", "刪掉", " if "]) || (supposes(c) && !feat(c, ""))
+/// "我沒做過的話換掉": only if it is so.
+fn depends(c: &str) -> bool {
+    has(c, &["如果", "要是", "的話", " if "]) || c.trim().starts_with('若')
 }
 
 /// What a sentence that isn't from a card is, whatever Claude called it.
@@ -660,7 +660,7 @@ fn tells((n, unit): &(String, Unit)) -> bool {
 
 /// What a part of a card has in common with `s`, and what each is worth:
 /// words, and numbers most.
-fn common(s: &str) -> impl Fn(&str) -> HashMap<String, usize> {
+fn common(s: &str) -> impl Fn(&str) -> HashMap<String, usize> + use<> {
     // Two characters, without those that say nothing, or how a long word starts.
     let words = |s: &str| {
         let (all, mut out) = (s.to_lowercase().chars().collect::<Vec<_>>(), HashSet::new());
@@ -759,10 +759,21 @@ fn beginning(card: &Card) -> &str {
     &line[..end.map_or(line.len(), |(i, _)| i)]
 }
 
-/// Where a line of `text` may begin, the first the best, so that what `s` is
-/// about shows, and where that ends: the part with the most of its numbers, or
-/// else of its words. Not after what limits it.
-pub fn near(s: &str, text: &str) -> (Vec<usize>, usize) {
+/// What to show of a text that is too long for a line; places are bytes in it.
+#[derive(Debug, Default)]
+pub struct Near {
+    /// Where to begin, the first the best, so that what matters shows: the
+    /// part with the most of the sentence's numbers, or else of its words.
+    pub starts: Vec<usize>,
+    /// Where that ends, and how far it has to show.
+    pub end: usize,
+    pub least: usize,
+    /// What limits it, before that: the words, and the most and the least to
+    /// show with them.
+    pub limits: Vec<(usize, usize, usize)>,
+}
+
+pub fn near(s: &str, text: &str) -> Near {
     let (parts, common) = (parts(text), common(s));
     let mut said: Vec<_> = numbers(&shares(s)).into_iter().filter(tells).collect();
     said.dedup();
@@ -774,7 +785,7 @@ pub fn near(s: &str, text: &str) -> (Vec<usize>, usize) {
         let place = if shared.is_empty() { -(a as i64) } else { a as i64 };
         (exact, shared.iter().filter(|(_, unit)| *unit != Unit::Plain).count(), shared.len(), common(&text[a..b]).values().sum::<usize>(), place)
     };
-    let Some(&(from, to)) = parts.iter().max_by_key(|(a, b)| rank(*a, *b)) else { return (vec![0], 0) };
+    let Some(&(from, to)) = parts.iter().max_by_key(|(a, b)| rank(*a, *b)) else { return Near::default() };
     let part = &text[from..to];
     let word = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | ',' | '%');
     // Each of them in digits, with its "%" or " 萬元".
@@ -786,12 +797,21 @@ pub fn near(s: &str, text: &str) -> (Vec<usize>, usize) {
     };
     let (begin, end) = found.first().zip(found.last()).map_or((from, to), |(a, b)| (from + a, from + ends(*b)));
     let line = text[..begin].rfind('／').map_or(0, |i| i + '／'.len_utf8());
-    let begin = LIMITS.iter().filter_map(|w| text[line..begin].find(w)).min().map_or(begin, |i| line + i);
+    let some = |i: usize, n: usize| text[i..].char_indices().nth(n).map_or(text.len(), |(n, _)| i + n);
+    let least = if found.is_empty() { some(begin, 8).min(end) } else { end };
+    let small = text.to_ascii_lowercase();
+    let mut limits: Vec<_> = LIMITS.iter().flat_map(|w| small[line..begin].match_indices(w).map(|(i, w)| (line + i, line + i + w.len()))).map(|(a, b)| {
+        // All of "don't".
+        let a = if text[a..].starts_with(' ') { a + 1 } else { text[..a].rfind(|c: char| !c.is_ascii_alphabetic()).map_or(0, |i| i + text[i..].chars().next().map_or(1, char::len_utf8)) };
+        let most = parts.iter().map(|p| p.1).find(|e| *e >= b).unwrap_or(b);
+        (a, most, some(b, 4).min(most))
+    }).collect();
+    limits.sort();
     let mut starts: Vec<usize> = parts.iter().map(|p| p.0).filter(|a| *a <= begin).collect();
     // Not in the middle of a word.
     let last = starts.last().copied().unwrap_or(0);
     starts.extend(text[last..].char_indices().map(|(i, _)| last + i).filter(|i| (last + 1..=begin).contains(i) && !text[..*i].ends_with(word)));
-    (starts, end)
+    Near { starts, end, least, limits }
 }
 
 /// Names who they are in a way the card doesn't.
@@ -809,10 +829,14 @@ fn misnames(s: &str, card: &Card) -> bool {
 fn tells_them(s: &str, cards: &Card) -> bool {
     let on = cards.points.to_lowercase();
     !s.contains(['?', '？']) && clauses(s).iter().any(|c| {
-        if denies(c) || supposes(c) || has(c, &["的話", "有沒有", "是否", "是不是", "能不能", "會不會", "有無", "多大", "多少", "多久", "多重", "幾", "嗎", "什麼", "怎", "哪", "如何", "確認", "擔心", "想", "補", "換", "改成", "需", "須", "要求", "必", " whether ", " how ", " if ", " did you ", " have you ", " what ", " which ", " any ", " must ", " should "]) {
+        if denies(c) || depends(c) || has(c, &["有沒有", "是否", "是不是", "能不能", "會不會", "有無", "多大", "多少", "多久", "多重", "幾", "嗎", "什麼", "怎", "哪", "如何", " whether ", " how ", " did you ", " have you ", " what ", " which ", " any "]) {
             return false;
         }
         let you = has(c, &["你", "您", " you ", " you've "]);
+        // What the job asks for.
+        if !you && !c.contains('我') && has(c, &["需", "須", "要求", "必", " must ", " should "]) {
+            return false;
+        }
         // "帶過團隊的規模" is what it is about.
         let did = !c.contains('的') && has(c, &["帶過", "帶領過", "領導過", "管理過", "管過", "拿過", "得過", "獲得過", "當過", "擔任過", "待過"]) || has(c, &[" led ", " won ", " managed ", " supervised "]);
         let are = you && has(c, &["過", "你有", "你是", "你會", "擔任", " are ", " have ", " worked ", " were ", " was "]);
@@ -1117,7 +1141,7 @@ impl Reading {
                 if let Some((part, g)) = [(true, "W:"), (true, "W："), (false, "?"), (false, "？")].iter().find_map(|(p, tag)| Some((*p, line.strip_prefix(tag)?))) {
                     let g = unmarked(g);
                     let into = if part { &mut a.parts } else { &mut a.gap };
-                    if into.is_empty() && letters(&g) > 0 && (holds(&g, &known) || no_claims(&g)) && !tells_them(&g, &facts) && !clauses(&g).iter().any(|c| speaks(c) && !reminds(c) && !not_about_them(c, false, false)) {
+                    if into.is_empty() && letters(&g) > 0 && (holds(&g, &known) || no_claims(&g)) && !tells_them(&g, &facts) && !clauses(&g).iter().any(|c| speaks(c) && !depends(c) && !not_about_them(c, false, false)) {
                         *into = clip(&g, |_| true);
                     }
                 } else if a.points.len() < POINTS {
@@ -1125,10 +1149,13 @@ impl Reading {
                     let card = card_number(tag).filter(|n| *n < cards.len());
                     let mut point = Point { text: String::new(), source: String::new(), made: false, screen: tag == "畫面", idea: false, guess: false };
                     let text = said_aloud(&unmarked(text)).filter(|text| letters(text) > 0);
-                    let first = !point.screen && line.starts_with(['-', '•', '*', '[', '【', '［']) && !std::mem::replace(&mut self.begun, true);
+                    // "1. [1] …" is one too, and "**Q:** …" isn't.
+                    let bare = line.trim_start_matches(|c: char| c.is_ascii_digit() || "-•* .、)".contains(c));
+                    let said = bare.starts_with(['[', '【', '［']) || line.starts_with(['-', '•', '*']) && !["Q", "W", "?", "？"].iter().any(|w| bare.starts_with(w) && bare[w.len()..].trim_start_matches('*').starts_with([':', '：', ' ']));
+                    let first = !point.screen && said && !std::mem::replace(&mut self.begun, true);
                     match text.map(|text| (kind(&text, &known), text)) {
                         // Theirs to read, not an answer to say.
-                        Some((_, text)) if point.screen && self.screen && !tells_them(&text, &facts) && !clauses(&text).iter().any(|c| speaks(c) && !reminds(c)) => {
+                        Some((_, text)) if point.screen && self.screen && !tells_them(&text, &facts) && !clauses(&text).iter().any(|c| speaks(c)) => {
                             point.text = clip(&text, |_| true);
                             a.points.push(point);
                         }
@@ -1136,12 +1163,16 @@ impl Reading {
                         Some((_, text)) if let Some(n) = card.filter(|n| holds(&text, &cards[*n])) => {
                             point.text = clip(&text, |_| true);
                             point.source = cards[n].title.trim().into();
-                            // All of the card counts, not only what is shown of it.
-                            let on = format!("{}\n{}\n{}", cards[n].title, cards[n].keywords, cards[n].points).to_lowercase();
-                            let missing = clauses(&point.text).iter().any(|c| !denies(c) && feat(c, &on)) || !holds(&shares(&point.text), &Card { points: shares(&on), ..Card::default() });
+                            let (from, mut said) = (a.points.len(), quotes(&point.text, &cards[n]));
+                            // Its numbers may be anywhere on the card. An award or a
+                            // team is only borne out by what shows, where that is
+                            // about the same thing.
+                            let on = format!("{}\n{}\n{}", cards[n].title, cards[n].keywords, cards[n].points);
+                            let common = common(&point.text);
+                            let shown: String = said.iter().flat_map(|q| parts(q).into_iter().map(|(a, b)| &q[a..b])).filter(|p| !common(p).is_empty()).map(|p| p.to_lowercase() + "\n").collect();
+                            let missing = clauses(&point.text).iter().any(|c| !denies(c) && feat(c, &shown)) || !holds(&shares(&point.text), &Card { points: shares(&on), ..Card::default() });
                             // Marked as a guess too: that shows, whatever the window does with the quote.
                             point.guess = missing || misnames(&point.text, &cards[n]);
-                            let (from, mut said) = (a.points.len(), quotes(&point.text, &cards[n]));
                             let found = !said.is_empty();
                             if !found {
                                 said.push(beginning(&cards[n]));
@@ -1668,6 +1699,24 @@ mod tests {
         assert_eq!(from_card(on, "少了 35%").dropped, 1);
     }
 
+    /// Only what is under a sentence bears out an award, a result or a team;
+    /// its numbers may be anywhere on the card.
+    #[test]
+    fn what_they_led_or_won_is_held_against_the_words_shown() {
+        let answer = |line: &str| {
+            let mut r = Reading::default();
+            r.add(&format!("- [1] {line}\n"), &[Card { title: "行政助理".into(), keywords: "團隊合作".into(), points: "主管帶領下，我協助整理每週報表\n我也幫忙篩選履歷".into(), ..Card::default() }]);
+            r.answer
+        };
+        for line in ["我協助整理每週報表，拿過冠軍。", "我帶過團隊整理每週報表。", "我帶過團隊。", "我得過獎。", "I led a team."] {
+            let a = answer(line);
+            assert!(a.points[0].guess && a.quotes[0].missing, "{line}: {:?}", a.quotes);
+        }
+        assert!(!answer("我協助整理每週報表。").quotes[0].missing);
+        let a = from_card("帶 5 人小組重排動線\n拿過年度服務獎", "我帶過 5 人小組重排動線，也拿過年度服務獎");
+        assert!(!a.points[0].guess && !a.quotes[0].missing, "{:?}", a.quotes);
+    }
+
     #[test]
     fn what_a_card_says_is_not_cut_short() {
         for (on, line, want) in [
@@ -1696,10 +1745,10 @@ mod tests {
     }
 
     #[test]
-    fn a_line_never_begins_after_what_limits_it() {
+    fn what_limits_a_line_is_known() {
         for (said, text, limit) in [("我讓退貨率降到 3%", "不是我主導的專案，退貨率降到 3%", "不是"), ("我讓退貨率降到 3%", "每週開會／協助主管把退貨率降到 3%", "協助"), ("達成率 80%", "旺季的達成率還沒有達到 80%", "沒有")] {
-            let (starts, end) = near(said, text);
-            assert!(starts.iter().all(|s| *s <= text.find(limit).unwrap()) && text[..end].ends_with('%'), "{text}: {starts:?}");
+            let n = near(said, text);
+            assert!(n.limits.iter().any(|l| text[l.0..].starts_with(limit)) && text[..n.end].ends_with('%'), "{text}: {n:?}");
         }
     }
 
@@ -1733,13 +1782,13 @@ mod tests {
             r.add(&format!("Q: 你帶過大型團隊嗎\nW: {line}\n? {line}\n- [畫面] {line}\n"), &[card]);
             (!r.answer.parts.is_empty(), !r.answer.gap.is_empty(), !r.answer.points.is_empty())
         };
-        for line in ["你帶過大型團隊", "你拿過冠軍", "帶過 30 人團隊", "你當過店長", "你有護理師執照", "You led a team", "you won an award"] {
+        for line in ["你帶過大型團隊", "你拿過冠軍", "帶過 30 人團隊", "你當過店長", "你有護理師執照", "You led a team", "you won an award", "你曾帶過大型團隊可以補充", "可以補充你帶過大型團隊", "我帶過大型團隊可以補上", "你想必帶過大型團隊", "我帶過大型團隊，換成你的例子"] {
             assert_eq!(all(line, "整理倉庫"), (false, false, false), "{line}");
         }
         assert_eq!(all("你帶過 30 人團隊", "帶過 5 人團隊"), (false, false, false), "another number");
         assert_eq!(all("你帶過 5 人團隊", "帶過 5 人團隊"), (true, true, true));
         // Asked, or to be filled in.
-        for line in ["有沒有帶過團隊", "帶過多大的團隊", "是否拿過冠軍", "你帶過團隊嗎？", "團隊領導經驗", "如果你帶過團隊就補上", "沒帶過團隊的話換掉"] {
+        for line in ["有沒有帶過團隊", "帶過多大的團隊", "是否拿過冠軍", "你帶過團隊嗎？", "團隊領導經驗", "如果你帶過團隊就補上", "若你帶過團隊就補上", "你帶過團隊的話補上", "沒帶過團隊的話換掉"] {
             assert_eq!(all(line, "整理倉庫"), (true, true, true), "{line}");
         }
         for line in ["我沒做過的話換掉", "這段我沒做過的話換掉這句", "如果我沒做過就換掉", "Swap this if I haven't done it"] {
@@ -1752,6 +1801,12 @@ mod tests {
         let (bad, good) = ("- [2] 費用下降五成\n", "- [2] 費用下降四成\n");
         for (lines, want) in [(format!("{bad}{good}"), true), (format!("{good}{bad}"), false), (format!("{good}{good}"), false), (format!("{bad}{bad}"), true), (format!("- [畫面] 我帶過團隊\n{good}{bad}"), false), (format!("- [畫面] 我帶過團隊\n{bad}"), true)] {
             assert_eq!(read(&format!("Q: 怎麼省錢\n{lines}")).answer.opening, want, "{lines}");
+        }
+        // However it is written, and only a line of the answer.
+        assert!(read("1. [1] 知識庫 5 萬篇\n- [2] 費用下降四成").answer.opening);
+        for other in ["**Q:** 怎麼省錢", "* **W:** 做法", "以下是回答"] {
+            assert!(!read(&format!("{other}\n- [2] 費用下降四成\n{bad}")).answer.opening, "{other}");
+            assert!(read(&format!("{other}\n{bad}")).answer.opening, "{other}");
         }
         // At once, and only of its own question.
         let mut r = Reading::default();
@@ -2028,7 +2083,7 @@ mod tests {
         }
         for (i, p) in a.points.iter().enumerate() {
             let said: Vec<_> = a.quotes.iter().filter(|q| q.point == i).collect();
-            let from = if said.iter().any(|q| q.missing) { t("Your card doesn't say this. Say it if it is true").into() } else if p.guess { t("Only a guess. Say it if it is true").into() } else if said.iter().any(|q| !q.found) { t("Not found on your card. Compare them").into() } else if p.idea { t("Approach").into() } else if p.screen { t("On their screen").into() } else { t("From {}: {}").replacen("{}", &(i + 1).to_string(), 1).replacen("{}", &p.source, 1) };
+            let from = if said.iter().any(|q| q.missing) { t("Your card doesn't say this. Say it if it is true").into() } else if p.guess { t("Only a guess. Say it if it is true").into() } else if said.iter().any(|q| !q.found) { t("Not found on your card. Say it if it is true").into() } else if p.idea { t("Approach").into() } else if p.screen { t("On their screen").into() } else { t("From {}: {}").replacen("{}", &(i + 1).to_string(), 1).replacen("{}", &p.source, 1) };
             out.push(format!("{}. {}［{from}］", i + 1, p.text));
             out.extend(said.iter().map(|q| format!("   {}", t("Your card: {}").replace("{}", &q.text.replace('\n', "／")))));
         }

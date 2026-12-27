@@ -159,7 +159,7 @@ const ZH: &[(&str, &str)] = &[
     ("Only a guess. Say it if it is true", "推測，確認是真的才能說"),
     ("Your card doesn't say this. Say it if it is true", "原文沒有這一點，確認是真的才能說"),
     ("Your card: {}", "你的經歷卡：{}"),
-    ("Not found on your card. Compare them", "找不到對應的原文，請對照"),
+    ("Not found on your card. Say it if it is true", "找不到對應的原文，確認是真的才能說"),
     ("More", "展開"),
     ("Less", "收合"),
     ("On their screen", "畫面"),

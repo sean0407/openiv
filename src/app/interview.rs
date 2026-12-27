@@ -3104,7 +3104,7 @@ fn ai(ui: &mut Ui, c: &Shown) {
                 let color = if point.made { p.secondary } else { p.text };
                 let mut job = egui::text::LayoutJob::default();
                 let quotes: Vec<_> = a.quotes.iter().filter(|q| q.point == i).collect();
-                let mark = if quotes.iter().any(|q| q.missing) { "Your card doesn't say this. Say it if it is true" } else if point.guess { "Only a guess. Say it if it is true" } else if quotes.iter().any(|q| !q.found) { "Not found on your card. Compare them" } else { "" };
+                let mark = if quotes.iter().any(|q| q.missing) { "Your card doesn't say this. Say it if it is true" } else if point.guess { "Only a guess. Say it if it is true" } else if quotes.iter().any(|q| !q.found) { "Not found on your card. Say it if it is true" } else { "" };
                 let kind = if point.idea { "Approach" } else if point.screen { "On their screen" } else { "" };
                 let line = |font_id, color, height| egui::TextFormat { font_id, color, line_height: Some(height), ..Default::default() };
                 if !mark.is_empty() {
@@ -3164,12 +3164,38 @@ fn marked(ui: &mut Ui, text: &str) {
     ui.add_space(2.0);
 }
 
+/// What shows of `line` where only `room` is wide: what matters in it, and what
+/// limits that, with "…" for what is left out. None if there is no room for
+/// both. `x` is where a character begins.
+fn shortened(line: &str, n: &crate::interview::coach::Near, x: impl Fn(usize) -> f32, dots: f32, room: f32) -> Option<String> {
+    let lead = |from: usize| if from > 0 { dots } else { 0.0 };
+    // As far as there is room, and not in the middle of a word.
+    let up_to = |from: usize, most: usize, room: f32| {
+        let word = |c: char| c.is_ascii_alphanumeric();
+        line.char_indices().map(|(i, _)| i).chain([line.len()]).filter(|i| (from..=most).contains(i) && !(line[..*i].ends_with(word) && line[*i..].starts_with(word))).take_while(|i| x(*i) - x(from) <= room).last().unwrap_or(from)
+    };
+    let write = |from: usize, to: usize| format!("{}{}{}", if from > 0 { "…" } else { "" }, &line[from..to], if to < line.len() { "…" } else { "" });
+    // All in one piece.
+    for end in [n.end, n.least] {
+        let fits = |s: &&usize| n.limits.iter().all(|l| **s <= l.0) && lead(**s) + x(end) - x(**s) <= room;
+        if let Some(from) = n.starts.iter().find(fits) {
+            return Some(write(*from, up_to(*from, line.len(), room - lead(*from))));
+        }
+    }
+    // Or in two.
+    let (a, most, least) = *n.limits.first()?;
+    let fits = |s: &&usize| **s > least && n.limits.iter().all(|l| l.0 < least || l.0 >= **s) && lead(a) + x(least) - x(a) + dots + x(n.least) - x(**s) <= room;
+    let from = *n.starts.iter().find(fits)?;
+    let left = room - lead(a) - dots - (x(n.least) - x(from));
+    let b = up_to(a, most.min(from), left).max(least);
+    let rest = write(from, up_to(from, line.len(), left - (x(b) - x(a)) + x(n.least) - x(from)));
+    Some(format!("{}{}{}", if a > 0 { "…" } else { "" }, &line[a..b], if b == from { &rest['…'.len_utf8()..] } else { &rest }))
+}
+
 /// What their card says, to hold the sentence `said` against: one line of it,
 /// from where the sentence is from, and the rest with a click or a key.
 fn card_says(ui: &mut Ui, of: (&str, usize), said: &str, text: &str) {
     let id = egui::Id::new(("card says", of, text));
-    // REC_INTERVIEW_OPEN: opened, for pictures of it.
-    let open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or_else(|| std::env::var_os("REC_INTERVIEW_OPEN").is_some());
     let line = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join("／");
     // Quieter than the sentence, and still easy to read.
     let color = theme::pal(ui).text.lerp_to_gamma(ui.visuals().panel_fill, 0.25);
@@ -3184,22 +3210,26 @@ fn card_says(ui: &mut Ui, of: (&str, usize), said: &str, text: &str) {
     let mut job = egui::text::LayoutJob::default();
     let plain = egui::TextFormat { font_id: font.clone(), color, ..Default::default() };
     let sign = egui::TextFormat { font_id: theme::semibold(SECONDARY + 1.0), color: theme::pal(ui).text, ..Default::default() };
+    let wide = |s: &str, font: egui::FontId| ui.painter().layout_no_wrap(s.into(), font, color).size().x;
+    let before = whole.find(&line).unwrap_or(0);
+    // Where the character at this byte of `line` begins.
+    let x = |at: usize| g.pos_from_cursor(egui::text::CCursor::new(whole[..before + at].chars().count())).min.x;
+    let dots = wide("…", font.clone());
+    let room = room - x(0) - dots - wide(&format!("  {}", t("More")), sign.font_id.clone());
+    let short = shortened(&line, &crate::interview::coach::near(said, &line), x, dots, room);
+    // Open from the start if what matters has no room in a line.
+    // REC_INTERVIEW_OPEN: opened, for pictures of it.
+    let open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or_else(|| short.is_none() || std::env::var_os("REC_INTERVIEW_OPEN").is_some());
     if open {
         job.append(&whole, 0.0, plain);
         job.append(&format!("  {}", t("Less")), 0.0, sign);
     } else {
-        let wide = |s: &str, font: egui::FontId| ui.painter().layout_no_wrap(s.into(), font, color).size().x;
-        let before = whole.find(&line).unwrap_or(0);
-        // Where the character at this byte of `line` begins.
-        let x = |at: usize| g.pos_from_cursor(egui::text::CCursor::new(whole[..before + at].chars().count())).min.x;
-        let dots = wide("…", font.clone());
-        let room = room - x(0) - dots - wide(&format!("  {}", t("More")), sign.font_id.clone());
-        let (starts, end) = crate::interview::coach::near(said, &line);
-        let lead = |from: usize| if from > 0 { dots } else { 0.0 };
-        let from = starts.iter().copied().find(|s| lead(*s) + x(end) - x(*s) <= room).or(starts.last().copied()).unwrap_or(0);
-        let to = line.char_indices().map(|(i, _)| i).chain([line.len()]).rfind(|i| *i <= from || lead(from) + x(*i) - x(from) <= room).unwrap_or(line.len());
-        let shown = format!("{}{}{}", if from > 0 { "…" } else { "" }, &line[from..to], if to < line.len() { "…" } else { "" });
-        job.append(&tf("Your card: {}", &[&shown]), 0.0, plain);
+        // Closed by hand: how it begins.
+        let short = short.unwrap_or_else(|| {
+            let to = line.char_indices().map(|(i, _)| i).take_while(|i| x(*i) - x(0) <= room).last().unwrap_or(0);
+            format!("{}…", &line[..to])
+        });
+        job.append(&tf("Your card: {}", &[&short]), 0.0, plain);
         job.append(&format!("  {}", t("More")), 0.0, sign);
     }
     let label = Label::new(job).sense(Sense::click());
@@ -3883,6 +3913,7 @@ mod tests {
     const ON_CARD: &str = "我把一年一次的大盤點改成每週盤一區，每區排固定的兩個人\n帳料不符從 4% 降到 1.2%，之後三季都沒有再超過 1.5%";
     const NOT_THERE: &str = "原文沒有這一點，確認是真的才能說";
     const GUESS: &str = "推測，確認是真的才能說";
+    const NOT_FOUND: &str = "找不到對應的原文，確認是真的才能說";
 
     /// One of each, the first `n`.
     fn mixed(n: usize) -> Shown {
@@ -4066,7 +4097,7 @@ mod tests {
 
     #[test]
     fn a_sentence_that_isnt_found_says_so_and_both_places_show() {
-        let not_found = "找不到對應的原文，請對照";
+        let not_found = NOT_FOUND;
         let mark = |missing, guess, found, idea| {
             let mut c = mixed(1);
             let a = c.answer.as_mut().unwrap();
@@ -4106,6 +4137,43 @@ mod tests {
             seen.push(nodes.iter().filter(|(_, n)| n.role() == egui::accesskit::Role::Button).map(|(_, n)| (n.is_expanded(), n.label().is_some_and(|l| l.starts_with("你的經歷卡")))).collect::<Vec<_>>());
         }
         assert_eq!((&seen[2], &seen[7]), (&vec![(Some(false), true)], &vec![(Some(true), true)]), "{seen:?}");
+    }
+
+    /// Neither what limits it nor its numbers may be what is hidden.
+    #[test]
+    fn a_closed_line_shows_what_limits_it_and_the_numbers() {
+        let help = "協助主管整理每週的盤點報表，並且跟各部門逐一確認每一筆差異的原因之後，帳料不符降到 1.2%";
+        let north = "只有北區的配送由我和兩家貨運公司重新談合約並合併一週兩趟的路線之後每月運費降到 85 萬元";
+        for width in [360.0, 460.0] {
+            for (said, on, limit, number) in [("我整理盤點報表，帳料不符降到 1.2%。", help, "協助主管", "1.2%"), ("我重新談合約，運費降到 85 萬元。", north, "只有北區", "85 萬元")] {
+                let mut c = mixed(1);
+                let a = c.answer.as_mut().unwrap();
+                (a.points[0].text, a.quotes[0].text) = (said.into(), on.into());
+                let (line, rows) = card_lines(width, &c, 3, |_, _| vec![]).pop().unwrap();
+                assert!(rows == 1 && line.ends_with("展開"), "{width}: {line}");
+                let text = line.trim_start_matches("你的經歷卡：").trim_end_matches("展開").trim_end();
+                let pieces: Vec<_> = text.split('…').filter(|p| !p.is_empty()).collect();
+                assert!(pieces.len() == 2 && pieces[0].contains(limit) && pieces[1].contains(number) && pieces.iter().all(|p| on.contains(p)), "{width}: {line}");
+            }
+            // More than a line has room for: all of it.
+            let on = "協助主管整理每週的盤點報表，並且跟各部門逐一確認，不是我決定做法，也沒有動到倉庫的位置和人力，帳料不符從 4% 降到 1.2%";
+            let mut c = mixed(1);
+            c.answer.as_mut().unwrap().quotes[0].text = on.into();
+            let (line, rows) = card_lines(width, &c, 3, |_, _| vec![]).pop().unwrap();
+            assert!(rows > 1 && line == format!("你的經歷卡：{on}  收合"), "{width}: {line}");
+        }
+    }
+
+    #[test]
+    fn the_longest_mark_stays_in_the_window() {
+        let mut c = mixed(1);
+        let a = c.answer.as_mut().unwrap();
+        (a.quotes[0].found, a.question) = (false, LONG_QUESTION.into());
+        for size in [vec2(360.0, 420.0), vec2(360.0, 680.0)] {
+            let all = listening(size, c.clone());
+            let (r, g, clip) = all.iter().find(|(_, g, _)| g.text() == NOT_FOUND).unwrap();
+            assert!(g.rows.len() == 1 && r.right() <= size.x - 16.0 - 6.0 && clip.contains_rect(r.expand(4.0)), "{r:?} in {clip:?}");
+        }
     }
 
     #[test]
