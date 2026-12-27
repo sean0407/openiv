@@ -3103,8 +3103,8 @@ fn ai(ui: &mut Ui, c: &Shown) {
             step(ui, i + 1, point.made, |ui| {
                 let color = if point.made { p.secondary } else { p.text };
                 let mut job = egui::text::LayoutJob::default();
-                let quote = a.quotes.iter().find(|q| q.point == i);
-                let mark = if quote.is_some_and(|q| q.missing) { "Your card doesn't say this. Say it if it is true" } else if point.guess { "Only a guess. Say it if it is true" } else { "" };
+                let quotes: Vec<_> = a.quotes.iter().filter(|q| q.point == i).collect();
+                let mark = if quotes.iter().any(|q| q.missing) { "Your card doesn't say this. Say it if it is true" } else if point.guess { "Only a guess. Say it if it is true" } else if quotes.iter().any(|q| !q.found) { "Not found on your card. Compare them" } else { "" };
                 let kind = if point.idea { "Approach" } else if point.screen { "On their screen" } else { "" };
                 let line = |font_id, color, height| egui::TextFormat { font_id, color, line_height: Some(height), ..Default::default() };
                 if !mark.is_empty() {
@@ -3115,7 +3115,7 @@ fn ai(ui: &mut Ui, c: &Shown) {
                 }
                 job.append(&point.text, 0.0, line(egui::FontId::proportional(17.0), color, 25.0));
                 ui.add(Label::new(job).wrap());
-                if let Some(q) = quote {
+                for q in quotes {
                     card_says(ui, (&a.question, i), &point.text, &q.text);
                 }
             });
@@ -3204,6 +3204,9 @@ fn card_says(ui: &mut Ui, of: (&str, usize), said: &str, text: &str) {
     }
     let label = Label::new(job).sense(Sense::click());
     let r = ui.add(if open { label.wrap() } else { label.extend() }).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let about = r.id;
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &whole));
+    ui.ctx().accesskit_node_builder(about, |n| n.set_expanded(open));
     if r.has_focus() {
         ui.painter().rect_stroke(r.rect.expand2(vec2(3.0, 1.0)), CornerRadius::same(3), egui::Stroke::new(1.5, theme::accent()), egui::StrokeKind::Outside);
     }
@@ -3886,7 +3889,7 @@ mod tests {
         use crate::interview::coach::{Point, Quote};
         let point = |text: &str, source: &str, idea, guess| Point { text: text.into(), source: source.into(), made: false, screen: false, idea, guess };
         let mut points = vec![point(FROM_CARD, "盤點改成分區", false, false), point("我做這件事時，人力也少了一半。", "盤點改成分區", false, true), point("我會先看最近三個月的帳，再決定從哪一區開始。", "", true, false), point("冷藏倉我還沒有做過。", "", false, true)];
-        let mut quotes = vec![Quote { point: 0, card: 1, text: ON_CARD.into(), missing: false }, Quote { point: 1, card: 1, text: "每區排固定的兩個人".into(), missing: true }];
+        let mut quotes = vec![Quote { point: 0, card: 1, text: ON_CARD.into(), missing: false, found: true }, Quote { point: 1, card: 1, text: "每區排固定的兩個人".into(), missing: true, found: true }];
         points.truncate(n);
         quotes.retain(|q| q.point < n);
         Shown { ai: Ai::Ready, answer: Some(Answer { question: "你怎麼處理庫存誤差？".into(), points, quotes, ..Answer::default() }), ..Shown::default() }
@@ -4040,6 +4043,69 @@ mod tests {
             let line = shown(width, "帳差降到 1.2%。", "帳差降到 1.2%，之後三季都沒有再超過 1.5%，每週五把差異最大的十個品項貼在倉庫入口");
             assert!(line.starts_with("你的經歷卡：帳差降到 1.2%") && line.ends_with("展開"), "{line}");
         }
+    }
+
+    /// What can be read while it is closed, however many words another part has
+    /// in common, or a "一" that counts something else.
+    #[test]
+    fn a_closed_line_shows_the_numbers_that_matter() {
+        for (said, on, seen) in [
+            ("我把一年一次的大盤點改成每週盤一區、每區固定兩個人，帳料不符從 4% 降到 1.2%，之後三季都沒有再超過 1.5%。", ON_CARD, "4% 降到 1.2%"),
+            ("我重新和兩家貨運公司談一次合約、合併一週兩趟的配送路線，運費從 120 萬元降到 85 萬元。", "重新和兩家貨運公司談一次合約，合併一週兩趟的配送路線\n每月運費從 120 萬元降到 85 萬元，第一名的客戶也續約一年", "120 萬元降到 85 萬元"),
+            ("我帶一個兩人小組重做新品上架的檢查表，上架時間從 14 天縮到 3 天。", "帶一個兩人小組重做新品上架的檢查表，每一個品項都有一張\n上架時間從 14 天縮到 3 天，一年省下兩次加班", "14 天縮到 3 天"),
+        ] {
+            for width in [360.0, 460.0] {
+                let mut c = mixed(1);
+                let a = c.answer.as_mut().unwrap();
+                (a.points[0].text, a.quotes[0].text) = (said.into(), on.into());
+                let (line, rows) = card_lines(width, &c, 3, |_, _| vec![]).pop().unwrap();
+                assert!(rows == 1 && line.contains(seen) && line.ends_with("展開"), "{width}: {line}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_sentence_that_isnt_found_says_so_and_both_places_show() {
+        let not_found = "找不到對應的原文，請對照";
+        let mark = |missing, guess, found, idea| {
+            let mut c = mixed(1);
+            let a = c.answer.as_mut().unwrap();
+            (a.points[0].guess, a.points[0].idea, a.quotes[0].missing, a.quotes[0].found) = (guess, idea, missing, found);
+            let all = written(360.0, false, &c);
+            let marks: Vec<_> = all.iter().map(|(_, g)| g.text().to_string()).filter(|t| [NOT_THERE, GUESS, not_found].contains(&t.as_str())).collect();
+            assert!(marks.len() <= 1 && (marks.is_empty() || !all.iter().any(|(_, g)| g.text().starts_with("思路"))));
+            marks.concat()
+        };
+        assert_eq!([mark(true, true, false, true), mark(false, true, false, true), mark(false, false, false, true), mark(false, false, true, false)], [NOT_THERE, GUESS, not_found, ""]);
+        let mut c = mixed(1);
+        let a = c.answer.as_mut().unwrap();
+        a.quotes.push(crate::interview::coach::Quote { text: "客訴件數降到 5 件".into(), ..a.quotes[0].clone() });
+        let all = written(360.0, false, &c);
+        let lines: Vec<_> = all.iter().filter(|(_, g)| g.text().starts_with("你的經歷卡：")).collect();
+        assert!(lines.len() == 2 && lines[1].0.top() > lines[0].0.bottom() && lines[1].1.text().ends_with("5 件"));
+    }
+
+    #[test]
+    fn the_sign_to_open_is_a_button_that_says_whether_it_is_open() {
+        crate::i18n::CHINESE_HERE.set(true);
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        ctx.enable_accesskit();
+        let key = |pressed| egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
+        let tab = |pressed| egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
+        let mut seen = vec![];
+        for n in 0..8 {
+            let events = match n {
+                3 => vec![tab(true), tab(false)],
+                5 => vec![key(true), key(false)],
+                _ => vec![],
+            };
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(360.0, 3000.0))), time: Some(n as f64 * 0.3), events, focused: true, ..Default::default() };
+            let out = ctx.run_ui(input, |ui| ai(ui, &mixed(1)));
+            let nodes = out.platform_output.accesskit_update.unwrap().nodes;
+            seen.push(nodes.iter().filter(|(_, n)| n.role() == egui::accesskit::Role::Button).map(|(_, n)| (n.is_expanded(), n.label().is_some_and(|l| l.starts_with("你的經歷卡")))).collect::<Vec<_>>());
+        }
+        assert_eq!((&seen[2], &seen[7]), (&vec![(Some(false), true)], &vec![(Some(true), true)]), "{seen:?}");
     }
 
     #[test]
