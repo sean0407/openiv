@@ -18,6 +18,7 @@ pub mod past;
 pub mod practice;
 pub mod prefs;
 pub mod review;
+pub mod score;
 pub mod secrets;
 pub mod terms;
 pub mod vet;
