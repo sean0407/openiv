@@ -17,6 +17,9 @@ pub struct Card {
     /// What an import found missing: a reminder for the person, never sent.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub missing: Vec<String>,
+    /// The AI memory it was made from, which may be wrong: a reminder too.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub from: String,
 }
 
 /// Points shown of a card: more can't be read while talking.
@@ -286,6 +289,16 @@ mod tests {
         assert!(!made("我們門市的同事都很努力，每天都要回報", long));
         assert!(!made("I think the way to start is from the top", "I reduced the error rate from 12 percent to 3"), "only small words");
         assert!(!made("", "做") && !made("做", "做"), "too little to tell");
+    }
+
+    #[test]
+    fn cards_from_before_are_still_read() {
+        let old = r#"[{"title":"甲","keywords":"乙","points":"丙"},{"title":"丁","missing":["戊"]}]"#;
+        let c: Vec<Card> = serde_json::from_str(old).unwrap();
+        assert!(c.len() == 2 && c.iter().all(|c| c.from.is_empty()));
+        assert!(!serde_json::to_string(&c).unwrap().contains("from"), "nor do others get it");
+        let one = Card { from: "Codex · a.md".into(), ..c[0].clone() };
+        assert_eq!(serde_json::from_str::<Card>(&serde_json::to_string(&one).unwrap()).unwrap(), one);
     }
 
     #[test]

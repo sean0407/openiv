@@ -2,7 +2,8 @@
 //! at. REC_GUI_SHOT=DIR draws every open window into DIR/NAME.ppm after
 //! REC_GUI_SHOT_AT seconds (4), REC_GUI_SHOT_HEIGHT points tall if set, so a
 //! long sidebar fits, at REC_GUI_SHOT_SCALE pixels a point (2; 1 for a display
-//! that isn't Retina). It works while the screen is locked.
+//! that isn't Retina), and as in dark mode with REC_GUI_SHOT_DARK. It works
+//! while the screen is locked.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -47,6 +48,9 @@ impl Shot {
         for _ in 0..4 {
             let mut input = win.egui.take_egui_input(&win.window);
             input.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, h)));
+            if std::env::var_os("REC_GUI_SHOT_DARK").is_some() {
+                input.system_theme = Some(egui::Theme::Dark);
+            }
             if let Some(v) = input.viewports.get_mut(&egui::ViewportId::ROOT) {
                 v.native_pixels_per_point = Some(ppp);
             }

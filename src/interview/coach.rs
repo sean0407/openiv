@@ -111,6 +111,12 @@ pub fn stand_in() -> Option<Result<String>> {
     Some(local(url))
 }
 
+/// Whether there is a key. The stand-in brings its own, and a test has none:
+/// neither asks the keychain.
+pub fn has_key() -> bool {
+    stand_in().is_some() || !cfg!(test) && KEY.exists()
+}
+
 fn local(url: String) -> Result<String> {
     anyhow::ensure!(url.starts_with("http://127.0.0.1:"), "REC_CLAUDE_URL must begin with http://127.0.0.1:");
     Ok(url)
@@ -125,6 +131,10 @@ impl Setup {
                 Ok(url) => Setup { url, book, key: Box::new(|| Ok(Some("test".into()))) },
                 Err(e) => Setup { url: String::new(), book, key: Box::new(|| Err(e)) },
             };
+        }
+        // A test never reads the person's key, asks Claude or costs anything.
+        if cfg!(test) {
+            return Setup { url: "http://127.0.0.1:9/".into(), book: std::env::temp_dir().join("openiv-claude-test.json"), key: Box::new(|| Ok(None)) };
         }
         Setup { url: "https://api.anthropic.com/v1/messages".into(), book: Book::path(), key: Box::new(|| KEY.read()) }
     }

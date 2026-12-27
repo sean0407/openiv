@@ -13,16 +13,18 @@ fn main() {
     );
     // The transcriber is Swift (see its first lines). scripts/build-app.sh
     // finds it next to the program.
-    let source = root.join("helper/transcriber.swift");
-    println!("cargo:rerun-if-changed={}", source.display());
+    let sources = ["helper/transcriber.swift", "helper/voice.swift"].map(|s| root.join(s));
+    for s in &sources {
+        println!("cargo:rerun-if-changed={}", s.display());
+    }
     let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("openiv-transcriber");
     let ok = Command::new("xcrun")
         .args(["swiftc", "-O", "-parse-as-library", "-target", "arm64-apple-macosx26.0", "-o"])
         .arg(&out)
-        .arg(&source)
+        .args(&sources)
         .status()
         .expect("swiftc, from the Xcode Command Line Tools");
-    assert!(ok.success(), "helper/transcriber.swift doesn't compile");
+    assert!(ok.success(), "the programs in helper/ don't compile");
     println!("cargo:rustc-env=OPENIV_TRANSCRIBER={}", out.display());
     // OUT_DIR is somewhere in target/PROFILE/build.
     let build = out.ancestors().find(|p| p.file_name().is_some_and(|n| n == "build")).expect("a build folder");
