@@ -1812,7 +1812,7 @@ fn only_you(ui: &mut Ui, st: &mut State) -> bool {
         match st.yours.offer(ask) {
             Offer::Choices(all) => {
                 for (i, c) in all.iter().enumerate() {
-                    choose(ui, Pick::Choice(i), c.text(), "", &c.from);
+                    choose(ui, Pick::Choice(i), c.text(), "", &c.places[0].from);
                 }
             }
             Offer::Directions(all) => {
@@ -5160,8 +5160,6 @@ mod tests {
             ("- 帶過海外團隊\n# 以上是同事的經歷", "以上是同事的經歷"),
             ("- 帶過海外團隊\n- 一\n- 二\n- 三\n- 以上是同事小王的經歷", "以上是同事小王的經歷"),
             ("以下是同事小王做的。\n- 一\n- 二\n- 三\n- 帶過海外團隊", "以下是同事小王做的"),
-            // Somewhere else once more.
-            ("# 做過的事\n- 帶過海外團隊\n# 還沒做過的事\n- 帶過海外團隊", "資料裡出現 2 次"),
         ] {
             let mut st = chosen(&s, text);
             let shown = drawn(360.0, |ui| page(ui, &mut st));
@@ -5172,6 +5170,106 @@ mod tests {
             }
             clean_up(st);
         }
+    }
+
+    /// Said twice, and the other place, in another text, says whose it is: that
+    /// there is one can be seen before anything is saved, and each can be
+    /// looked at, with where it is from.
+    #[test]
+    fn every_place_of_a_choice_can_be_looked_at() {
+        let s = Stand::new(&["- [1] 帶過海外團隊"]);
+        let mut st = asked(&s);
+        let far = (0..200).map(|n| format!("第{n}行的別的事\n")).collect::<String>();
+        st.yours.approve(&[("Claude Code · a.md".into(), "帶過海外團隊".into()), ("Codex · b.md".into(), format!("# 小王的經歷\n{far}這不是我做的：\n- 帶過海外團隊\n{far}")), ("Codex · c.md".into(), "還沒做過。帶過海外團隊。".into())]);
+        assert!(st.yours.make(Arc::new(|| {})));
+        answered(&mut st);
+        st.yours.pick(Ask::Leaving, Pick::Choice(0));
+        let cards = st.cards.clone();
+        let ctx = window(false);
+        let look = |st: &mut State, on: &str, size: egui::Vec2| {
+            let mut screen = |events| screen_in(&ctx, size, false, events, |ui| body(ui, "places", |ui| page(ui, st)));
+            let seen = screen(vec![]);
+            if on.is_empty() {
+                return seen;
+            }
+            let pos = seen.iter().find(|s| s.text.text() == on).unwrap_or_else(|| panic!("no {on}")).rect.center();
+            let button = |pressed| vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }];
+            screen([vec![vec![egui::Event::PointerMoved(pos)], button(true), button(false)], vec![vec![]; 6]].concat())
+        };
+        // In sight: not what is scrolled away.
+        let says = |seen: &[OnScreen], what: &str| looks(seen, what).iter().any(|l| l.2.contains(l.1.center()));
+        let size = vec2(360.0, 3000.0);
+        let seen = look(&mut st, "", size);
+        assert!(says(&seen, "資料裡出現 3 次") && says(&seen, SEE_ALL) && says(&seen, YES) && !says(&seen, "這不是我做的"));
+        for (on, place, from, turns, not) in [
+            (SEE_ALL, "第 1 處，共 3 處", "來源：Claude Code · a.md", "帶過海外團隊", "這不是我做的"),
+            ("下一處", "第 2 處，共 3 處", "來源：Codex · b.md", "這不是我做的", "還沒做過"),
+            ("下一處", "第 3 處，共 3 處", "來源：Codex · c.md", "還沒做過", "這不是我做的"),
+            ("下一處", "第 3 處，共 3 處", "來源：Codex · c.md", "還沒做過", "這不是我做的"),
+            ("上一處", "第 2 處，共 3 處", "來源：Codex · b.md", "小王的經歷", "還沒做過"),
+            ("上一處", "第 1 處，共 3 處", "來源：Claude Code · a.md", "帶過海外團隊", "小王的經歷"),
+        ] {
+            let seen = look(&mut st, on, size);
+            assert!([place, from, turns, YES].iter().all(|w| says(&seen, w)) && !says(&seen, not), "{on}, {place}: {:?}", seen.iter().map(|s| s.text.text().chars().take(40).collect::<String>()).collect::<Vec<_>>());
+            // On the card, in what is open and in the field.
+            let marked: Vec<_> = looks(&seen, "帶過海外團隊").into_iter().filter(|l| l.2.contains(l.1.center())).collect();
+            assert!(marked.len() == 3 && marked[0].0 == marked[1].0, "{place}: marked and in sight: {marked:?}");
+        }
+        assert!(st.cards == cards && st.yours.picked(Ask::Leaving) == Some(Pick::Choice(0)), "only looked at");
+        clean_up(st);
+    }
+
+    /// The smallest window and the longest lines: the page scrolls, all of what
+    /// is around a choice goes by, and the button that saves comes after it.
+    #[test]
+    fn the_page_scrolls_past_what_is_around_a_choice_to_the_button() {
+        let s = Stand::new(&["- [1] 帶過海外團隊\n- [1] 開過新店"]);
+        let long = |name: &str| format!("{name}開頭{}{name}結尾", "很長的一行，說的是同事去年做的事，".repeat(60));
+        let mut st = chosen(&s, &format!("{}\n帶過海外團隊\n{}\n{}\n{}\n{}\n開過新店\n{}", long("甲"), long("乙"), long("丙"), long("丁"), long("戊"), long("己")));
+        st.yours.pick(Ask::Leaving, Pick::Choice(1));
+        for width in [360.0, 460.0] {
+            // All of it at once: in its order, and not in a field of its own.
+            let seen = screen(vec2(width, 30_000.0), false, vec![], |ui| body(ui, "all", |ui| page(ui, &mut st)));
+            let find = |what: &str| looks(&seen, what);
+            let yes = find(YES)[0].1.center().y;
+            let words = find(LOOK)[0].1.center().y;
+            for name in ["甲", "乙", "丙", "丁", "戊", "己"] {
+                for end in ["開頭", "結尾"] {
+                    let all = find(&format!("{name}{end}"));
+                    assert!(!all.is_empty() && all.iter().all(|a| a.2.contains(a.1.center()) && a.1.bottom() < yes.min(words)), "{width}: {name}{end} is left out, hidden, or below the button: {all:?}");
+                }
+            }
+            // By the wheel, from the top to the button, which then works.
+            let ctx = window(false);
+            let size = vec2(width, 420.0);
+            let inside = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+            let look = |st: &mut State, events| screen_in(&ctx, size, false, events, |ui| body(ui, "small", |ui| page(ui, st)));
+            let mut gone_by = HashSet::new();
+            let mut at = None;
+            for _ in 0..400 {
+                let wheel = vec![egui::Event::PointerMoved(egui::pos2(width / 2.0, 210.0)), egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, -120.0), phase: egui::TouchPhase::Move, modifiers: Default::default() }];
+                let seen = look(&mut st, vec![wheel, vec![], vec![], vec![]]);
+                for name in ["甲", "乙", "丙", "丁", "戊", "己"] {
+                    if looks(&seen, &format!("{name}結尾")).iter().any(|l| l.2.intersect(inside).contains(l.1.center())) {
+                        gone_by.insert(name);
+                    }
+                }
+                at = seen.iter().find(|s| s.text.text() == YES && s.clip.intersect(inside).contains_rect(s.rect)).map(|s| s.rect.center());
+                if at.is_some() {
+                    break;
+                }
+            }
+            let pos = at.unwrap_or_else(|| panic!("{width}: the button can't be scrolled to"));
+            assert_eq!(gone_by.len(), 6, "{width}: they went by before it: {gone_by:?}");
+            let button = |pressed| vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }];
+            let before = st.cards.len();
+            look(&mut st, vec![vec![egui::Event::PointerMoved(pos)], button(true), button(false)]);
+            assert!(st.cards.len() == before + 1 && st.cards[before].points == "開過新店", "{width}: {:?}", st.cards);
+            st.cards.truncate(before);
+            st.yours.remove(Ask::Leaving, &mut st.cards);
+            st.yours.pick(Ask::Leaving, Pick::Choice(1));
+        }
+        clean_up(st);
     }
 
     #[test]
@@ -5256,7 +5354,7 @@ mod tests {
             // The third is the field.
             let marked: Vec<_> = looks(&seen, "帶過海外團隊").into_iter().filter(|m| m.2.contains(m.1.center())).collect();
             assert_eq!(marked.len(), 3, "{width}, out of sight: {marked:?}");
-            assert!(place(&seen, YES).center().y < yes.center().y + 400.0, "{width}: {:?}", place(&seen, YES));
+            assert!(place(&seen, YES).center().y < yes.center().y + 800.0, "{width}: {:?}", place(&seen, YES));
             let seen = opened(&[SEE_ALL, CLOSE]).0;
             assert!(seen.iter().any(|s| s.text.text() == SEE_ALL) && looks(&seen, "帶過海外團隊").len() == 2, "{width}: closed again");
             assert_eq!(opened(&[SEE_ALL, YES]).1, "帶過海外團隊", "{width}: only that is saved");
