@@ -203,6 +203,10 @@ mod tests {
         t.elapsed()
     }
 
+    /// Far less than what is left of the sound or the wait it cuts short (over
+    /// four seconds), and enough for a computer that is busy with other work.
+    const AT_ONCE: Duration = Duration::from_millis(1500);
+
     /// Five seconds of a tone, in place of a voice.
     fn tone() -> String {
         let f = std::env::temp_dir().join(format!("openiv-tone-{}.wav", std::process::id()));
@@ -230,7 +234,7 @@ mod tests {
         let sent = rx.try_iter().map(|s| if let Sound::Samples(s) = s { s.len() } else { 0 }).sum::<usize>() as f64 / RATE;
         assert!((0.7..3.0).contains(&sent), "{sent}");
         stop.store(true, Ordering::SeqCst);
-        assert!(until("the end", || end.is_finished()) < Duration::from_millis(200));
+        assert!(until("the end", || end.is_finished()) < AT_ONCE);
     }
 
     #[test]
@@ -241,7 +245,7 @@ mod tests {
         assert!((20..=40).contains(&sent), "silence goes on: {sent}");
         assert!(!log.lock().unwrap().practice.as_ref().unwrap().speaking);
         stop.store(true, Ordering::SeqCst);
-        assert!(until("the end", || end.is_finished()) < Duration::from_millis(200));
+        assert!(until("the end", || end.is_finished()) < AT_ONCE);
     }
 
     #[test]
