@@ -42,15 +42,18 @@ fn small(ui: &mut Ui, s: impl Into<String>) {
     text(ui, s, SECONDARY + 1.0, theme::pal(ui).secondary);
 }
 
-/// Returns whether they want it to try again, which costs up to `_more`.
-pub(super) fn show(ui: &mut Ui, state: &State, cost: Option<f64>, _more: f64) -> bool {
+/// Returns whether they want it to try again, which costs up to `more`.
+pub(super) fn show(ui: &mut Ui, state: &State, cost: Option<f64>, more: f64) -> bool {
     let mut again = false;
     if *state != State::Idle {
         label(ui, "Score");
     }
     match state {
         State::Idle => return false,
-        State::Working => text(ui, t("Scoring your answers…"), SECONDARY + 1.0, theme::accent()),
+        State::Working => {
+            text(ui, t("Scoring your answers…"), SECONDARY + 1.0, theme::accent());
+            small(ui, t("If you leave now you won't see the score, and it may still cost something."));
+        }
         State::Done(s) => done(ui, s),
         State::Failed(why) => {
             let why = match why {
@@ -62,6 +65,7 @@ pub(super) fn show(ui: &mut Ui, state: &State, cost: Option<f64>, _more: f64) ->
             };
             text(ui, why, SECONDARY + 1.0, ORANGE);
             again = ui.button(t("Try Again")).clicked();
+            small(ui, tf("Another try costs at most US${}.", &[&format!("{:.2}", more + 0.005)]));
         }
     }
     // One that failed may have cost something too.
@@ -75,16 +79,19 @@ pub(super) fn show(ui: &mut Ui, state: &State, cost: Option<f64>, _more: f64) ->
 }
 
 fn done(ui: &mut Ui, s: &Score) {
-    let (n, of) = (s.items.iter().filter(|i| i.points.is_some()).count(), s.items.len());
-    let Some(total) = s.total else {
+    let (n, of) = (s.items.iter().filter(|i| i.answered()).count(), s.items.len());
+    if n == 0 {
         w::card(ui, |ui| text(ui, t("No answer was heard, so there is nothing to score."), BODY, theme::pal(ui).text));
         return;
-    };
+    }
     w::card(ui, |ui| {
         let p = theme::pal(ui);
-        ui.add(Label::new(RichText::new(tf("{} out of 100", &[&total])).font(theme::semibold(BODY + 6.0)).color(p.text)).wrap());
+        match s.total {
+            Some(total) => _ = ui.add(Label::new(RichText::new(tf("{} out of 100", &[&total])).font(theme::semibold(BODY + 6.0)).color(p.text)).wrap()),
+            None => text(ui, t("No comment could be checked against your words, so there is no score."), BODY, p.text),
+        }
         text(ui, tf("Answered {} of {} questions", &[&n, &of]), BODY, p.text);
-        if n * 2 < of {
+        if n * 2 < of && s.total.is_some() {
             text(ui, t("Few questions were answered, so the score is only a rough guide."), SECONDARY + 1.0, ORANGE);
         }
         // All the same: none is the best.
@@ -131,34 +138,43 @@ fn question(ui: &mut Ui, n: usize, item: &Item) {
         None => _ = ui.label(name),
     }
     ui.add(Label::new(RichText::new(&item.question).font(theme::semibold(BODY)).color(p.text)).wrap());
-    if item.points.is_none() {
+    if !item.answered() {
         small(ui, t("Not answered, not scored"));
+    } else if item.points.is_none() {
+        text(ui, t("It can't be scored"), SECONDARY + 1.0, ORANGE);
     }
     if !item.gist.is_empty() {
         text(ui, &item.gist, BODY, p.text);
     }
     for (name, (mark, note)) in aspects().into_iter().zip(&item.marks) {
         w::divider(ui);
-        points(ui, RichText::new(name).font(theme::semibold(SECONDARY + 1.0)).color(p.text), *mark as u32, 5, |ui| {
+        let name = RichText::new(name).font(theme::semibold(SECONDARY + 1.0)).color(p.text);
+        let Some(note) = note else {
+            ui.label(name);
+            small(ui, t("None of your words to check, so this doesn't count"));
+            continue;
+        };
+        points(ui, name, *mark as u32, 5, |ui| {
             // From right to left.
             for i in (1..=5).rev() {
                 let (r, _) = ui.allocate_exact_size(vec2(10.0, 4.0), Sense::hover());
                 ui.painter().rect_filled(r, CornerRadius::same(2), if i <= *mark { theme::accent() } else { p.secondary.gamma_multiply(0.3) });
             }
         });
-        if let Some(note) = note {
-            text(ui, &note.text, BODY, p.text);
-            small(ui, tf("You said: “{}”", &[&note.quote]));
-        }
+        text(ui, &note.text, BODY, p.text);
+        small(ui, tf("You said: “{}”", &[&note.quote]));
     }
 }
 
 /// Before a practice: that it will be scored and what that costs at most; or,
-/// without the microphone (`mic`), that it can't be. It holds nothing up.
+/// without the microphone (`mic`), that it can't be. Not asked yet, it is up to
+/// them. It holds nothing up.
 pub(super) fn before(ui: &mut Ui, mic: Status, job: &str) {
-    if mic == Status::Granted {
-        let most = format!("{:.2}", score::ahead(job) + 0.005);
-        text(ui, tf("When it ends it is scored by itself: the questions, your answers and the job go to Claude. That costs at most US${}.", &[&most]), SECONDARY, theme::pal(ui).secondary);
+    let most = || format!("{:.2}", score::ahead(job) + 0.005);
+    if mic == Status::NotDetermined {
+        text(ui, tf("It is only scored if you allow the microphone: the questions, your answers and the job go to Claude. That costs at most US${}.", &[&most()]), SECONDARY + 1.0, ORANGE);
+    } else if mic == Status::Granted {
+        text(ui, tf("When it ends it is scored by itself: the questions, your answers and the job go to Claude. That costs at most US${}.", &[&most()]), SECONDARY, theme::pal(ui).secondary);
     } else {
         text(ui, t("The microphone is off, so it can't be scored when it ends."), SECONDARY + 1.0, ORANGE);
     }

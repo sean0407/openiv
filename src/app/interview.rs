@@ -1498,7 +1498,8 @@ fn scored(ui: &mut Ui, st: &mut State, log: &Log) {
 /// After an interview: how it went.
 fn reviewed(ui: &mut Ui, st: &mut State, log: &Log) {
     let Some(r) = &st.review else {
-        if !log.cloud || log.lines.is_empty() {
+        // Of a practice without an answer there is nothing to say.
+        if !log.cloud || log.lines.is_empty() || log.practice.is_some() && !score::any_answer(log) {
             return;
         }
         w::card(ui, |ui| {
@@ -2959,6 +2960,10 @@ fn running(ui: &mut Ui, st: &mut State, log: &Log) {
             kept(ui, st, log);
             scored(ui, st, log);
             reviewed(ui, st, log);
+            // What comes below helps while they talk.
+            if log.practice.is_some() {
+                return;
+            }
         }
         let c = &log.coach;
         ui.scope(|ui| {

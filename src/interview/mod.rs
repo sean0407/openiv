@@ -628,6 +628,12 @@ impl Interview {
         let last = p.at + 1 >= p.questions.len();
         if !last {
             p.at += 1;
+            // The first one was skipped before it was said.
+            if let [first] = &mut p.asked[..]
+                && *first == 0.0
+            {
+                *first = now;
+            }
             p.asked.push(now);
         }
         drop(l);

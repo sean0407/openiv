@@ -491,16 +491,29 @@ fn numbers(s: &str) -> Vec<(String, Unit)> {
 
 /// Every number in `point` is on the card, counting the same thing.
 pub(super) fn holds(point: &str, card: &Card) -> bool {
+    borne_out(point, card, |_, _| false)
+}
+
+/// The same, apart from a few of something to list.
+pub(super) fn holds_or_lists(point: &str, card: &Card) -> bool {
+    borne_out(point, card, |n, unit| listed(n, unit) && !n.contains('.'))
+}
+
+fn borne_out(point: &str, card: &Card, fine: impl Fn(&str, Unit) -> bool) -> bool {
     let known = numbers(&format!("{}\n{}\n{}", card.title, card.keywords, card.points));
     let said = numbers(point);
     // "from 26 minutes to 9" are minutes too.
     let same = |unit: Unit, u: Unit| unit == Unit::Plain && said.iter().any(|(_, other)| *other == u);
-    said.iter().all(|(n, unit)| known.iter().any(|(k, u)| k == n && (unit.fits(*u) || same(*unit, *u))))
+    said.iter().all(|(n, unit)| fine(n, *unit) || known.iter().any(|(k, u)| k == n && (unit.fits(*u) || same(*unit, *u))))
 }
 
 /// A few of something to list ("兩個方向", "three steps") is no claim.
 pub(super) fn no_claims(s: &str) -> bool {
-    numbers(s).iter().all(|(n, unit)| matches!(unit, Unit::Plain | Unit::Counter('個' | '項' | '件' | '題' | '層' | '條')) && n.parse::<f64>().is_ok_and(|n| n <= 5.0))
+    numbers(s).iter().all(|(n, unit)| listed(n, *unit))
+}
+
+fn listed(n: &str, unit: Unit) -> bool {
+    matches!(unit, Unit::Plain | Unit::Counter('個' | '項' | '件' | '題' | '層' | '條')) && n.parse::<f64>().is_ok_and(|n| n <= 5.0)
 }
 
 /// Has them say something. "「有，我…」" leaves it to them.
