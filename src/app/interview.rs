@@ -2808,7 +2808,11 @@ fn marking(ui: &mut Ui, st: &mut State) {
 
 /// The conversation's part of `tall`: as they dragged it, and both parts stay
 /// readable.
-fn talk_height(tall: f32, share: Option<f32>) -> f32 {
+fn talk_height(tall: f32, share: Option<f32>, low: bool) -> f32 {
+    // What they said last, in two lines.
+    if low && share.is_none() {
+        return 88.0f32.min(tall / 2.0);
+    }
     let least = 110.0f32.min(tall / 2.0);
     let h = share.filter(|s| s.is_finite()).map_or((tall * 0.34).max(110.0), |s| tall * s);
     h.clamp(least, (tall - least).max(least))
@@ -2817,6 +2821,7 @@ fn talk_height(tall: f32, share: Option<f32>) -> f32 {
 /// Drag it to give the answer or the conversation more room; a double click
 /// puts it back. Returns whether to keep it.
 fn divider(ui: &mut Ui, share: &mut Option<f32>, room: egui::Rect, height: f32) -> bool {
+    let low = low(ui);
     let y = room.bottom() - height;
     let area = egui::Rect::from_x_y_ranges(room.x_range(), y - 5.0..=y + 9.0);
     // Above both parts, or they take the drag.
@@ -2830,7 +2835,7 @@ fn divider(ui: &mut Ui, share: &mut Option<f32>, room: egui::Rect, height: f32) 
             && let Some(at) = r.interact_pointer_pos()
         {
             // The grip stays under the pointer.
-            *share = Some(talk_height(room.height(), Some((room.bottom() - at.y + 5.0) / room.height())) / room.height());
+            *share = Some(talk_height(room.height(), Some((room.bottom() - at.y + 5.0) / room.height()), low) / room.height());
         }
         if r.double_clicked() {
             *share = None;
@@ -2851,7 +2856,7 @@ fn running(ui: &mut Ui, st: &mut State, log: &Log) {
         reader(ui, st, log);
     }
     let (room, tall) = (ui.available_rect_before_wrap(), ui.available_height());
-    let height = talk_height(tall, st.prefs.talk);
+    let height = talk_height(tall, st.prefs.talk, low(ui));
     if divider(ui, &mut st.prefs.talk, room, height) {
         st.prefs.save(&Prefs::path());
     }
@@ -2924,7 +2929,7 @@ fn running(ui: &mut Ui, st: &mut State, log: &Log) {
             ui.add_space(12.0);
             ui.add(Label::new(RichText::new(tf("Listening stopped: {}", &[&t(why)])).color(ORANGE)).wrap());
         }
-        ui.add_space(14.0);
+        ui.add_space(if low(ui) { 4.0 } else { 14.0 });
         if matches!(log.phase, Phase::Ended(_)) {
             kept(ui, st, log);
             reviewed(ui, st, log);
@@ -3022,9 +3027,14 @@ fn label(ui: &mut Ui, text: &str) {
     ui.add_space(4.0);
 }
 
+/// So low a window that all but the answer makes room for it.
+fn low(ui: &Ui) -> bool {
+    ui.ctx().content_rect().height() < 540.0
+}
+
 /// Claude's points, or why there are none.
 fn ai(ui: &mut Ui, c: &Shown) {
-    let p = theme::pal(ui);
+    let (p, low) = (theme::pal(ui), low(ui));
     let trouble = |ui: &mut Ui, text: String| {
         ui.add(Label::new(RichText::new(text).size(SECONDARY + 1.0).color(ORANGE)).wrap());
     };
@@ -3055,11 +3065,23 @@ fn ai(ui: &mut Ui, c: &Shown) {
     if let Some(a) = &c.answer {
         // What they asked, what is behind it, what to say; where it is from
         // comes last.
-        if !a.question.is_empty() {
+        if low {
+            // The words are under the answer too, or show when pointed at.
+            let mut job = egui::text::LayoutJob::simple(a.question.clone(), theme::semibold(17.0), p.text, f32::INFINITY);
+            job.wrap.max_rows = 2;
+            if !a.question.is_empty() {
+                ui.add(Label::new(job).wrap());
+            }
+            if !a.parts.is_empty() {
+                ui.add(Label::new(RichText::new(format!("{}  {}", t("What they want to know"), a.parts)).size(SECONDARY + 1.0).color(theme::accent())).truncate());
+            }
+            ui.add_space(4.0);
+        }
+        if !a.question.is_empty() && !low {
             ui.add(Label::new(RichText::new(&a.question).font(theme::semibold(22.0)).line_height(Some(30.0)).color(p.text)).wrap());
             ui.add_space(6.0);
         }
-        if !a.parts.is_empty() {
+        if !a.parts.is_empty() && !low {
             egui::Frame::NONE.fill(theme::accent().gamma_multiply(0.1)).corner_radius(8).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(RichText::new(t("What they want to know")).font(theme::semibold(SECONDARY)).color(theme::accent()));
@@ -3084,21 +3106,17 @@ fn ai(ui: &mut Ui, c: &Shown) {
                 let quote = a.quotes.iter().find(|q| q.point == i);
                 let mark = if quote.is_some_and(|q| q.missing) { "Your card doesn't say this. Say it if it is true" } else if point.guess { "Only a guess. Say it if it is true" } else { "" };
                 let kind = if point.idea { "Approach" } else if point.screen { "On their screen" } else { "" };
-                let line = |font_id, color| egui::TextFormat { font_id, color, line_height: Some(25.0), ..Default::default() };
+                let line = |font_id, color, height| egui::TextFormat { font_id, color, line_height: Some(height), ..Default::default() };
                 if !mark.is_empty() {
-                    // On a line of its own, but one text with the sentence:
-                    // neither is there without the other.
-                    let (color, background) = warning_colors(ui.visuals().dark_mode);
-                    let font_id = theme::semibold(SECONDARY + 1.0);
-                    job.append(&format!(" {} ", t(mark)), 0.0, egui::TextFormat { font_id, color, background, line_height: Some(25.0), ..Default::default() });
-                    job.append("\n", 0.0, line(theme::semibold(SECONDARY), color));
+                    marked(ui, t(mark));
                 } else if !kind.is_empty() {
-                    job.append(&format!("{}  ", t(kind)), 0.0, line(theme::semibold(SECONDARY), theme::accent()));
+                    // Lower in the line, so it is level with the larger words.
+                    job.append(&format!("{}  ", t(kind)), 0.0, line(theme::semibold(SECONDARY), theme::accent(), 22.5));
                 }
-                job.append(&point.text, 0.0, line(egui::FontId::proportional(17.0), color));
+                job.append(&point.text, 0.0, line(egui::FontId::proportional(17.0), color, 25.0));
                 ui.add(Label::new(job).wrap());
                 if let Some(q) = quote {
-                    card_says(ui, (&a.question, i), &q.text);
+                    card_says(ui, (&a.question, i), &point.text, &q.text);
                 }
             });
         }
@@ -3130,17 +3148,66 @@ fn ai(ui: &mut Ui, c: &Shown) {
     ui.add_space(14.0);
 }
 
-/// What their card says, to hold a sentence against: one line of it, and the
-/// rest with a click.
-fn card_says(ui: &mut Ui, of: (&str, usize), text: &str) {
+/// What to know before saying a sentence, over it, in a box that fits it.
+fn marked(ui: &mut Ui, text: &str) {
+    const PAD: egui::Vec2 = vec2(6.0, 4.0);
+    let (color, fill) = warning_colors(ui.visuals().dark_mode);
+    let g = ui.painter().layout(text.into(), theme::semibold(SECONDARY + 1.0), color, ui.available_width() - 2.0 * PAD.x);
+    // A font leaves more room under the words than over them.
+    let ink = g.mesh_bounds;
+    // The sentence's number is in the middle of the first 25 points.
+    ui.add_space(2.0);
+    let (rect, r) = ui.allocate_exact_size(vec2(g.size().x, ink.height()) + 2.0 * PAD, Sense::hover());
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, text));
+    ui.painter().rect_filled(rect, CornerRadius::same(4), fill);
+    ui.painter().galley(rect.min + PAD - vec2(0.0, ink.top()), g, color);
+    ui.add_space(2.0);
+}
+
+/// What their card says, to hold the sentence `said` against: one line of it,
+/// from where the sentence is from, and the rest with a click or a key.
+fn card_says(ui: &mut Ui, of: (&str, usize), said: &str, text: &str) {
     let id = egui::Id::new(("card says", of, text));
-    let open = ui.data(|d| d.get_temp::<bool>(id).unwrap_or(false));
+    // REC_INTERVIEW_OPEN: opened, for pictures of it.
+    let open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or_else(|| std::env::var_os("REC_INTERVIEW_OPEN").is_some());
     let line = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join("／");
     // Quieter than the sentence, and still easy to read.
     let color = theme::pal(ui).text.lerp_to_gamma(ui.visuals().panel_fill, 0.25);
-    let label = Label::new(RichText::new(tf("Your card: {}", &[&line])).size(SECONDARY + 1.0).color(color)).sense(Sense::click());
-    let r = ui.add(if open { label.wrap() } else { label.truncate() });
-    if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+    let font = egui::FontId::proportional(SECONDARY + 1.0);
+    let whole = tf("Your card: {}", &[&line]);
+    let g = ui.painter().layout_no_wrap(whole.clone(), font.clone(), color);
+    let room = ui.available_width() - 1.0;
+    if g.size().x <= room {
+        ui.add(Label::new(RichText::new(whole).font(font).color(color)));
+        return;
+    }
+    let mut job = egui::text::LayoutJob::default();
+    let plain = egui::TextFormat { font_id: font.clone(), color, ..Default::default() };
+    let sign = egui::TextFormat { font_id: theme::semibold(SECONDARY + 1.0), color: theme::pal(ui).text, ..Default::default() };
+    if open {
+        job.append(&whole, 0.0, plain);
+        job.append(&format!("  {}", t("Less")), 0.0, sign);
+    } else {
+        let wide = |s: &str, font: egui::FontId| ui.painter().layout_no_wrap(s.into(), font, color).size().x;
+        let before = whole.find(&line).unwrap_or(0);
+        // Where the character at this byte of `line` begins.
+        let x = |at: usize| g.pos_from_cursor(egui::text::CCursor::new(whole[..before + at].chars().count())).min.x;
+        let dots = wide("…", font.clone());
+        let room = room - x(0) - dots - wide(&format!("  {}", t("More")), sign.font_id.clone());
+        let (starts, end) = crate::interview::coach::near(said, &line);
+        let lead = |from: usize| if from > 0 { dots } else { 0.0 };
+        let from = starts.iter().copied().find(|s| lead(*s) + x(end) - x(*s) <= room).or(starts.last().copied()).unwrap_or(0);
+        let to = line.char_indices().map(|(i, _)| i).chain([line.len()]).rfind(|i| *i <= from || lead(from) + x(*i) - x(from) <= room).unwrap_or(line.len());
+        let shown = format!("{}{}{}", if from > 0 { "…" } else { "" }, &line[from..to], if to < line.len() { "…" } else { "" });
+        job.append(&tf("Your card: {}", &[&shown]), 0.0, plain);
+        job.append(&format!("  {}", t("More")), 0.0, sign);
+    }
+    let label = Label::new(job).sense(Sense::click());
+    let r = ui.add(if open { label.wrap() } else { label.extend() }).on_hover_cursor(egui::CursorIcon::PointingHand);
+    if r.has_focus() {
+        ui.painter().rect_stroke(r.rect.expand2(vec2(3.0, 1.0)), CornerRadius::same(3), egui::Stroke::new(1.5, theme::accent()), egui::StrokeKind::Outside);
+    }
+    if r.clicked() {
         ui.data_mut(|d| d.insert_temp(id, !open));
     }
 }
@@ -3232,7 +3299,7 @@ mod tests {
             time += 0.05;
             let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 1000.0));
             let input = egui::RawInput { screen_rect: Some(screen), time: Some(time), events, ..Default::default() };
-            let _ = ctx.run_ui(input, |ui| keep += divider(ui, share, screen, talk_height(1000.0, *share)) as i32);
+            let _ = ctx.run_ui(input, |ui| keep += divider(ui, share, screen, talk_height(1000.0, *share, false)) as i32);
         };
         let to = |y: f32| egui::Event::PointerMoved(egui::pos2(200.0, y));
         let button = |y: f32, pressed| egui::Event::PointerButton { pos: egui::pos2(200.0, y), button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
@@ -3291,11 +3358,11 @@ mod tests {
 
     #[test]
     fn both_parts_stay_readable_wherever_it_is_dragged() {
-        assert_eq!(talk_height(1000.0, None), 340.0);
-        assert_eq!(talk_height(1000.0, Some(0.6)), 600.0);
+        assert_eq!(talk_height(1000.0, None, false), 340.0);
+        assert_eq!(talk_height(1000.0, Some(0.6), false), 600.0);
         for tall in [120.0, 300.0, 900.0] {
             for share in [None, Some(-1.0), Some(0.0), Some(0.5), Some(9.0), Some(f32::NAN)] {
-                let h = talk_height(tall, share);
+                let h = talk_height(tall, share, false);
                 assert!(h >= 60.0 && tall - h >= 60.0, "{tall} {share:?}: {h}");
             }
         }
@@ -3827,63 +3894,235 @@ mod tests {
 
     /// What is written, and where.
     fn written(width: f32, dark: bool, c: &Shown) -> Vec<(egui::Rect, Arc<egui::Galley>)> {
+        with_boxes(width, dark, c).0
+    }
+
+    fn boxes(s: &egui::Shape, out: &mut Vec<(egui::Rect, Color32)>) {
+        match s {
+            egui::Shape::Rect(r) => out.push((r.rect, r.fill)),
+            egui::Shape::Vec(v) => v.iter().for_each(|s| boxes(s, out)),
+            _ => {}
+        }
+    }
+
+    fn with_boxes(width: f32, dark: bool, c: &Shown) -> (Vec<(egui::Rect, Arc<egui::Galley>)>, Vec<(egui::Rect, Color32)>) {
         crate::i18n::CHINESE_HERE.set(true);
         let ctx = egui::Context::default();
         theme::install_fonts(&ctx);
         ctx.set_visuals(if dark { egui::Visuals::dark() } else { egui::Visuals::light() });
-        let mut found = vec![];
+        let (mut found, mut behind) = (vec![], vec![]);
         for _ in 0..3 {
             let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 3000.0))), ..Default::default() };
             let out = ctx.run_ui(input, |ui| ai(ui, c));
             found.clear();
+            behind.clear();
             out.shapes.iter().for_each(|s| texts(&s.shape, &mut found));
+            out.shapes.iter().for_each(|s| boxes(&s.shape, &mut behind));
         }
-        found
+        (found, behind)
     }
 
     #[test]
     fn a_sentence_has_its_cards_words_under_it_and_one_mark() {
         for width in [360.0, 460.0] {
             let all = written(width, false, &mixed(4));
-            let find = |text: &str| all.iter().find(|(_, g)| g.text().contains(text)).unwrap_or_else(|| panic!("no {text}"));
-            let (said, quote) = (find(FROM_CARD), find("你的經歷卡：我把一年一次"));
-            assert!(quote.0.top() >= said.0.bottom() - 1.0 && quote.0.bottom() < find("人力也少了一半").0.top(), "right under it");
-            assert!(quote.1.rows.len() == 1 && quote.1.elided && quote.0.right() <= width, "one line: {:?}", quote.0);
+            let at = |text: &str| all.iter().position(|(_, g)| g.text().contains(text)).unwrap_or_else(|| panic!("no {text}"));
+            let (said, quote) = (&all[at(FROM_CARD)], &all[at("你的經歷卡：")]);
+            assert!(quote.0.top() >= said.0.bottom() - 1.0 && quote.0.bottom() < all[at("人力也少了一半")].0.top(), "right under it");
+            assert!(quote.1.rows.len() == 1 && quote.0.right() <= width, "one line: {:?}", quote.0);
             let size = |g: &egui::Galley| g.job.sections.iter().map(|s| s.format.font_id.size).fold(0.0, f32::max);
             assert!(size(&quote.1) + 4.0 <= size(&said.1), "the sentence is what stands out");
-            for (text, marks) in [(FROM_CARD, ""), ("人力也少了一半", NOT_THERE), ("我會先看最近", ""), ("冷藏倉我還沒有做過", GUESS)] {
-                let shown = find(text).1.text();
-                assert_eq!(shown.split(text).next().unwrap().trim_end().trim_end_matches("我做這件事時，").trim(), if text.starts_with("我會") { "思路" } else { marks }, "{shown}");
+            for (text, mark) in [("人力也少了一半", NOT_THERE), ("冷藏倉我還沒有做過", GUESS)] {
+                assert_eq!(all[at(text) - 1].1.text(), mark);
+            }
+            assert_eq!(all.iter().filter(|(_, g)| [NOT_THERE, GUESS].contains(&g.text())).count(), 2);
+            assert!(all[at("我會先看最近")].1.text().starts_with("思路"));
+        }
+    }
+
+    #[test]
+    fn a_mark_sits_in_the_middle_of_its_box_and_off_the_sentence() {
+        for (width, dark) in [(360.0, false), (460.0, true)] {
+            let (all, behind) = with_boxes(width, dark, &mixed(4));
+            for (mark, text) in [(NOT_THERE, "人力也少了一半"), (GUESS, "冷藏倉我還沒有做過")] {
+                let ink = all.iter().find(|(_, g)| g.text() == mark).unwrap().0;
+                let said = all.iter().find(|(_, g)| g.text().contains(text)).unwrap().0;
+                let (r, _) = behind.iter().find(|(r, c)| *c == warning_colors(dark).1 && r.contains_rect(ink)).expect("a box around it");
+                let (over, under) = (ink.top() - r.top(), r.bottom() - ink.bottom());
+                assert!((over - under).abs() <= 1.0 && (3.0..=6.0).contains(&over), "{over} {under}");
+                assert!(said.top() - r.bottom() >= 5.0, "{r:?} {said:?}");
             }
         }
     }
 
     #[test]
-    fn the_cards_words_open_with_a_click() {
-        let long = "你的經歷卡：我把一年一次的大盤點改成每週盤一區，每區排固定的兩個人／帳料不符從 4% 降到 1.2%，之後三季都沒有再超過 1.5%";
-        let c = mixed(4);
+    fn approach_is_level_with_the_first_line() {
+        let all = written(460.0, false, &mixed(3));
+        let g = &all.iter().find(|(_, g)| g.text().starts_with("思路")).unwrap().1;
+        let middle = |c: char| {
+            let g = g.rows[0].glyphs.iter().find(|g| g.chr == c).unwrap();
+            g.pos.y + g.uv_rect.offset.y + g.uv_rect.size.y / 2.0
+        };
+        assert!((middle('思') - middle('最')).abs() <= 1.0, "{} {}", middle('思'), middle('最'));
+    }
+
+    /// The frames of the answer, and what each shows of the card's words;
+    /// `events` gets the frame's number and where those are.
+    fn card_lines(width: f32, c: &Shown, frames: usize, mut events: impl FnMut(usize, egui::Rect) -> Vec<egui::Event>) -> Vec<(String, usize)> {
+        crate::i18n::CHINESE_HERE.set(true);
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let (mut place, mut out) = (egui::Rect::NOTHING, vec![]);
+        for n in 0..frames {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 3000.0))), time: Some(n as f64 * 0.3), events: events(n, place), focused: true, ..Default::default() };
+            let shapes = ctx.run_ui(input, |ui| ai(ui, c)).shapes;
+            let mut found = vec![];
+            shapes.iter().for_each(|s| texts(&s.shape, &mut found));
+            let (rect, g) = found.iter().find(|(_, g)| g.text().starts_with("你的經歷卡：")).unwrap();
+            assert!(rect.right() <= width, "{rect:?}");
+            place = *rect;
+            out.push((g.text().to_string(), g.rows.len()));
+        }
+        out
+    }
+
+    const WHOLE: &str = "你的經歷卡：我把一年一次的大盤點改成每週盤一區，每區排固定的兩個人／帳料不符從 4% 降到 1.2%，之後三季都沒有再超過 1.5%";
+
+    #[test]
+    fn the_cards_words_open_with_a_click_or_a_key() {
+        let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        let key = |key, pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
         for width in [360.0, 460.0] {
-            crate::i18n::CHINESE_HERE.set(true);
-            let ctx = egui::Context::default();
-            theme::install_fonts(&ctx);
-            let mut found: Vec<(egui::Rect, Arc<egui::Galley>)> = vec![];
-            let mut rows = vec![];
-            for n in 0..14 {
-                let mut events = vec![];
-                // A click, and later another one.
-                if let 3..=5 | 9..=11 = n {
-                    let pos = found.iter().find(|(_, g)| g.text() == long).unwrap().0.left_center() + vec2(20.0, 0.0);
-                    events.push(if n % 6 == 3 { egui::Event::PointerMoved(pos) } else { egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: n % 6 == 4, modifiers: Default::default() } });
+            let clicked = card_lines(width, &mixed(4), 14, |n, r| {
+                let pos = r.left_center() + vec2(20.0, 0.0);
+                match n {
+                    3 | 9 => vec![egui::Event::PointerMoved(pos)],
+                    4 | 10 => vec![button(pos, true)],
+                    5 | 11 => vec![button(pos, false)],
+                    _ => vec![],
                 }
-                let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 3000.0))), time: Some(n as f64 * 0.3), events, ..Default::default() };
-                let out = ctx.run_ui(input, |ui| ai(ui, &c));
-                found.clear();
-                out.shapes.iter().for_each(|s| texts(&s.shape, &mut found));
-                let (rect, g) = found.iter().find(|(_, g)| g.text() == long).unwrap();
-                assert!(rect.right() <= width);
-                rows.push((g.rows.len(), g.elided));
+            });
+            let by_key = card_lines(width, &mixed(4), 14, |n, _| match n {
+                3 => vec![key(egui::Key::Tab, true), key(egui::Key::Tab, false)],
+                5 => vec![key(egui::Key::Enter, true), key(egui::Key::Enter, false)],
+                10 => vec![key(egui::Key::Space, true), key(egui::Key::Space, false)],
+                _ => vec![],
+            });
+            for lines in [clicked, by_key] {
+                assert!(lines[2].1 == 1 && lines[2].0.ends_with("展開"), "{lines:?}");
+                assert!(lines[8].1 > 1 && lines[8].0 == format!("{WHOLE}  收合"), "{lines:?}");
+                assert_eq!(lines[13], lines[2]);
             }
-            assert!(rows[2] == (1, true) && rows[8].0 > 1 && !rows[8].1 && rows[13] == (1, true), "{rows:?}");
+        }
+    }
+
+    #[test]
+    fn a_closed_line_begins_where_the_sentence_is_from() {
+        let shown = |width, said: &str, on: &str| {
+            let mut c = mixed(1);
+            let a = c.answer.as_mut().unwrap();
+            (a.points[0].text, a.quotes[0].text) = (said.into(), on.into());
+            card_lines(width, &c, 3, |_, _| vec![]).pop().unwrap().0
+        };
+        for width in [360.0, 460.0] {
+            let line = shown(width, FROM_CARD, ON_CARD);
+            assert!(line.starts_with("你的經歷卡：…") && line.contains("4% 降到 1.2%"), "{line}");
+            // Word for word.
+            let part = line.trim_start_matches("你的經歷卡：…").trim_end_matches("展開").trim_end().trim_end_matches('…');
+            assert!(WHOLE.contains(part) && part.chars().count() > 8, "{part}");
+            // No number: where most of the words are.
+            let line = shown(width, "我每區都排固定的兩個人。", ON_CARD);
+            assert!(line.contains("每區排固定的兩個人"), "{line}");
+            // One long part, with its number at the end.
+            let line = shown(width, "客訴少了 35%。", "在三個門市試過新的排班與交接方式並且和店長一起檢討之後客訴量比前一年同期少了 35%");
+            assert!(line.starts_with("你的經歷卡：…") && line.contains("少了 35%"), "{line}");
+            // What matters is at the start.
+            let line = shown(width, "帳差降到 1.2%。", "帳差降到 1.2%，之後三季都沒有再超過 1.5%，每週五把差異最大的十個品項貼在倉庫入口");
+            assert!(line.starts_with("你的經歷卡：帳差降到 1.2%") && line.ends_with("展開"), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_line_that_is_whole_has_nothing_to_open() {
+        let mut c = mixed(1);
+        c.answer.as_mut().unwrap().quotes[0].text = "帳料不符從 4% 降到 1.2%".into();
+        let lines = card_lines(360.0, &c, 10, |n, r| {
+            let pos = r.center();
+            match n {
+                3 => vec![egui::Event::PointerMoved(pos)],
+                4 | 5 => vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: n == 4, modifiers: Default::default() }],
+                _ => vec![],
+            }
+        });
+        assert!(lines.iter().all(|l| *l == ("你的經歷卡：帳料不符從 4% 降到 1.2%".into(), 1)), "{lines:?}");
+    }
+
+    /// The window while it listens: each text, where it is, and what of the
+    /// window it may be drawn in.
+    fn listening(size: egui::Vec2, c: Shown) -> Vec<(egui::Rect, Arc<egui::Galley>, egui::Rect)> {
+        crate::i18n::CHINESE_HERE.set(true);
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let mut st = State::new();
+        st.for_test(vec![]);
+        st.prefs = Prefs::default();
+        let line = |text: &str| crate::interview::Line { text: text.into(), ..Default::default() };
+        let mut log = Log::default();
+        (log.phase, log.coach) = (Phase::Listening, c);
+        log.lines = vec![line("我們先從你的上一份工作開始聊，你可以簡單說明一下嗎？"), line(LONG_QUESTION)];
+        let mut found = vec![];
+        for n in 0..4 {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)), time: Some(n as f64 * 0.3), ..Default::default() };
+            let out = ctx.run_ui(input, |ui| {
+                egui::Panel::top("bar").exact_size(TOOLBAR_H).show(ui, |_| {});
+                running(ui, &mut st, &log);
+            });
+            found.clear();
+            for s in &out.shapes {
+                let mut all = vec![];
+                texts(&s.shape, &mut all);
+                found.extend(all.into_iter().map(|(r, g)| (r, g, s.clip_rect)));
+            }
+        }
+        found
+    }
+
+    const LONG_QUESTION: &str = "如果倉庫的庫存和系統上的數字一直對不起來，你會怎麼找出原因並且讓它不要再發生？";
+
+    #[test]
+    fn the_first_sentence_shows_in_the_smallest_window() {
+        for (first, mark) in [(0, ""), (1, NOT_THERE), (3, GUESS)] {
+            let mut c = mixed(4);
+            let a = c.answer.as_mut().unwrap();
+            (a.question, a.parts) = (LONG_QUESTION.into(), "能不能從帳上找到真正的原因／會不會持續追蹤／有沒有和現場的人一起改過做法".into());
+            a.points.drain(..first);
+            a.quotes.retain(|q| q.point == first);
+            a.quotes.iter_mut().for_each(|q| q.point = 0);
+            // As long as one can be.
+            a.points[0].text = "我把一年一次的大盤點改成每週盤一區、每區固定兩個人，帳料不符從 4% 降到 1.2%，之後三季都沒有再超過 1.5%。".into();
+            let said = a.points[0].text.clone();
+            let all = listening(vec2(360.0, 420.0), c);
+            for text in [said.as_str(), mark, "如果倉庫的庫存", "能不能從帳上找到"].iter().filter(|t| !t.is_empty()) {
+                let (r, _, clip) = all.iter().find(|(_, g, _)| g.text().contains(text)).unwrap_or_else(|| panic!("no {text}"));
+                assert!(clip.contains_rect(*r), "{text}: {r:?} in {clip:?}");
+            }
+            // What they say last is still there.
+            let (r, _, clip) = all.iter().rfind(|(_, g, _)| g.text() == LONG_QUESTION).unwrap();
+            assert!(clip.height() >= 28.0 && r.bottom() <= clip.bottom() + 1.0, "{r:?} in {clip:?}");
+        }
+    }
+
+    #[test]
+    fn a_window_of_the_usual_height_is_as_it_was() {
+        let mut c = mixed(4);
+        c.answer.as_mut().unwrap().parts = "能不能找到原因／會不會持續追蹤".into();
+        for size in [vec2(360.0, 680.0), vec2(460.0, 680.0), vec2(460.0, 960.0)] {
+            let all = listening(size, c.clone());
+            let find = |text: &str| all.iter().find(|(_, g, _)| g.text() == text).unwrap_or_else(|| panic!("no {text}"));
+            assert_eq!(find("你怎麼處理庫存誤差？").1.job.sections[0].format.font_id.size, 22.0);
+            assert!(find("會不會持續追蹤").0.top() > find("能不能找到原因").0.bottom());
+            let (tall, talk) = (size.y - TOOLBAR_H, find("對方說的話").0.center().y - 24.0);
+            assert!((size.y - talk - (tall * 0.34).max(110.0)).abs() < 3.0, "{talk}");
         }
     }
 
@@ -3894,8 +4133,8 @@ mod tests {
         for n in 1..4 {
             let some = place(&mixed(n));
             // The sentences, their marks and what the cards say.
-            let own = |t: &str| t.contains("你的經歷卡") || t.contains("庫存誤差") || mixed(n).answer.unwrap().points.iter().any(|p| t.contains(&p.text));
-            assert_eq!(some.iter().filter(|(t, _)| own(t)).count(), 1 + n + n.min(2));
+            let own = |t: &str| t.contains("你的經歷卡") || [NOT_THERE, GUESS].contains(&t) || t.contains("庫存誤差") || mixed(n).answer.unwrap().points.iter().any(|p| t.contains(&p.text));
+            assert_eq!(some.iter().filter(|(t, _)| own(t)).count(), 1 + n + n.min(2) + n / 2);
             assert!(some.iter().filter(|(t, _)| own(t)).all(|s| all.contains(s)), "{n}");
         }
     }
@@ -3905,10 +4144,9 @@ mod tests {
         for dark in [false, true] {
             let all = written(360.0, dark, &mixed(4));
             for mark in [NOT_THERE, GUESS] {
-                let g = &all.iter().find(|(_, g)| g.text().contains(mark)).unwrap().1;
-                let s = g.job.sections.iter().find(|s| g.text()[s.byte_range.start.0..s.byte_range.end.0].contains(mark)).unwrap();
-                assert_eq!((s.format.color, s.format.background), warning_colors(dark));
-                assert!(contrast(s.format.color, s.format.background) >= 4.5);
+                let g = &all.iter().find(|(_, g)| g.text() == mark).unwrap().1;
+                let (color, behind) = warning_colors(dark);
+                assert!(g.job.sections.iter().all(|s| s.format.color == color) && contrast(color, behind) >= 4.5);
             }
             let quote = &all.iter().find(|(_, g)| g.text().starts_with("你的經歷卡")).unwrap().1;
             assert!(quote.job.sections.iter().all(|s| contrast(s.format.color, theme::palette(dark).window) >= 4.5), "{dark}");

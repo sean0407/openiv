@@ -617,10 +617,27 @@ fn shares(s: &str) -> String {
     [("一半", "50%"), ("減半", "減50%"), ("砍半", "砍50%"), (" half", " 50%"), (" by a quarter", " by 25%"), ("第一名", "1 名"), (" first place", " 1 名")].iter().fold(s.to_lowercase(), |s, (word, n)| s.replace(word, n))
 }
 
-/// The part of `points` that `s` is about, word for word: what shares the most
-/// words and numbers with it, up to about 60 Chinese characters.
-fn quote<'a>(s: &str, points: &'a str) -> Option<&'a str> {
-    const ROOM: usize = 180;
+/// The most of a card that is shown for one sentence: about 60 Chinese
+/// characters.
+const QUOTE: usize = 180;
+
+/// Where the parts of `points` are.
+fn parts(points: &str) -> Vec<(usize, usize)> {
+    let (mut out, mut from) = (vec![], 0);
+    for (i, c) in points.char_indices() {
+        let next = i + c.len_utf8();
+        let stop = "\n，。；！？;／".contains(c) || (",.!?".contains(c) && !points[next..].starts_with(|c: char| c.is_ascii_digit()));
+        if stop || length(&points[from..next]) > QUOTE {
+            out.push((from, i));
+            from = if stop { next } else { i };
+        }
+    }
+    out.push((from, points.len()));
+    out
+}
+
+/// How much a part of a card has in common with `s`: words, and numbers most.
+fn common(s: &str) -> impl Fn(&str) -> usize {
     // Two characters, without those that say nothing, or how a long word starts.
     let words = |s: &str| {
         let (all, mut out) = (s.to_lowercase().chars().collect::<Vec<_>>(), HashSet::new());
@@ -629,22 +646,36 @@ fn quote<'a>(s: &str, points: &'a str) -> Option<&'a str> {
         out
     };
     let (mine, said) = (words(s), numbers(&shares(s)));
-    let (mut parts, mut from) = (vec![], 0);
-    for (i, c) in points.char_indices() {
-        let next = i + c.len_utf8();
-        let stop = "\n，。；！？;".contains(c) || (",.!?".contains(c) && !points[next..].starts_with(|c: char| c.is_ascii_digit()));
-        if stop || length(&points[from..next]) > ROOM {
-            parts.push((from, i));
-            from = if stop { next } else { i };
-        }
-    }
-    parts.push((from, points.len()));
-    let score = |part: &str| {
+    move |part| {
         let known = numbers(&shares(part));
         words(part).intersection(&mine).count() + 3 * said.iter().filter(|(n, unit)| known.iter().any(|(k, u)| k == n && (unit.fits(*u) || *unit == Unit::Plain))).count()
-    };
+    }
+}
+
+/// The part of `points` that `s` is about, word for word: what shares the most
+/// words and numbers with it.
+fn quote<'a>(s: &str, points: &'a str) -> Option<&'a str> {
+    let (parts, score) = (parts(points), common(s));
     let runs = (0..parts.len()).flat_map(|a| (a..parts.len()).map(move |b| (a, b)));
-    runs.map(|(a, b)| points[parts[a].0..parts[b].1].trim()).filter(|t| length(t) <= ROOM).map(|t| (score(t), t)).filter(|(n, _)| *n > 1).max_by_key(|(n, t)| (*n, Reverse(length(t)))).map(|(_, t)| t)
+    runs.map(|(a, b)| points[parts[a].0..parts[b].1].trim()).filter(|t| length(t) <= QUOTE).map(|t| (score(t), t)).filter(|(n, _)| *n > 1).max_by_key(|(n, t)| (*n, Reverse(length(t)))).map(|(_, t)| t)
+}
+
+/// Where a line of `text` may begin, the first the best, so that what `s` is
+/// about shows, and where that ends: its numbers, or else the whole part.
+pub fn near(s: &str, text: &str) -> (Vec<usize>, usize) {
+    let (parts, score) = (parts(text), common(s));
+    let Some(&(from, to)) = parts.iter().max_by_key(|(a, b)| (score(&text[*a..*b]), Reverse(*a))) else { return (vec![0], 0) };
+    let part = &text[from..to];
+    let word = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | ',' | '%');
+    let same = |n: &str| score(n) >= 3 && n.starts_with(|c: char| c.is_ascii_digit());
+    // Each number with its "%".
+    let mut found = part.match_indices(|c: char| c.is_ascii_digit()).filter(|(i, _)| !part[..*i].ends_with(word)).map(|(i, _)| (i, i + part[i..].find(|c| !word(c)).unwrap_or(part.len() - i))).filter(|(a, b)| same(&part[*a..*b]));
+    let first = found.next();
+    let (begin, end) = first.map_or((from, to), |(a, b)| (from + a, from + found.last().map_or(b, |l| l.1)));
+    let mut starts: Vec<usize> = parts.iter().map(|p| p.0).filter(|a| *a <= from).collect();
+    // Not in the middle of a word.
+    starts.extend(text[from..].char_indices().map(|(i, _)| from + i).filter(|i| (from + 1..=begin).contains(i) && !text[..*i].ends_with(word)));
+    (starts, end)
 }
 
 /// Names who they are in a way the card doesn't.
