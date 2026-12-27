@@ -114,7 +114,8 @@ pub(super) fn family(c: &[char]) -> bool {
     (0..c.len()).any(|i| {
         for w in ["緊急聯絡人", "緊急連絡人", "紧急联系人", "emergency contact", "emergency contacts", "emergency_contact", "next of kin"] {
             if stands(c, i, w) {
-                let rest = &c[i + w.chars().count()..];
+                let from = i + w.chars().count();
+                let rest = &c[from..c.len().min(from + 60)];
                 let line = text(rest).to_lowercase();
                 let first = line.split(|c: char| !c.is_alphanumeric()).find(|w| !w.is_empty()).unwrap_or("");
                 let work = ["for", "of", "list", "lists", "process", "procedure", "form", "forms", "system", "database", "in", "and"].contains(&first) || ["通報", "建立", "名單", "表單", "資料庫", "欄位", "清單", "聯繫"].iter().any(|w| line.contains(w));
