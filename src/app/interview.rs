@@ -19,7 +19,7 @@ use crate::i18n::{t, tf};
 use crate::interview::budget::{Book, Model};
 use crate::interview::cards::{self, Card};
 use crate::interview::claude::KEY;
-use crate::interview::coach::{Ai, Answer, Shown};
+use crate::interview::coach::{Ai, Shown};
 use crate::interview::import::{self, Organizer, Page};
 use crate::interview::look::{self, Way};
 use crate::interview::memory::{self, Notes, framed};
@@ -3083,6 +3083,10 @@ fn low(ui: &Ui) -> bool {
     ui.ctx().content_rect().height() < 540.0
 }
 
+#[cfg(test)]
+use crate::interview::coach::Answer;
+
+/// Of cards only.
 #[cfg(test)]
 fn ai(ui: &mut Ui, c: &Shown) {
     suggested(ui, c, &[]);
