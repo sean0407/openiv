@@ -506,13 +506,15 @@ fn only_a_wish(s: &str) -> bool {
         }
         c.contains('想') || c.contains("希望")
     };
-    let starts = s.contains("我希望") || s.match_indices("我想").any(|(i, w)| s[i + w.len()..].starts_with(|c| "換把往從轉找做學補專回走加接試練離".contains(c)));
+    let starts = s.contains("我希望") || s.match_indices("我想").any(|(i, w)| s[i + w.len()..].starts_with(|c| "換把往從轉找做學補專回走加接試練離等".contains(c)));
     // "…，讓新人順利上手" and "把吧台、排班都顧好" go on with it.
     let bare = |c: &str| !c.contains('我') && !PROUD.iter().any(|w| c.contains(w));
     let goes_on = |c: &str| ["讓", "把", "再", "往", "並", "走到", "走向", "和", "跟", "陪"].iter().any(|w| c.starts_with(w)) && bare(c);
+    let all = clauses(s);
     let mut parts = s.split(|c| "，。；,;：:！!".contains(c)).map(str::trim).filter(|c| letters(c) > 0).enumerate();
     starts
-        && !sounds_past(s)
+        && !long_ago(s)
+        && (0..all.len()).all(|i| !sounds_past(all[i]) || (yet_to_come(&all, i) || all[i].contains("再")) && !all[i].ends_with(['了', '過']))
         && parts.all(|(i, part)| {
             let mut list = part.split('、');
             let head = list.next().unwrap_or_default();
@@ -520,13 +522,73 @@ fn only_a_wish(s: &str) -> bool {
         })
 }
 
-fn clauses(s: &str) -> impl Iterator<Item = &str> {
-    s.split(|c| "，。；,;、：:！!".contains(c)).map(str::trim).filter(|c| letters(c) > 0)
+/// The parts of a sentence; "3,000" is one.
+fn clauses(s: &str) -> Vec<&str> {
+    let mut out = vec![];
+    let mut from = 0;
+    for (i, c) in s.char_indices() {
+        let next = i + c.len_utf8();
+        if "，。；、：！？".contains(c) || (",;:!.".contains(c) && !s[next..].starts_with(|c: char| c.is_ascii_digit())) {
+            out.push(&s[from..i]);
+            from = next;
+        }
+    }
+    out.push(&s[from..]);
+    out.into_iter().map(str::trim).filter(|c| letters(c) > 0).collect()
 }
 
 fn sounds_past(s: &str) -> bool {
-    let plain = ["了解", "為了", "透過", "過程", "年級", "過再"].iter().fold(s.to_string(), |s, w| s.replace(w, ""));
-    ["了", "過", "經驗", "已", "年", "當初", "時候", "那時", "後來", "成功", "倍", "一直", "向來", "的是我"].iter().any(|w| plain.contains(w))
+    let plain = ["了解", "為了", "忘了", "透過", "過程", "年級", "明年", "年底", "每年", "年輕", "年長", "老年", "請有經驗的", "找有經驗的", "向有經驗的", "跟有經驗的"].iter().fold(s.to_string(), |s, w| s.replace(w, ""));
+    ["了", "過", "經驗", "已", "年", "時候", "成功", "倍"].iter().any(|w| plain.contains(w)) || long_ago(s)
+}
+
+/// Said of what was, whatever the sentence around it.
+fn long_ago(s: &str) -> bool {
+    ["當初", "那時", "後來", "一直", "向來", "的是我", "曾", "去年", "先前", "早就", "成功過", "到過"].iter().any(|w| s.contains(w))
+}
+
+fn says_would(c: &str) -> bool {
+    let en = format!(" {} ", c.to_lowercase().replace('’', "'"));
+    ["我會", "我想先", "我建議", "我傾向"].iter().any(|w| c.contains(w)) || [" i'd ", " i would ", " i'll ", " i will "].iter().any(|w| en.contains(w))
+}
+
+/// "如果兩件趕不完", "等客人用過", "if it runs over 10 minutes": nothing in it
+/// has happened. Unless it brings up what they did after all.
+fn supposes(c: &str) -> bool {
+    let en = format!("{} ", c.to_lowercase());
+    let zh = ["如果", "若", "要是", "萬一", "假如", "一旦", "只要", "除非", "即使", "就算", "直到", "到了", "遇到", "碰到", "等"].iter().any(|w| c.starts_with(w)) && !c.starts_with("等於") || (c.starts_with('當') && (c.ends_with('時') || c.ends_with("時候"))) || c.ends_with("的話");
+    let if_ = ["if ", "when ", "once ", "until ", "unless ", "as soon as "].iter().any(|w| en.starts_with(w));
+    let own = (c.contains('我') && (c.contains('過') || !numbers(c).is_empty() || PROUD.iter().any(|w| c.contains(w)))) || (if_ && format!(" {en}").contains(" i ")) || en.contains(" my ");
+    (zh || if_) && !own && !long_ago(c)
+}
+
+/// Part `i` is about an "if", or about what comes after "我會": "了" and "過"
+/// there say in which order ("看過再接", "到了還沒結果就先回報"), not that it is
+/// done. One that ends with them does say so.
+fn yet_to_come(all: &[&str], i: usize) -> bool {
+    let c = all[i];
+    let mine = c.match_indices('我').any(|(at, w)| !["會", "想", "希望", "還沒"].iter().any(|n| c[at + w.len()..].starts_with(n)));
+    let order = ["先", "再", "才", "就", "會", "請"].iter().any(|w| c.contains(w));
+    supposes(c) || (all[..=i].iter().any(|c| says_would(c)) && order && !mine && !long_ago(c) && !c.ends_with(['了', '過']))
+}
+
+/// "我有時會做完了才說": how they are, not what came of it.
+fn habit(c: &str) -> bool {
+    ["我有時", "我偶爾"].iter().any(|w| c.contains(w)) && !c.contains("我有時間")
+}
+
+/// No number that says how much they did: an "if" may have any, and what they
+/// would do a few ("告訴兩位主管"), but not of people to lead or of results.
+fn no_feats(s: &str) -> bool {
+    let all = clauses(s);
+    let mut would = false;
+    all.iter().all(|c| {
+        would |= says_would(c);
+        let who = ["主管", "管道", "保管", "不管", "儘管", "教練", "教室", "領班", "領取", "簽收"].iter().fold(c.to_string(), |c, w| c.replace(w, ""));
+        let leads = ["帶", "管", "領", "招", "教", "簽", "談下"].iter().any(|w| who.contains(w)) || PROUD.iter().any(|w| c.contains(w));
+        let few = || numbers(c).iter().all(|(n, u)| matches!(u, Unit::Plain | Unit::Counter(_)) && n.parse::<f64>().is_ok_and(|n| n <= 5.0));
+        no_claims(c) || supposes(c) || (would && !leads && !long_ago(c) && !c.contains('已') && few())
+    })
 }
 
 /// "我會承認自己有時…" is how to answer, not an answer. Without those words it
@@ -552,15 +614,14 @@ fn said_aloud(s: &str) -> Option<String> {
 fn owns_up_fairly(s: &str) -> bool {
     const DONE: [&str; 17] = ["做", "遇", "碰", "帶", "管", "用", "待", "跑", "開", "教", "辦", "處理", "負責", "接觸", "操作", "主持", "管理"];
     // Of nothing in particular, it is boasting.
-    let vague = |s: &str| ["", "失敗", "失敗的事", "錯", "出錯", "犯錯", "錯誤", "失誤", "問題", "困難", "挫折", "客訴"].contains(&s.trim_end_matches("這種事").trim_end_matches("的事"));
+    let vague = |s: &str| ["", "失敗", "失敗的事", "錯", "出錯", "犯錯", "錯誤", "失誤", "問題", "困難", "挫折", "客訴"].contains(&s.trim_end_matches("這種事").trim_end_matches("的事")) || ["不成的", "不了的", "不定的", "不滿意"].iter().any(|w| s.contains(w));
     let en = format!(" {} ", s.to_lowercase().replace('’', "'").replace(',', " "));
     let mut special = false;
     let mut own = vec![];
-    let all: Vec<&str> = clauses(s).collect();
+    let all = clauses(s);
     for (i, c) in all.iter().enumerate() {
-        let habit = ["我有時", "我偶爾"].iter().any(|w| c.contains(w)) && !c.contains("我有時間");
         // "如果我沒有收到回覆" is about later.
-        let later = ["如果", "若", "要是", "萬一"].iter().any(|w| c.starts_with(w)) || c.ends_with("的話");
+        let later = supposes(c);
         // Where "我還沒有" is, and what comes after it.
         let denies = c.match_indices('我').filter(|_| !later).find_map(|(at, w)| {
             let mut rest = c[at + w.len()..].trim_start_matches("自己").trim_start_matches("目前").trim_start_matches("以前").trim_start_matches("到現在");
@@ -577,35 +638,46 @@ fn owns_up_fairly(s: &str) -> bool {
             let bad = |s: &str| vague(s) || ["失敗", "出錯", "犯錯", "失誤", "遲到", "流失", "被罵"].iter().any(|w| s.contains(w));
             let ok = if rest.is_empty() {
                 named(topic).is_some_and(|t| !bad(&t))
-            } else if let Some(what) = DONE.iter().find_map(|v| rest.strip_prefix(v)?.strip_prefix('過')) {
+            } else if let Some(what) = DONE.iter().find_map(|v| rest.strip_prefix(v)?.strip_prefix('過')).or(rest.strip_prefix("遇到")).or(rest.strip_prefix("碰到")) {
                 let what = what.trim();
                 !vague(if what.is_empty() { topic } else { what })
             } else {
                 // "我沒把握的部分" is no more than that.
-                ["把握", "熟悉", "學會", "上手", "摸清", "了解"].iter().any(|w| rest.starts_with(w)) || named(rest).is_some_and(|t| !bad(&t) || t == "相關")
+                ["把握", "熟悉", "學會", "上手", "摸清", "了解"].iter().any(|w| rest.starts_with(w)) || rest.strip_prefix("機會").is_some_and(|r| !bad(r) && DONE.iter().chain(&["學", "試", "參與"]).any(|v| r.starts_with(v))) || named(rest).is_some_and(|t| !bad(&t) || t == "相關")
             };
             if !ok {
                 return false;
             }
         }
-        special |= habit || denies.is_some();
+        special |= habit(c) || denies.is_some();
         own.push(denies.is_some());
     }
     let loose = |c: &str| !["會", "先", "再", "想"].iter().any(|w| c.contains(w));
     // "焊接的經驗，我還沒有".
     let topic = |i: usize| own.get(i + 1) == Some(&true) && ["經驗", "案例", "例子"].iter().any(|w| all[i].ends_with(w));
-    if special && all.iter().enumerate().any(|(i, c)| !own[i] && !topic(i) && (sounds_past(c) || (loose(c) && PROUD.iter().any(|w| c.contains(w))))) {
+    if special && all.iter().enumerate().any(|(i, c)| !own[i] && !topic(i) && !yet_to_come(&all, i) && ((sounds_past(c) && !(habit(c) && c.contains('會') && !long_ago(c) && !c.replace("了", "過").ends_with('過'))) || (loose(c) && PROUD.iter().any(|w| c.contains(w))))) {
         return false;
     }
     let denied = [" i haven't ", " i have not ", " i have never "].iter().find_map(|w| en.split_once(w)).map(|(_, rest)| rest);
     if let Some(rest) = denied {
-        let verb = rest.split_whitespace().find(|w| !["yet", "personally", "directly", "formally", "actually", "really"].contains(w)).unwrap_or_default();
-        if !["done", "worked", "used", "handled", "run", "managed", "led", "driven", "dealt", "written", "taught", "built", "seen", "faced", "owned", "operated", "planned"].contains(&verb) {
+        let mut words = rest.split_whitespace().filter(|w| !["yet", "personally", "directly", "formally", "actually", "really"].contains(w));
+        let verb = words.next().unwrap_or_default();
+        // "had a conflict worth describing", but not "had a complaint".
+        let had = verb == "had" && !words.take(4).any(|w| ["complaint", "complaints", "failure", "failures", "mistake", "mistakes", "accident", "accidents", "error", "errors", "problem", "problems", "issue", "issues", "loss", "losses", "customer", "client", "bad", "negative", "unhappy"].contains(&w));
+        if [" failed ", " lost ", " quit "].iter().any(|w| rest.contains(w)) {
+            return false;
+        }
+        if !had && !["done", "worked", "used", "handled", "run", "managed", "led", "driven", "dealt", "written", "taught", "built", "seen", "faced", "owned", "operated", "planned", "tried", "trained", "sold", "supervised", "organised", "organized", "cooked", "coached", "learned"].contains(&verb) {
             return false;
         }
     }
     let habit = en.contains(" i sometimes ");
-    !((denied.is_some() || habit) && [" grew ", " increased ", " won ", " doubled ", " best ", " top ", " achieved ", " delivered ", " saved ", " exceeded ", " but i ", " and i have ", " i was "].iter().any(|w| en.contains(w)))
+    let grew = [" grew ", " increased ", " won ", " doubled ", " achieved ", " exceeded "];
+    !((denied.is_some() || habit)
+        && all.iter().any(|c| {
+            let en = format!(" {} ", c.to_lowercase().replace('’', "'"));
+            !supposes(c) && (grew.iter().any(|w| en.contains(w)) || (!says_would(c) && [" best ", " top ", " delivered ", " saved ", " but i ", " and i have ", " i was "].iter().any(|w| en.contains(w))))
+        }))
 }
 
 /// Without "三年後" or "in three years", if that is what was asked, and next to
@@ -643,14 +715,27 @@ fn puts_off(s: &str, question: &str) -> bool {
 fn only_an_idea(s: &str) -> bool {
     let en = format!(" {} ", s.to_lowercase().replace('’', "'"));
     let would = ["我會", "我建議", "我傾向", "我想先"].iter().any(|w| s.contains(w)) || [" i'd ", " i would ", " i'll ", " i will "].iter().any(|w| en.contains(w));
-    let chars: Vec<char> = s.chars().collect();
+    let all = clauses(s);
     // "管理過", but not "處理過程" or "用過濾".
-    let done = chars.windows(2).enumerate().any(|(i, w)| w[1] == '過' && "做帶用理領行與劃責入建辦寫導推談賣開".contains(w[0]) && !chars.get(i + 2).is_some_and(|c| "程濾多於去高低度期渡".contains(*c)) && !not_yet(&chars[..i]));
+    let done = (0..all.len()).any(|i| {
+        let chars: Vec<char> = all[i].chars().collect();
+        !yet_to_come(&all, i) && chars.windows(2).enumerate().any(|(i, w)| w[1] == '過' && "做帶用理領行與劃責入建辦寫導推談賣開".contains(w[0]) && !chars.get(i + 2).is_some_and(|c| "程濾多於去高低度期渡".contains(*c)) && !not_yet(&chars[..i]))
+    });
+    // "我獨立拿下大客戶，我會…", "I translated it last year, so I would …".
+    let boasts = all.iter().any(|c| {
+        let en = format!(" {} ", c.to_lowercase());
+        let before = ["會", "先", "再", "想", "希望", "未"].iter().any(|w| c.contains(w)) || c.ends_with(['後', '前', '時']) || supposes(c);
+        // "我一個人就解決了", "I turned it around".
+        let over = c.contains('我') && !says_would(c) && !supposes(c) && !habit(c) && !c.contains(['沒', '未']) && (c.ends_with(['了', '過']) || c.contains("已經"));
+        let ed = !says_would(c) && !supposes(c) && en.split(" i ").skip(1).any(|rest| rest.split(' ').next().is_some_and(|w| w.len() > 3 && w.ends_with("ed") && !w.ends_with("eed")));
+        over || ed || en.contains(" i already ") || (c.starts_with('我') && !c.contains('沒') && !before && PROUD.iter().any(|w| c.contains(w))) || (en.contains(" i ") && en.contains(" last year ") && !says_would(c))
+    });
     let claims = done
+        || boasts
         || ["曾", "當時", "我以前", "以前我就", "我之前", "之前我就", "上一份", "上份工作", "前公司", "前一家", "去年", "前年", "我擅長", "我很擅長", "我過去", "過去我", "我們成功", "我成功"].iter().any(|w| s.contains(w))
         || (s.contains("我有") && s.contains("經驗"))
-        || [" i've ", " i have done ", " i have led ", " i have built ", " i led ", " i built ", " i did ", " i managed ", " i worked ", " i ran ", " i created ", " i previously ", " in my last ", " last year ", " in my previous ", " we did ", " my experience "].iter().any(|w| en.contains(w));
-    (would || only_a_wish(s)) && !claims && owns_up_fairly(s) && no_claims(&without_checks(s))
+        || [" i've ", " i have done ", " i have led ", " i have built ", " i led ", " i built ", " i did ", " i managed ", " i worked ", " i ran ", " i created ", " i previously ", " in my last ", " in my previous ", " we did ", " my experience "].iter().any(|w| en.contains(w));
+    (would || only_a_wish(s)) && !claims && owns_up_fairly(s) && no_feats(&without_checks(s))
 }
 
 /// How long it takes to say: 3 for a Chinese character, 5 for a word.
@@ -1189,6 +1274,24 @@ mod tests {
         for bad in ["我很擅長留住熟客，我會主動關心", "I ran the booth last year, so I would do it again", "繡字我還沒有做過，但裁縫我做過再說，我會先學", "我會花 10 分鐘處理完 40 件", "我會花 3 個月導入", "我會花 2 小時講完", "我花 10 分鐘修好，我會照做", "另外兩位我帶過，我會照做", "這 30 人我會帶好", "我會帶兩位新人", "我想換，走到第一名", "我想換，和我帶過的人一起"] {
             assert!(!only_an_idea(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn what_may_happen_isnt_what_was_done() {
+        let wrong = |all: &[&str], ok: bool| all.iter().filter(|s| only_an_idea(s) != ok).map(|s| s.to_string()).collect::<Vec<_>>();
+        let good = [
+            "如果兩件趕不完，我會把時間衝突同時告訴兩位主管，請他們決定順序。", "我有時會急著自己把事情查完才開口，所以我會先設好時間點，到了還沒結果就先回報。", "I haven't had a conflict worth describing yet, so I would start by hearing the other person's concern.",
+            "如果排隊超過 10 分鐘，我會加開一個窗口", "等客人用過，我會再問合不合適", "If the line runs over 10 minutes, I would open a second desk", "我還沒有遇到值得講的衝突，我會先聽對方說完", "我想等手上的案子交接完了再換", "陶藝我還沒有機會做，我會先把釉料認熟了再上手", "I sometimes need a second look, so I would ask for one",
+        ];
+        assert_eq!(wrong(&good, true), [""; 0]);
+        let bad = [
+            "如果像我帶 30 人那樣，我會先分組", "等我做過 30 場之後，我會更快", "When I ran 30 shops, I would check daily", "如果要說，我帶過團隊，我會照做", "我會先盤點，我做過三次", "我會談成兩家客戶", "我會帶兩位新人", "我會先練，業績成長 3,000 萬", "I would sell 3,000 units",
+            "我有時會太急，所以我會先學，結果一週就考到了", "我有時會太急，成功談到大案，所以我會先問", "我有時會太急，去年已經改了，所以我會先問", "遇到過三次，我會照做", "潛水我還沒有做過，我會先學，也已經考到證照了", "我獨立拿下大客戶，我會把做法帶過來", "I restored a whole house last year, so I would start quickly", "我還沒有遇到問題，我會繼續",
+            "I haven't had a complaint, so I would keep going", "I haven't had a single failure, so I would keep going", "I sometimes rush, so I would slow down and sales grew", "我想等一下，我把客戶救回來了",
+            "我會請三位主管來，他們都被我教過", "碰到難題，我一個人就解決了，我會照舊", "我還沒有遇到談不成的客戶，我會繼續", "我還沒有機會失手，我會保持", "我會先看報表，因為我已經讓三家店賺錢", "我會再努力，已經連續五季達標",
+            "If you need proof, I turned around two shops, so I would do it again", "I haven't had a bad review, so I would keep it up", "I haven't trained anyone who failed, so I would keep my method", "I would bring two teams I already built",
+        ];
+        assert_eq!(wrong(&bad, false), [""; 0]);
     }
 
     #[test]
