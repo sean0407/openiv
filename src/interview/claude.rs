@@ -41,6 +41,13 @@ use serde_json::Value;
 
 use super::budget::Usage;
 
+/// What a `Trouble` says.
+const BUSY: &str = "Claude is busy. Try again in a moment.";
+const ACCOUNT: &str = "The Claude account's credit or limit is used up. Look in Claude Console.";
+const THE_KEY: &str = "Claude doesn't take this API key. Save another one.";
+const NO_CONNECTION: &str = "There is no connection to Claude. Check the network and try again.";
+const OTHER: &str = "Claude couldn't do this. Try again later.";
+
 /// Why a call failed, and what that means for the next one.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Trouble {
@@ -201,12 +208,13 @@ impl Call {
                 }
                 // The body of an error.
                 Raw::Bytes(_, b) => self.buf.extend(b),
-                Raw::End(200, _, None) => out.push(Out::Failed(later("the answer broke off"))),
+                Raw::End(200, _, None) => out.push(Out::Failed(later(NO_CONNECTION))),
                 Raw::End(status, wait, None) => out.push(Out::Failed(refused(status, wait, &self.buf))),
                 Raw::End(status, _, Some((code, words))) => {
+                    eprintln!("rec: interview: no connection to Claude: {words} ({code})");
                     // Not connected, no such host, can't connect: never sent.
                     self.reached = status != 0 || !matches!(code, -1009 | -1003 | -1004);
-                    out.push(Out::Failed(later(&words)));
+                    out.push(Out::Failed(later(NO_CONNECTION)));
                 }
             }
         }
@@ -224,7 +232,7 @@ impl Call {
                 self.stop = v["delta"]["stop_reason"].as_str().map(Into::into);
             }
             "message_stop" => return Some(Out::Done(self.stop.take().unwrap_or_default())),
-            "error" => return Some(Out::Failed(later(v["error"]["message"].as_str().unwrap_or("error")))),
+            "error" => return Some(Out::Failed(later(BUSY))),
             _ => {}
         }
         None
@@ -253,8 +261,18 @@ fn later(why: &str) -> Trouble {
 fn refused(status: u16, wait: Option<u64>, body: &[u8]) -> Trouble {
     let v: Value = serde_json::from_slice(body).unwrap_or_default();
     let e = &v["error"];
-    let why = format!("{} ({status})", e["message"].as_str().unwrap_or("Claude refused"));
+    // Not its words: they may repeat what was sent.
+    eprintln!("rec: interview: Claude refused ({status})");
     let spent = e["details"]["error_code"] == "enforced_spend_limit_reached";
+    let words = e["message"].as_str().unwrap_or("").to_lowercase();
+    let why = match status {
+        _ if spent || status == 402 => ACCOUNT,
+        400 if words.contains("credit balance") || words.contains("usage limits") => ACCOUNT,
+        401 | 403 => THE_KEY,
+        429 | 500.. => BUSY,
+        _ => OTHER,
+    }
+    .to_string();
     match status {
         429 | 500.. if !spent => Trouble::Later(Duration::from_secs(wait.unwrap_or(2).clamp(1, 300)), why),
         _ => Trouble::Never(why),

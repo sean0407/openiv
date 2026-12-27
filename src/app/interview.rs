@@ -905,13 +905,13 @@ impl State {
     /// The review button, pressed as soon as it is over (self-test).
     pub fn review_at_end(&mut self) {
         let Some(lines) = self.live.as_ref().filter(|l| l.is_over() && self.review.is_none()).map(|l| l.log().lines.clone()) else { return };
-        self.review = Some(review::start(Setup::real(), &lines, self.facts.cards(&self.cards, &self.job), &self.job, Arc::new(super::wake)));
+        self.review = Some(review::start(Setup::real(), &lines, self.facts.anew(&self.cards, &self.job), &self.job, Arc::new(super::wake)));
     }
 
     /// For the window's self-test.
     pub fn review_for_test(&mut self) {
         let lines = [Line { text: "你怎麼處理幻覺".into(), ..Line::default() }];
-        self.review = Some(review::start(Setup::real(), &lines, self.facts.cards(&self.cards, &self.job), &self.job, Arc::new(super::wake)));
+        self.review = Some(review::start(Setup::real(), &lines, self.facts.anew(&self.cards, &self.job), &self.job, Arc::new(super::wake)));
     }
 
     /// The window closes: nothing goes on listening unseen, and the text and
@@ -1204,7 +1204,7 @@ fn practicing(ui: &mut Ui, st: &mut State) {
         _ => {}
     }
     let working = matches!(now, Some((_, import::State::Working)));
-    let cards = st.cards.iter().any(|c| !c.points.trim().is_empty());
+    let cards = st.facts.cards(&st.cards, &st.job).iter().any(|c| !c.points.trim().is_empty());
     let some = !st.job.trim().is_empty() || cards;
     w::card(ui, |ui| {
         w::row(ui, "A short interview for this job", |ui| {
@@ -1382,6 +1382,9 @@ fn saved(ui: &mut Ui, st: &mut State) {
                 return;
             }
             st.deleting = sure;
+            if sure {
+                facts_view::stays(ui, &st.facts, None);
+            }
             return;
         };
         ui.add(Label::new(RichText::new(past_title(&p)).font(theme::semibold(BODY + 1.0))).wrap());
@@ -1402,6 +1405,9 @@ fn saved(ui: &mut Ui, st: &mut State) {
             return;
         }
         st.deleting = sure;
+        if sure && its.is_empty() {
+            facts_view::stays(ui, &st.facts, Some((p.at, p.practice)));
+        }
         ui.add_space(8.0);
         if let Some(s) = &p.score {
             score_view::show(ui, &score::State::Done(s.clone()), None, 0.0);
@@ -1439,6 +1445,9 @@ fn kept(ui: &mut Ui, st: &mut State, log: &Log) {
                     st.deleting = sure;
                 }
             });
+            if st.deleting {
+                facts_view::stays(ui, &st.facts, Some((log.at, log.practice.is_some())));
+            }
         });
         ui.add_space(10.0);
     } else if log.practice.is_some() && !log.lines.is_empty() {
@@ -1522,7 +1531,7 @@ fn reviewed(ui: &mut Ui, st: &mut State, log: &Log) {
         w::card(ui, |ui| {
             w::row(ui, "How did each answer go?", |ui| {
                 if ui.add_enabled(st.has_key, Button::new(t("Review"))).clicked() {
-                    st.review = Some(review::start(Setup::real(), &log.lines, st.facts.cards(&st.cards, &st.job), &st.job, Arc::new(super::wake)));
+                    st.review = Some(review::start(Setup::real(), &log.lines, st.facts.anew(&st.cards, &st.job), &st.job, Arc::new(super::wake)));
                 }
             });
             let cost = format!("{:.2}", review::most(&log.lines, &st.facts.cards(&st.cards, &st.job), &st.job) + 0.005);
@@ -3112,8 +3121,8 @@ fn suggested(ui: &mut Ui, c: &Shown, sent: &[Card]) {
         Ai::Limit => trouble(ui, t("The month's limit is reached, so Claude is off. Text and cards go on.").into()),
         // It is trying again.
         Ai::Failed(_) if c.thinking => {}
-        Ai::Failed(e) => trouble(ui, tf("Claude didn't answer: {}", &[e])),
-        Ai::Stopped(e) => trouble(ui, tf("Claude is off: {}", &[e])),
+        Ai::Failed(e) => trouble(ui, tf("Claude didn't answer: {}", &[&t(e)])),
+        Ai::Stopped(e) => trouble(ui, tf("Claude is off: {}", &[&t(e)])),
     }
     let small = |text: String, color| Label::new(RichText::new(text).size(SECONDARY).color(color)).wrap();
     ui.horizontal(|ui| {
@@ -3179,7 +3188,8 @@ fn suggested(ui: &mut Ui, c: &Shown, sent: &[Card]) {
                 job.append(&point.text, 0.0, line(egui::FontId::proportional(17.0), color, 25.0));
                 ui.add(Label::new(job).wrap());
                 for q in quotes {
-                    card_says(ui, (&a.question, i), &point.text, &q.text);
+                    let own = if crate::interview::facts::from_of(sent, q.card).is_some() { "From your memory: {}" } else { "Your card: {}" };
+                    card_says(ui, (&a.question, i), own, &point.text, &q.text);
                 }
             });
         }
@@ -3227,18 +3237,18 @@ fn marked(ui: &mut Ui, text: &str) {
     ui.add_space(2.0);
 }
 
-/// What their card says, to hold the sentence `said` against: the line of it
+/// What their card or their memory says (`own` is the text around it), to hold the sentence `said` against: the line of it
 /// that the sentence is from, and the rest with a click or a key. A line is
 /// never cut, as what is left out may be what limits it: without room for it
 /// all of them show, and there is nothing to close. Of a very long one nothing
 /// shows until it is opened.
-fn card_says(ui: &mut Ui, of: (&str, usize), said: &str, text: &str) {
+fn card_says(ui: &mut Ui, of: (&str, usize), own: &str, said: &str, text: &str) {
     let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
     // Quieter than the sentence, and still easy to read.
     let color = theme::pal(ui).text.lerp_to_gamma(ui.visuals().panel_fill, 0.25);
     let (font, bold) = (egui::FontId::proportional(SECONDARY + 1.0), theme::semibold(SECONDARY + 1.0));
     let wide = |s: String, font: &egui::FontId| ui.painter().layout_no_wrap(s, font.clone(), color).size().x;
-    let whole = tf("Your card: {}", &[&lines.join("／")]);
+    let whole = tf(own, &[&lines.join("／")]);
     let long = crate::interview::coach::long(text);
     let short = if long {
         t("It is long. Open it to compare").to_string()
@@ -3247,7 +3257,7 @@ fn card_says(ui: &mut Ui, of: (&str, usize), said: &str, text: &str) {
         let dots = |more: bool| if more { "…" } else { "" };
         format!("{}{}{}", dots(n > 0), lines.get(n).unwrap_or(&""), dots(n + 1 < lines.len()))
     };
-    let short = tf("Your card: {}", &[&short]);
+    let short = tf(own, &[&short]);
     let room = ui.available_width() - 1.0;
     if !long && (wide(whole.clone(), &font) <= room || lines.len() < 2 || wide(short.clone(), &font) + wide(format!("  {}", t("More")), &bold) > room) {
         ui.add(Label::new(RichText::new(whole).font(font).color(color)).wrap());

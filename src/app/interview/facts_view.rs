@@ -171,8 +171,10 @@ pub(super) struct Desk {
     pub along: Option<(i64, bool)>,
     /// Claude looks for facts in the interview that is over.
     search: Option<Running<Found>>,
-    /// What it found, and what became of it.
+    /// What it found, and what became of it; first what came of the searches
+    /// before, all of it decided.
     items: Vec<Item>,
+    before: usize,
     /// What looking costs at most.
     most: Option<f64>,
     edit: Option<Edit>,
@@ -238,6 +240,7 @@ impl Desk {
             along: None,
             search: None,
             items: vec![],
+            before: 0,
             most: None,
             edit: None,
             sure: None,
@@ -265,9 +268,8 @@ impl Desk {
 
     /// The cards for a review, with the facts as they are on the disk now. What
     /// the interview got stays in `sent`.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn anew(&mut self, cards: &[Card], job: &str) -> Vec<Card> {
-        // Not built yet.
+        self.refresh();
         self.cards(cards, job)
     }
 
@@ -279,7 +281,7 @@ impl Desk {
     /// The interview is gone, and with it what wasn't confirmed.
     pub fn again(&mut self) {
         (self.search, self.most, self.along) = (None, None, None);
-        self.items.clear();
+        (self.items, self.before) = (vec![], 0);
         self.sent.clear();
         self.close();
     }
@@ -347,11 +349,11 @@ fn disagrees(ui: &mut Ui, all: &[Clash]) {
 pub(super) fn after(ui: &mut Ui, d: &mut Desk, agreed: Option<Agreed>, log: &Log, cards: &[Card], has_key: bool, setup: impl FnOnce() -> Setup) {
     let Some(agreed) = agreed.filter(|a| facts::may(*a, log)) else { return };
     label(ui, "What did you say that is worth remembering?");
+    // Going over all of the text takes too long for every frame.
+    let most = format!("{:.2}", *d.most.get_or_insert_with(|| facts::most(log)) + 0.005);
     let Some(search) = &d.search else {
-        // Going over all of the text takes too long for every frame.
-        let most = *d.most.get_or_insert_with(|| facts::most(log));
         w::card(ui, |ui| {
-            w::hint(ui, &tf("Only what you said goes to Claude, not what they said or asked. It costs at most US${}. Nothing is remembered until you confirm it.", &[&format!("{:.2}", most + 0.005)]));
+            w::hint(ui, &tf("Only what you said goes to Claude, not what they said or asked. It costs at most US${}. Nothing is remembered until you confirm it.", &[&most]));
             if ui.add_enabled(has_key, Button::new(t("Look for Facts"))).clicked() {
                 d.search = facts::find(setup, agreed, log, &d.facts, Arc::new(crate::app::wake));
             }
@@ -360,14 +362,17 @@ pub(super) fn after(ui: &mut Ui, d: &mut Desk, agreed: Option<Agreed>, log: &Log
         return;
     };
     let (found, state) = search.now();
-    for new in found.news.into_iter().skip(d.items.len()) {
-        d.items.push(Item { text: new.text().into(), new, trouble: None, done: None });
+    for new in found.news.iter().skip(d.items.len() - d.before) {
+        d.items.push(Item { text: new.text().into(), new: new.clone(), trouble: None, done: None });
     }
     if state == State::Working {
         text(ui, t("Claude is going through what you said…"), SECONDARY + 1.0, theme::accent());
+        small(ui, t("If you leave now it stops: what it cost so far counts, and nothing it found is kept."));
     }
     if !d.items.is_empty() {
         small(ui, t("These are only possible facts. Confirm what really happened: what you read aloud from a suggestion may be here too. What you don't confirm is gone when you leave."));
+        ui.add_space(4.0);
+        small(ui, t("Please don't remember other people's private details or company secrets. OpenIV can't tell them."));
         ui.add_space(6.0);
     }
     let known = d.known(cards);
@@ -387,19 +392,31 @@ pub(super) fn after(ui: &mut Ui, d: &mut Desk, agreed: Option<Agreed>, log: &Log
         small(ui, tf("{} were left out: they don't match what you said.", &[&found.dropped]));
     }
     if found.cut {
-        small(ui, t("There was too much to send, so some of what you said was left out."));
+        small(ui, t("Some of what you said wasn't sent: there was too much, or what they said was in the same line."));
     }
-    match state {
-        State::Working => {}
-        State::Done(_) if d.items.is_empty() => small(ui, t("Claude found nothing new to remember.")),
-        State::Done(_) => {}
+    let whole = match &state {
+        State::Working | State::Done(true) => true,
+        State::Done(false) => {
+            problem(ui, t("Claude didn't finish, so some facts may be missing."));
+            false
+        }
         State::Failed(e) => {
-            problem(ui, tf("Claude didn't answer: {}", &[&t(&e)]));
-            // What came before it failed is theirs to decide first.
-            if d.items.iter().all(|i| i.done.is_some()) && ui.button(t("Try Again")).clicked() {
-                d.search = None;
-                d.items.clear();
-            }
+            problem(ui, tf("Claude didn't answer: {}", &[&t(e)]));
+            false
+        }
+    };
+    if state == State::Done(true) && found.news.is_empty() {
+        small(ui, t("Claude found nothing new to remember."));
+    } else if !whole && d.items.iter().any(|i| i.done.is_none()) {
+        // What came is theirs to decide first.
+        small(ui, t("Once you have decided on the ones above, you can try again."));
+    } else if !whole {
+        small(ui, tf("Another try costs at most US${}.", &[&most]));
+        if ui.add_enabled(has_key, Button::new(t("Try Again"))).clicked() {
+            // As Claude put them, too: it may say the same once more.
+            let known: Vec<Fact> = d.facts.iter().cloned().chain(d.items.iter().map(|i| i.new.fact(i.new.text()))).collect();
+            d.before = d.items.len();
+            d.search = facts::find(setup, agreed, log, &known, Arc::new(crate::app::wake));
         }
     }
     ui.add_space(12.0);
@@ -409,6 +426,7 @@ pub(super) fn after(ui: &mut Ui, d: &mut Desk, agreed: Option<Agreed>, log: &Log
 fn possible(ui: &mut Ui, i: usize, item: &mut Item, known: &Known, store: &Store) -> bool {
     ui.label(RichText::new(t("To confirm")).font(theme::semibold(SECONDARY + 1.0)).color(ORANGE));
     field(ui, ("possible", i), &mut item.text);
+    small(ui, t("Claude put this in its own words. Compare it with what you said."));
     small(ui, tf("You said: “{}”", &[&item.new.said()]));
     let clashes = known.clashes(&item.new.fact(&item.text));
     if !clashes.is_empty() {
@@ -546,6 +564,17 @@ pub(super) fn also(ui: &mut Ui, d: &Desk, at: i64, practice: bool, on: &mut bool
     w::card(ui, |ui| w::row(ui, &tf("Also delete its {} facts", &[&ids.len()]), |ui| w::switch(ui, on, true)));
     ui.add_space(8.0);
     if *on { ids } else { vec![] }
+}
+
+/// What to know before the second click on Delete: what is remembered isn't
+/// deleted with `it` (`Past::at` and `practice`; None: with all of them).
+pub(super) fn stays(ui: &mut Ui, d: &Desk, it: Option<(i64, bool)>) {
+    let unread = d.facts.is_empty() && d.trouble.is_some();
+    if unread {
+        w::hint(ui, "The memory file can't be read, and what is remembered isn't deleted with it. To delete that, go to “My memory” on the page before an interview and press “Delete All…”.");
+    } else if d.facts.iter().any(|f| it.is_none_or(|it| it == (f.at, f.practice))) {
+        w::hint(ui, "What is remembered isn't deleted with it. To delete that, go to “My memory” on the page before an interview.");
+    }
 }
 
 /// What the answer is from: the sentences, and the card or the interview.

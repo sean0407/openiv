@@ -253,7 +253,6 @@ pub const ROOM: usize = 20_000;
 pub const FOUND: usize = 10;
 /// Characters or words in a row that the other side said too, so that it isn't
 /// only the question taken up again.
-#[allow(dead_code)] // Not built yet: goes with the first use.
 pub const ECHO: usize = 8;
 /// A bigger file isn't ours.
 pub const BYTES: u64 = 4_000_000;
@@ -425,6 +424,7 @@ const RULES: &str = "\
 - 他說沒有、不是、不會的，要照樣寫成沒有、不是、不會，不可以寫成相反的意思。
 - 打算、假設、客套話、對這份工作的看法、別人做的事，都不算。
 - 不寫私事：聯絡方式、地址、證號、密碼、年齡、婚姻、家庭、健康、宗教、政治、薪水。
+- 不寫別人的姓名和個資，也不寫未公開的客戶、產品、營收這類公司機密。
 
 怎麼寫：
 - 一條只說一件事，用「我」的角度，一句話，60 字以內，單獨看也懂。用他說話的語言，中文一律用繁體中文。
@@ -439,8 +439,13 @@ const RULES: &str = "\
 /// the first that has room; and whether some of it is missing.
 fn told(log: &Log) -> (Vec<String>, bool) {
     let clean = secrets::told(&log.lines);
-    let all: Vec<&str> = clean.iter().filter(|l| l.who == Who::Me && letters(&l.text) > 0).map(|l| l.text.trim()).collect();
-    let fits: Vec<&str> = all.iter().copied().filter(|l| l.chars().count() <= SAID).collect();
+    let them: String = log.lines.iter().filter(|l| l.who == Who::Them).map(|l| l.text.clone() + "\n").collect();
+    let theirs: Vec<Vec<String>> = log.practice.iter().flat_map(|p| &p.questions).chain([&them]).map(|s| units(s)).collect();
+    let theirs: HashSet<&[String]> = theirs.iter().flat_map(|u| u.windows(ECHO)).collect();
+    // As it was heard: what is out of it may be theirs, too.
+    let echoes = |heard: &str| units(heard).windows(ECHO).any(|w| theirs.contains(w));
+    let all: Vec<(&str, &str)> = log.lines.iter().zip(&clean).filter(|(l, c)| l.who == Who::Me && letters(&c.text) > 0).map(|(l, c)| (l.text.as_str(), c.text.trim())).collect();
+    let fits: Vec<&str> = all.iter().filter(|(heard, l)| l.chars().count() <= SAID && !echoes(heard)).map(|l| l.1).collect();
     let mut room = ROOM;
     let n = fits
         .iter()
@@ -454,6 +459,47 @@ fn told(log: &Log) -> (Vec<String>, bool) {
         })
         .count();
     (fits[fits.len() - n..].iter().map(|l| l.to_string()).collect(), n < all.len())
+}
+
+/// Chinese characters, and words and numbers of other letters.
+fn units(s: &str) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    let mut inside = false;
+    for c in s.chars().flat_map(char::to_lowercase) {
+        if is_hanzi(c) || c.is_alphanumeric() && !inside {
+            out.push(c.into());
+        } else if c.is_alphanumeric() {
+            out.last_mut().unwrap().push(c);
+        }
+        inside = c.is_alphanumeric() && !is_hanzi(c);
+    }
+    out
+}
+
+/// Whether these words are somewhere in the line without a no before them in the
+/// same clause. Only letters count, as in `spoken`.
+fn undenied(quote: &str, line: &str) -> bool {
+    let line: Vec<char> = line.replace('’', "'").chars().map(|c| c.to_ascii_lowercase()).collect();
+    let quote: Vec<char> = quote.chars().filter(|c| c.is_alphanumeric()).map(|c| c.to_ascii_lowercase()).collect();
+    let letters: Vec<usize> = (0..line.len()).filter(|i| line[*i].is_alphanumeric()).collect();
+    letters.windows(quote.len().max(1)).filter(|w| w.iter().map(|i| &line[*i]).eq(&quote)).any(|w| {
+        let digit = |i: Option<usize>| i.and_then(|i| line.get(i)).is_some_and(char::is_ascii_digit);
+        // "3.5" and "1,200" go on.
+        let ends = |i: usize| "，。；：！？".contains(line[i]) || ",.;:!?".contains(line[i]) && !(digit(i.checked_sub(1)) && digit(Some(i + 1)));
+        let from = (0..w[0]).rev().find(|i| ends(*i)).map_or(0, |i| i + 1);
+        let mut clause: String = line[from..w[0]].iter().collect();
+        // Not a no, though it looks like one.
+        for w in ["不只", "不但", "不僅", "不錯", "不斷", "差不多", "特別", "未來", "無論", "非常", "not only"] {
+            clause = clause.replace(w, " ");
+        }
+        for w in ["但", "可是", "不過", "而是", "所以"] {
+            clause = clause.replace(w, "，");
+        }
+        let clause = clause.rsplit('，').next().unwrap_or("");
+        let words: Vec<&str> = clause.split(|c: char| !c.is_ascii_alphanumeric() && c != '\'').collect();
+        let words = words.rsplit(|w| ["but", "so", "although"].contains(w)).next().unwrap_or(&[]);
+        !clause.contains(['不', '沒', '無', '未', '別', '非']) && !words.iter().any(|w| ["no", "not", "never", "without", "cannot"].contains(w) || w.ends_with("n't"))
+    })
 }
 
 fn request(said: &[String]) -> Value {
@@ -492,7 +538,7 @@ pub fn find(setup: impl FnOnce() -> Setup, agreed: Agreed, log: &Log, known: &[F
         let Some((n, text, quote)) = pointed(line) else { return };
         let from = n.checked_sub(1).and_then(|n| said.get(n));
         let text = one_line(text);
-        let sound = |said: &&String| spoken(quote, said) && !theirs.contains(&bare(quote)) && holds(&text, &Card { points: said.to_string(), ..Card::default() }) && check(&text).is_ok();
+        let sound = |said: &&String| spoken(quote, said) && undenied(quote, said) && !theirs.contains(&bare(quote)) && holds(&text, &Card { points: said.to_string(), ..Card::default() }) && check(&text).is_ok();
         let Some(said) = from.filter(sound) else {
             f.dropped += 1;
             return;
@@ -738,8 +784,81 @@ impl Store {
 struct Count {
     /// As it is written, for `holds`.
     number: String,
+    /// The same for all units of a kind ("分鐘", "小時"), and how many of the
+    /// smallest there are; None if that can't be told.
     unit: String,
+    many: Option<f64>,
     about: HashSet<String>,
+}
+
+/// The same thing in the other language, and what of it is counted either way.
+const IN_ENGLISH: [(&str, &str); 11] = [
+    ("team", "團隊"), ("customer", "客戶"), ("client", "客戶"), ("order", "訂單"), ("error", "錯誤"), ("cost", "成本"), ("revenue", "營收"), ("reply", "回覆"), ("replie", "回覆"), ("response", "回覆"), ("project", "專案"),
+];
+const COUNTED: [&str; 3] = ["客戶", "訂單", "專案"];
+
+/// What `s` begins with, if it is one of `COUNTED`.
+fn counted(s: &[char]) -> Option<&'static str> {
+    let s: String = s.iter().skip_while(|c| " 的".contains(**c)).take(10).collect();
+    COUNTED.into_iter().find(|w| s.starts_with(w) || IN_ENGLISH.iter().any(|(en, zh)| zh == w && s.starts_with(en)))
+}
+
+/// Units that measure the same, in the smallest of them.
+fn measure(unit: &str) -> (&str, f64) {
+    match unit {
+        "分鐘" | "分" => ("秒", 60.0),
+        "小時" => ("秒", 3600.0),
+        "週" => ("天", 7.0),
+        "年" => ("個月", 12.0),
+        u => (u, 1.0),
+    }
+}
+
+/// Half an hour as a number, but not in "一個半小時".
+fn half_hours(line: &str) -> String {
+    let (mut out, mut rest) = (String::new(), line);
+    while let Some((i, w)) = ["半個小時", "半小時"].iter().filter_map(|w| Some((rest.find(w)?, w))).min() {
+        out += &rest[..i];
+        out += if out.ends_with('個') { w } else { "30 分鐘" };
+        rest = &rest[i + w.len()..];
+    }
+    out + rest
+}
+
+/// How much a number is that `s` begins with: "30,000", "3k", "3 萬", "兩百五十".
+/// None if it goes on in a way that may mean something else ("三萬五").
+fn amount(s: &str) -> Option<f64> {
+    let s: String = s.chars().filter(|c| !", ".contains(*c)).collect();
+    let end = s.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(s.len());
+    let (mut out, mut rest) = (0.0, &s[end..]);
+    if end > 0 {
+        out = s[..end].parse().ok()?;
+    } else {
+        // The last digit, and what was before it.
+        let (mut digit, mut last) = (None, 1.0);
+        while let Some(c) = rest.chars().next() {
+            if let Some(n) = "一二三四五六七八九".chars().position(|d| d == c).or((c == '兩').then_some(1)) {
+                if digit.replace(n as f64 + 1.0).is_some() {
+                    return None;
+                }
+            } else if let Some(by) = [('十', 10.0), ('百', 100.0), ('千', 1000.0)].iter().find(|b| b.0 == c).map(|b| b.1) {
+                out += digit.take().unwrap_or(1.0) * by;
+                last = by;
+            } else {
+                break;
+            }
+            rest = &rest[c.len_utf8()..];
+        }
+        // "兩百五"
+        if rest.len() == s.len() || digit.is_some() && last > 10.0 {
+            return None;
+        }
+        out += digit.unwrap_or(0.0);
+    }
+    while let Some((w, by)) = [("thousand", 1e3), ("million", 1e6), ("billion", 1e9), ("k", 1e3), ("百", 1e2), ("千", 1e3), ("萬", 1e4), ("億", 1e8)].iter().find(|w| rest.starts_with(w.0)) {
+        (out, rest) = (out * by, &rest[w.len()..]);
+    }
+    (!rest.starts_with(|c: char| c.is_ascii_digit() || "一二兩三四五六七八九十".contains(c))).then_some(out)
 }
 
 /// Says nothing about what a line is about.
@@ -803,13 +922,14 @@ fn unit(rest: &[char]) -> Option<(String, usize)> {
 
 /// The numbers of a line that count something.
 fn counts(line: &str) -> Vec<Count> {
+    let line = half_hours(line);
     let wide = |c: char| if ('\u{ff01}'..='\u{ff5e}').contains(&c) { char::from_u32(c as u32 - 0xfee0).unwrap_or(c) } else { c };
     let c: Vec<char> = line.to_lowercase().chars().map(|c| if c.is_whitespace() { ' ' } else { wide(c) }).collect();
     let digit = |i: usize| c.get(i).is_some_and(char::is_ascii_digit);
     let hanzi = |c: char| "一二兩三四五六七八九十百千".contains(c);
     // What each part is about, without its numbers; and which part they are in.
     let mut parts = vec![String::new()];
-    let mut found: Vec<(usize, String, String)> = vec![];
+    let mut found: Vec<(usize, String, String, Option<&str>, char)> = vec![];
     let mut i = 0;
     while i < c.len() {
         let run = |from: usize, is: &dyn Fn(usize) -> bool| (from..c.len()).find(|i| !is(*i)).unwrap_or(c.len());
@@ -841,7 +961,7 @@ fn counts(line: &str) -> Vec<Count> {
         // "3 萬", "2 million".
         let space = run(to, &|n| c[n] == ' ');
         let more = run(space, &|n| "百千萬億".contains(c[n]));
-        let more = if more > space { more } else { ["thousand", "million", "billion"].iter().find(|w| c[space..].iter().take(w.len()).copied().eq(w.chars())).map_or(to, |w| space + w.len()) };
+        let more = if more > space { more } else { ["thousand", "million", "billion", "k"].iter().find(|w| c[space..].iter().take(w.len()).copied().eq(w.chars()) && (**w != "k" || !c.get(space + 1).is_some_and(|c| c.is_ascii_alphanumeric()))).map_or(to, |w| space + w.len()) };
         to = more.max(to);
         let number: String = c[i..to].iter().collect();
         // "兩成二" is 22%.
@@ -869,7 +989,10 @@ fn counts(line: &str) -> Vec<Count> {
             continue;
         }
         if let Some(u) = unit.filter(|_| !only_names && !(year && !own.contains('%') && !own.ends_with('元') && !own.ends_with('人'))) {
-            found.push((parts.len() - 1, own, u));
+            let by = c[to..].iter().copied().find(|c| *c != ' ').unwrap_or(' ');
+            // "500 張訂單", "300 orders"
+            let of = counted(&c[end..]).filter(|_| "張筆位個".contains(by) || counted(&c[to..]).is_some());
+            found.push((parts.len() - 1, own, u, of, by));
         }
         parts.last_mut().unwrap().push(' ');
         i = end;
@@ -880,13 +1003,25 @@ fn counts(line: &str) -> Vec<Count> {
     let leads = |n: usize| ["帶", "管理", "團隊", "team", "led ", "manage"].iter().any(|w| parts[n].contains(w));
     found
         .into_iter()
-        .map(|(n, number, unit)| {
+        .map(|(n, number, mut unit, thing, by)| {
             let of = near(n);
             let mut about = topics[of].clone();
             if unit == "人" && (leads(n) || leads(of)) {
                 about.insert("團隊".into());
             }
-            Count { number, unit, about }
+            for (en, zh) in IN_ENGLISH {
+                if about.contains(en) {
+                    about.insert(zh.into());
+                }
+            }
+            // However it is counted: "訂單每月 500 張".
+            let loose = [("張筆", "訂單"), ("位名人", "客戶")].into_iter().find(|(w, of)| w.contains(by) && about.contains(*of) && !about.contains("團隊")).map(|w| w.1);
+            if let Some(thing) = thing.or(loose) {
+                about.insert(thing.into());
+                unit = thing.into();
+            }
+            let (kind, by) = measure(&unit);
+            Count { many: amount(&number).filter(|_| kind != "%").map(|n| n * by), unit: kind.into(), number, about }
         })
         .collect()
 }
@@ -894,7 +1029,10 @@ fn counts(line: &str) -> Vec<Count> {
 /// They count the same thing, and it isn't as many. One that has all the
 /// numbers of the other only says more.
 fn differ(a: &[Count], b: &[Count]) -> bool {
-    let equal = |x: &Count, y: &Count| x.unit == y.unit && (x.number == y.number || holds(&x.number, &Card { points: y.number.clone(), ..Card::default() }));
+    let equal = |x: &Count, y: &Count| x.unit == y.unit && match (x.many, y.many) {
+        (Some(a), Some(b)) => (a - b).abs() <= a.max(b) * 1e-6,
+        _ => x.number == y.number || holds(&x.number, &Card { points: y.number.clone(), ..Card::default() }),
+    };
     a.iter().any(|x| {
         let mut other = b.iter().filter(|y| y.unit == x.unit && !y.about.is_disjoint(&x.about)).peekable();
         other.peek().is_some() && !b.iter().any(|y| equal(x, y)) && other.any(|y| !a.iter().any(|x| equal(x, y)))
