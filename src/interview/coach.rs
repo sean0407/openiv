@@ -628,24 +628,13 @@ fn shares(s: &str) -> String {
     [("一半", "50%"), ("減半", "減50%"), ("砍半", "砍50%"), (" half", " 50%"), (" by a quarter", " by 25%"), ("第一名", "1 名"), (" first place", " 1 名")].iter().fold(s.to_lowercase(), |s, (word, n)| s.replace(word, n))
 }
 
-/// The most of a card that is shown for one sentence: about 60 Chinese
-/// characters.
+/// Lines of a card that show together are no longer than about 60 Chinese
+/// characters, and a line that is longer shows by itself.
 const QUOTE: usize = 180;
 
-/// Where the parts of `points` are.
-fn parts(points: &str) -> Vec<(usize, usize)> {
-    let (mut out, mut from, mut long) = (vec![], 0, (0, false));
-    for (i, c) in points.char_indices() {
-        let next = i + c.len_utf8();
-        let stop = "\n，。；！？;".contains(c) || (",.!?".contains(c) && !points[next..].starts_with(|c: char| c.is_ascii_digit()));
-        long = longer(long, c);
-        if stop || long.0 > QUOTE {
-            out.push((from, i));
-            (from, long) = if stop { (next, (0, false)) } else { (i, longer((0, false), c)) };
-        }
-    }
-    out.push((from, points.len()));
-    out
+/// Whether what a card says is too long to show before it is asked for.
+pub fn long(quote: &str) -> bool {
+    length(quote) > QUOTE
 }
 
 /// The same thing is counted, or `n` doesn't say what.
@@ -676,87 +665,41 @@ fn common(s: &str) -> impl Fn(&str) -> HashMap<String, usize> + use<> {
     }
 }
 
-/// What takes something back: a line isn't shown without it.
-const LIMITS: [&str; 34] = [
-    "不到", "不是", "不足", "不超過", "不含", "沒", "並非", "尚未", "並未", "從未", "未達", "未滿", "少於", "只有", "只是", "僅", "大約", "協助", "參與", "除了", " not ", "n't ", " no ", " never ", " only ", " under ", " less than ", " about ", " almost ", " nearly ", " without ", " except ", " helped ", " assisted ",
-];
-
-/// The lines of `points` that `s` is about, word for word: what shares the most
-/// words and numbers with it. Of a line that is longer than `QUOTE`, as much
-/// as there is room for, and what limits it. Then where its other numbers are.
+/// The lines of the card that `s` is about, word for word and whole, as what is
+/// left out may be what limits it: those that share the most words and numbers
+/// with it, and then where its other numbers are.
 fn quotes<'a>(s: &str, card: &'a Card) -> Vec<&'a str> {
-    let points = card.points.as_str();
-    // Whole lines, or the parts of a long one; the line, from where to where,
-    // and how long.
-    let (mut units, mut at): (Vec<(usize, usize, usize, usize)>, _) = (vec![], 0);
-    for (n, l) in points.split('\n').enumerate() {
-        let all = if length(l) <= QUOTE { vec![(0, l.len())] } else { parts(l) };
-        units.extend(all.into_iter().map(|(a, b)| (n, at + a, at + b, length(&l[a..b]))).filter(|u| u.3 > 0));
+    let (points, common) = (card.points.as_str(), common(s));
+    // From where to where each is, how long, and what it shares.
+    let mut at = 0;
+    let lines: Vec<_> = points.split('\n').map(|l| {
         at += l.len() + 1;
-    }
-    let common = common(s);
-    let shared: Vec<_> = units.iter().map(|u| common(&points[u.1..u.2])).collect();
+        (at - l.len() - 1, at - 1, length(l), common(l))
+    }).filter(|l| l.2 > 0).collect();
     let mut best = ((1, Reverse(0)), None);
-    for a in 0..units.len() {
+    for a in 0..lines.len() {
         let (mut all, mut long) = (HashMap::new(), 0);
-        for b in a..units.len() {
-            long += units[b].3;
-            if long > QUOTE {
+        for (_, to, more, shared) in &lines[a..] {
+            if long > 0 && long + more > QUOTE {
                 break;
             }
-            all.extend(&shared[b]);
+            long += more;
+            all.extend(shared);
             let worth = (all.values().copied().sum::<usize>(), Reverse(long));
             if worth.0 > 1 && worth >= best.0 {
-                best = (worth, Some((a, b)));
+                best = (worth, Some(points[lines[a].0..*to].trim()));
             }
         }
     }
-    let Some(first) = best.1 else { return vec![] };
-    // The rest of the line, as far as there is room.
-    let wider = |(mut a, mut b): (usize, usize)| {
-        let mut long: usize = units[a..=b].iter().map(|u| u.3).sum();
-        loop {
-            if let Some(u) = units.get(b + 1).filter(|u| u.0 == units[b].0 && long + u.3 <= QUOTE) {
-                (b, long) = (b + 1, long + u.3);
-            } else if let Some(u) = a.checked_sub(1).map(|a| units[a]).filter(|u| u.0 == units[a].0 && long + u.3 <= QUOTE) {
-                (a, long) = (a - 1, long + u.3);
-            } else {
-                return (a, b);
-            }
-        }
-    };
-    let mut shown = vec![wider(first)];
-    let text = |(a, b): (usize, usize)| points[units[a].1..units[b].2].trim();
+    let mut shown: Vec<&str> = best.1.into_iter().collect();
     let has_it = |n: &(String, Unit), on: &str| numbers(&shares(on)).iter().any(|k| same(n, k));
-    let mut names: Vec<&str> = vec![];
     for n in numbers(&shares(s)).iter().filter(|n| tells(n)) {
-        if shown.len() + names.len() > 2 || shown.iter().any(|r| has_it(n, text(*r))) || names.iter().any(|t| has_it(n, t)) {
-            continue;
-        }
-        match (0..units.len()).filter(|i| has_it(n, &points[units[*i].1..units[*i].2])).max_by_key(|i| (shared[*i].values().sum::<usize>(), Reverse(*i))) {
-            Some(i) => shown.push(wider((i, i))),
-            None => names.extend([card.title.trim(), card.keywords.trim()].into_iter().find(|t| has_it(n, t))),
+        if (1..3).contains(&shown.len()) && !shown.iter().any(|t| has_it(n, t)) {
+            let on = lines.iter().rev().filter(|l| has_it(n, &points[l.0..l.1])).max_by_key(|l| l.3.values().sum::<usize>()).map(|l| points[l.0..l.1].trim());
+            shown.extend(on.or([card.title.trim(), card.keywords.trim()].into_iter().find(|t| has_it(n, t))));
         }
     }
-    let lines: HashSet<usize> = shown.iter().flat_map(|(a, b)| [units[*a].0, units[*b].0]).collect();
-    for (i, u) in units.iter().enumerate().filter(|(_, u)| lines.contains(&u.0)) {
-        let limits = has(&format!(" {} ", points[u.1..u.2].to_lowercase()), &LIMITS);
-        if limits && shown.len() < 4 && !shown.iter().any(|(a, b)| (*a..=*b).contains(&i)) {
-            shown.push((i, i));
-        }
-    }
-    shown.into_iter().map(text).chain(names).collect()
-}
-
-/// How a card begins: its first line, or what there is room for.
-fn beginning(card: &Card) -> &str {
-    let line = card.points.lines().map(str::trim).find(|l| letters(l) > 0).unwrap_or(card.title.trim());
-    let mut long = (0, false);
-    let end = line.char_indices().find(|(_, c)| {
-        long = longer(long, *c);
-        long.0 > QUOTE
-    });
-    &line[..end.map_or(line.len(), |(i, _)| i)]
+    shown
 }
 
 /// Which of these lines of a card `s` is about: the one with the most of its
@@ -993,14 +936,15 @@ fn said_aloud(s: &str) -> Option<String> {
 
 /// How long it takes to say: 3 for a Chinese character, 5 for a word.
 fn length(s: &str) -> usize {
-    s.chars().fold((0, false), longer).0
-}
-
-/// `length` with one more character, and whether that is in a word.
-fn longer((used, word): (usize, bool), c: char) -> (usize, bool) {
-    let latin = c.is_ascii_alphanumeric() || (word && matches!(c, '\'' | '’' | '-' | '.' | '_' | '/'));
-    let more = if !c.is_alphanumeric() || (word && latin) { 0 } else if latin { 5 } else { 3 };
-    (used + more, latin)
+    let (mut used, mut word) = (0, false);
+    for c in s.chars() {
+        let latin = c.is_ascii_alphanumeric() || (word && matches!(c, '\'' | '’' | '-' | '.' | '_' | '/'));
+        if c.is_alphanumeric() && !(word && latin) {
+            used += if latin { 5 } else { 3 };
+        }
+        word = latin;
+    }
+    used
 }
 
 /// About 50 Chinese characters or 30 English words. They read it out, so it
@@ -1131,13 +1075,14 @@ impl Reading {
                             // about the same thing.
                             let on = format!("{}\n{}\n{}", cards[n].title, cards[n].keywords, cards[n].points);
                             let common = common(&point.text);
-                            let shown: String = said.iter().flat_map(|q| parts(q).into_iter().map(|(a, b)| &q[a..b])).filter(|p| !common(p).is_empty()).map(|p| p.to_lowercase() + "\n").collect();
+                            let shown: String = said.iter().flat_map(|q| clauses(q)).filter(|c| !common(c).is_empty()).collect();
                             let missing = clauses(&point.text).iter().any(|c| !denies(c) && feat(c, &shown)) || !holds(&shares(&point.text), &Card { points: shares(&on), ..Card::default() });
                             // Marked as a guess too: that shows, whatever the window does with the quote.
                             point.guess = missing || misnames(&point.text, &cards[n]);
                             let found = !said.is_empty();
                             if !found {
-                                said.push(beginning(&cards[n]));
+                                // How the card begins.
+                                said.push(cards[n].points.lines().map(str::trim).find(|l| letters(l) > 0).unwrap_or(cards[n].title.trim()));
                             }
                             a.quotes.extend(said.into_iter().map(|q| Quote { point: from, card: n + 1, text: q.into(), missing, found }));
                             a.points.push(point);
@@ -1424,7 +1369,7 @@ fn follow(setup: Setup, cards: Vec<Card>, job: String, log: &Arc<Mutex<Log>>, st
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn cards() -> Vec<Card> {
@@ -1635,7 +1580,7 @@ mod tests {
         let long = "巡檢鍋爐".repeat(40);
         let mut r = Reading::default();
         r.add("- [1] 我巡檢鍋爐\n", &[Card { points: long.clone(), ..Card::default() }]);
-        assert!(long.contains(&r.answer.quotes[0].text) && length(&r.answer.quotes[0].text) <= 180);
+        assert_eq!(r.answer.quotes[0].text, long);
     }
 
     /// The answer to `line`, from a card with `on`.
@@ -1679,6 +1624,15 @@ mod tests {
         assert!(!a.points[0].guess && !a.quotes[0].missing, "{:?}", a.quotes);
     }
 
+    /// One line of `many` characters or a few more, with what limits it at the
+    /// start, in the middle or at the end.
+    pub fn long_line(many: usize, place: usize) -> String {
+        let limit = "這件事不是我主導的，";
+        let some = "每週和各區的店長開會討論下一週的人力，".repeat(many / 38);
+        let at = |n: usize| if n == place { limit } else { "" };
+        format!("{}我把排班表改版，{some}{}{some}客訴降到 12 件，{}大家都看得到", at(0), at(1), at(2))
+    }
+
     #[test]
     fn what_a_card_says_is_not_cut_short() {
         for (on, line, want) in [
@@ -1687,11 +1641,21 @@ mod tests {
         ] {
             assert_eq!(from_card(on, line).quotes[0].text, want);
         }
-        // A line that is longer than what is shown: what limits it still is.
-        let on = format!("我把排班表改版，{}但不是我主導的", "每週和各區的店長開會討論下一週的人力，".repeat(5));
-        let a = from_card(&on, "我做過排班表改版");
-        assert!(a.quotes.iter().all(|q| on.contains(&q.text) && length(&q.text) <= 180));
-        assert!(a.quotes[0].text.starts_with("我把排班表改版，每週和各區") && a.quotes.iter().any(|q| q.text.contains("不是我主導的")), "{:?}", a.quotes);
+        // However long the line is, and wherever what limits it is.
+        for many in [80, 150, 300] {
+            for place in 0..3 {
+                let on = long_line(many, place);
+                for line in ["我做過排班表改版", "客訴降到 12 件", "這件事我是一步一步做到的"] {
+                    let a = from_card(&format!("每週開會\n{on}\n別的"), line);
+                    assert!(a.quotes.iter().any(|q| q.text == on) == !line.starts_with("這件事") && a.quotes.iter().all(|q| [on.as_str(), "每週開會"].contains(&q.text.as_str())), "{line}: {:?}", a.quotes);
+                }
+                // How a card begins is all of its first line too.
+                assert_eq!(from_card(&on, "這件事我是一步一步做到的").quotes[0].text, on);
+                // In the same line, and still not about it.
+                let a = from_card(&format!("主管帶領下，{on}"), "我帶過團隊改版排班表");
+                assert!(a.quotes[0].missing && a.points[0].guess);
+            }
+        }
     }
 
     #[test]
@@ -1777,9 +1741,10 @@ mod tests {
         let worst = format!("one hundred{}", " one hundred".repeat(40));
         assert!(spelled(&worst).starts_with(&usize::MAX.to_string()), "{}", spelled(&worst));
         let t = Instant::now();
-        let on = (0..3000).map(|i| format!("第{i}區的盤點，改成每週，")).collect::<String>();
-        assert!(!quotes("我把盤點改成每週，第 2999 區", &Card { points: on, ..Card::default() }).is_empty());
-        assert_eq!(parts(&"a".repeat(200_000)).len(), 1);
+        for end in ["，", "\n"] {
+            let on = (0..3000).map(|i| format!("第{i}區的盤點，改成每週{end}")).collect::<String>();
+            assert!(!quotes("我把盤點改成每週，第 2999 區", &Card { points: on, ..Card::default() }).is_empty());
+        }
         assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
     }
 

@@ -3170,7 +3170,8 @@ fn marked(ui: &mut Ui, text: &str) {
 /// What their card says, to hold the sentence `said` against: the line of it
 /// that the sentence is from, and the rest with a click or a key. A line is
 /// never cut, as what is left out may be what limits it: without room for it
-/// all of them show, and there is nothing to close.
+/// all of them show, and there is nothing to close. Of a very long one nothing
+/// shows until it is opened.
 fn card_says(ui: &mut Ui, of: (&str, usize), said: &str, text: &str) {
     let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
     // Quieter than the sentence, and still easy to read.
@@ -3178,11 +3179,17 @@ fn card_says(ui: &mut Ui, of: (&str, usize), said: &str, text: &str) {
     let (font, bold) = (egui::FontId::proportional(SECONDARY + 1.0), theme::semibold(SECONDARY + 1.0));
     let wide = |s: String, font: &egui::FontId| ui.painter().layout_no_wrap(s, font.clone(), color).size().x;
     let whole = tf("Your card: {}", &[&lines.join("／")]);
-    let n = crate::interview::coach::near(said, &lines);
-    let dots = |more: bool| if more { "…" } else { "" };
-    let short = tf("Your card: {}", &[&format!("{}{}{}", dots(n > 0), lines.get(n).unwrap_or(&""), dots(n + 1 < lines.len()))]);
+    let long = crate::interview::coach::long(text);
+    let short = if long {
+        t("It is long. Open it to compare").to_string()
+    } else {
+        let n = crate::interview::coach::near(said, &lines);
+        let dots = |more: bool| if more { "…" } else { "" };
+        format!("{}{}{}", dots(n > 0), lines.get(n).unwrap_or(&""), dots(n + 1 < lines.len()))
+    };
+    let short = tf("Your card: {}", &[&short]);
     let room = ui.available_width() - 1.0;
-    if wide(whole.clone(), &font) <= room || lines.len() < 2 || wide(short.clone(), &font) + wide(format!("  {}", t("More")), &bold) > room {
+    if !long && (wide(whole.clone(), &font) <= room || lines.len() < 2 || wide(short.clone(), &font) + wide(format!("  {}", t("More")), &bold) > room) {
         ui.add(Label::new(RichText::new(whole).font(font).color(color)).wrap());
         return;
     }
@@ -3193,7 +3200,7 @@ fn card_says(ui: &mut Ui, of: (&str, usize), said: &str, text: &str) {
     job.append(if open { &whole } else { &short }, 0.0, egui::TextFormat { font_id: font, color, ..Default::default() });
     job.append(&format!("  {}", t(if open { "Less" } else { "More" })), 0.0, egui::TextFormat { font_id: bold, color: theme::pal(ui).text, ..Default::default() });
     let label = Label::new(job).sense(Sense::click());
-    let r = ui.add(if open { label.wrap() } else { label.extend() }).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let r = ui.add(label.wrap()).on_hover_cursor(egui::CursorIcon::PointingHand);
     r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &whole));
     ui.ctx().accesskit_node_builder(r.id, |n| n.set_expanded(open));
     if r.has_focus() {
@@ -4059,6 +4066,37 @@ mod tests {
         assert_eq!(closed(360.0, "我每區都排固定的兩個人。", "每週五開會\n每區排固定的兩個人\n帳料不符從 4% 降到 1.2%").0, "你的經歷卡：…每區排固定的兩個人…  展開");
     }
 
+    /// Too long to be there at once: nothing of it shows until it is opened.
+    #[test]
+    fn a_long_line_shows_nothing_of_it_or_all() {
+        let notice = "你的經歷卡：原文較長，請展開對照  展開";
+        for (many, place) in [80, 150, 300].into_iter().flat_map(|n| [(n, 0), (n, 1), (n, 2)]) {
+            let on = crate::interview::coach::tests::long_line(many, place);
+            let mut c = mixed(1);
+            let a = c.answer.as_mut().unwrap();
+            (a.points[0].text, a.quotes[0].text) = ("我改了排班表，客訴降到 12 件。".into(), on.clone());
+            for width in [320.0, 360.0, 460.0] {
+                let button = |pos, pressed| vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }];
+                let lines = card_lines(width, &c, 14, |n, r| match n {
+                    3 | 9 => vec![egui::Event::PointerMoved(r.left_top() + vec2(20.0, 5.0))],
+                    4 | 10 => button(r.left_top() + vec2(20.0, 5.0), true),
+                    5 | 11 => button(r.left_top() + vec2(20.0, 5.0), false),
+                    _ => vec![],
+                });
+                assert_eq!((lines[2].0.as_str(), lines[2].1, lines[13].0.as_str()), (notice, 1, notice));
+                assert!(lines[8].0 == format!("你的經歷卡：{on}  收合") && lines[8].1 > 3, "{}", lines[8].0);
+            }
+        }
+        // In English there is room for it too.
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let notice = "Your card: It is long. Open it to compare  More";
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            // Less the margins and the sentence's number.
+            assert!(ui.painter().layout_no_wrap(notice.into(), theme::semibold(SECONDARY + 1.0), Color32::BLACK).size().x < 360.0 - 32.0 - 26.0);
+        });
+    }
+
     #[test]
     fn words_that_have_no_room_in_a_line_are_not_to_be_closed() {
         let on = "每週開會\n我協助主管重訂抽驗標準並且跟供應商逐一開會確認每一批的狀況，但最後還是未能讓退貨率降到 3%";
@@ -4134,7 +4172,8 @@ mod tests {
 
     #[test]
     fn the_first_sentence_shows_in_the_smallest_window() {
-        for (first, mark) in [(0, ""), (1, NOT_THERE), (3, GUESS)] {
+        let on = "協助主管整理每週的盤點報表，並且跟各部門逐一確認每一筆差異的原因之後，帳料不符降到 1.2%";
+        for (first, mark, on) in [(0, "", on.to_string()), (0, "", on.repeat(4)), (1, NOT_THERE, on.repeat(4)), (3, GUESS, String::new())] {
             let mut c = mixed(4);
             let a = c.answer.as_mut().unwrap();
             (a.question, a.parts) = (LONG_QUESTION.into(), "能不能從帳上找到真正的原因／會不會持續追蹤／有沒有和現場的人一起改過做法".into());
@@ -4142,7 +4181,7 @@ mod tests {
             a.quotes.retain(|q| q.point == first);
             a.quotes.iter_mut().for_each(|q| q.point = 0);
             if let Some(q) = a.quotes.first_mut() {
-                q.text = "協助主管整理每週的盤點報表，並且跟各部門逐一確認每一筆差異的原因之後，帳料不符降到 1.2%".into();
+                q.text = on;
             }
             // As long as one can be.
             a.points[0].text = "我把一年一次的大盤點改成每週盤一區、每區固定兩個人，帳料不符從 4% 降到 1.2%，之後三季都沒有再超過 1.5%。".into();
