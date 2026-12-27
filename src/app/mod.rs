@@ -2051,6 +2051,11 @@ impl SelfTest {
                     if let Some(f) = std::env::var_os("REC_INTERVIEW_IMPORT") {
                         iv.import_for_test(f.into());
                     }
+                    // How many files to read of REC_INTERVIEW_HOME, a made-up
+                    // home folder; "2 send" also asks the stand-in.
+                    if let (Ok(n), Some(_)) = (std::env::var("REC_INTERVIEW_MEMORY"), std::env::var_os("REC_INTERVIEW_HOME")) {
+                        iv.memory_for_test(n.split(' ').next().and_then(|n| n.parse().ok()).unwrap_or(0), n.ends_with("send"));
+                    }
                     if let Some(f) = std::env::var_os("REC_INTERVIEW_CHECK") {
                         let last = std::env::var_os("REC_INTERVIEW_VET").map(|p| crate::interview::vet::load(std::path::Path::new(&p)).expect("check"));
                         iv.check_for_test(f.into(), last);

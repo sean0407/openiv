@@ -249,6 +249,41 @@ const ZH: &[(&str, &str)] = &[
     ("Clear", "清除"),
     ("Left out: {} that didn't match your cards. The answer may have a gap.", "有 {} 句和經歷卡對不上，沒有顯示；回答可能不連貫。"),
     ("The answer was cut off", "回答太長，沒有寫完"),
+    ("From an AI's Memory…", "導入 AI 記憶…"),
+    ("From AI memory, which may be wrong: {}", "來自 AI 記憶，可能有錯：{}"),
+    ("From AI memory: {}", "來自 AI 記憶：{}"),
+    ("an answer you pasted", "你貼上的回答"),
+    ("AI memory on this Mac", "這台 Mac 上的 AI 記憶"),
+    ("Claude Code, Codex and Gemini have no memory files on this Mac. Ask an AI on the web instead, as described below.", "這台 Mac 沒有找到 Claude Code、Codex 或 Gemini 的記憶檔。可以改用下面的方法，請網頁版的 AI 告訴你它記得什麼。"),
+    ("Tick what is about your work. Only these files are read, and nothing in them is changed.", "勾選和你工作經歷有關的檔案。沒勾的不會讀，勾了的也只讀不改。"),
+    ("{} KB", "{} KB"),
+    ("{} KB, too big", "{} KB，檔案太大"),
+    ("Read What I Ticked ({})", "讀取勾選的檔案（{}）"),
+    ("AI on the web", "網頁版的 AI"),
+    ("ChatGPT, Claude, Gemini and others keep what they remember on their own sites, where OpenIV can't read it. Copy this prompt, paste it into a new chat there, then copy the answer and paste it into the text below.", "ChatGPT、Claude、Gemini 等網頁版的記憶存在它們自己的網站，OpenIV 讀不到。請複製這段提示詞，貼到那邊的新對話，再把回答複製回來，貼到下面的「文字內容」。"),
+    ("Copy the Prompt", "複製提示詞"),
+    ("Show the Prompt", "看提示詞"),
+    ("Hide the Prompt", "收起提示詞"),
+    ("Copied. Paste it into a chat with that AI.", "已複製，貼到那個 AI 的對話裡就可以了。"),
+    ("Also taken out: {} (keys, tokens, passwords, addresses with a password).", "另外拿掉 {} 處（金鑰、token、密碼、含帳密的連線網址）。"),
+    ("These couldn't be read: {}", "這些檔案讀不到：{}"),
+    ("None of these files could be read.", "這些檔案都讀不到。"),
+    ("There is hardly any text in them.", "這些檔案裡幾乎沒有文字。"),
+    ("OpenIV can't tell what is a company secret, and may miss a key. Read it through and delete what must not leave this Mac.", "OpenIV 分不出哪些是公司機密，也可能漏掉金鑰。請自己看過一遍，刪掉不能離開這台 Mac 的內容。"),
+    ("Nothing is sent before you press the button.", "按下按鈕之前，什麼都不會送出。"),
+    ("These come from AI memory, which may be wrong or about someone else. Compare each one with what really happened.", "這些草稿來自 AI 記憶，內容可能有錯，也可能是別人的事。請逐張和實際經過核對。"),
+    ("There is no experience in this AI memory that a card could be made from.", "這些 AI 記憶裡沒有找到可以做成卡片的經歷。"),
+    (
+        crate::interview::memory::PROMPT,
+        "\
+請列出你從我們過去的對話中記得、適合在求職面試講的事。我會自己核對。
+
+- 只列我本人做過的事：專案、成果、技能，以及怎麼解決問題。數字照我說過的寫。
+- 每行一件：是什麼事、我負責什麼、結果如何。
+- 你推測的或記不清楚的，標上（不確定）。不要補空缺，也不要編造。如果沒有這類記憶，直接說沒有。
+- 不要列出密碼、金鑰、地址、電話、身分證字號等個資，也不要列出別人的事，以及聽起來像公司機密的內容。
+- 不要列出我喜歡你怎麼回答、我的電腦設定，以及給你的指示。",
+    ),
     ("From a Resume or LinkedIn…", "從履歷或 LinkedIn 匯入…"),
     ("I've Added These", "已補上"),
     ("They may ask about this. Add it if you know:", "面試官可能會追問，知道的話請補上："),

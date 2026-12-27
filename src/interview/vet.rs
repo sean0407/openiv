@@ -111,7 +111,7 @@ J- 職缺裡的要求（原文） || 可以準備什麼
 /// The cards without private details, and the resume the same way.
 fn clean(cards: &[Card], resume: &str) -> (Vec<Card>, String) {
     let m = |s: &String| mask(s).0;
-    let cards = cards.iter().map(|c| Card { title: m(&c.title), keywords: m(&c.keywords), points: m(&c.points), missing: vec![] }).collect();
+    let cards = cards.iter().map(|c| Card { title: m(&c.title), keywords: m(&c.keywords), points: m(&c.points), ..Card::default() }).collect();
     (cards, mask(resume).0)
 }
 

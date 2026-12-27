@@ -2,7 +2,7 @@
 //! card that fits and the words while it runs. An ordinary window: whoever
 //! sees the screen sees it too.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::sync::mpsc::{Receiver, channel};
@@ -20,6 +20,7 @@ use crate::interview::claude::KEY;
 use crate::interview::coach::{Ai, Answer, Shown};
 use crate::interview::import::{self, Organizer, Page};
 use crate::interview::look::{self, Way};
+use crate::interview::memory::{self, Notes};
 use crate::interview::coach::Setup;
 use crate::interview::once::Running;
 use crate::interview::past::{self, Past};
@@ -176,11 +177,79 @@ struct Importing {
     /// Claude at work, and what the person did with each draft.
     drafts: Option<Organizer>,
     done: HashMap<usize, bool>,
+    /// The text is an AI's memory, not a resume.
+    memory: Option<Memory>,
+}
+
+/// What AIs remember, on its way in.
+struct Memory {
+    files: Vec<memory::File>,
+    /// The ones they ticked; none at first.
+    picked: HashSet<usize>,
+    reading: Option<Receiver<anyhow::Result<Notes>>>,
+    /// The text as it was read last, and where its parts are from.
+    last: String,
+    parts: Vec<(String, String)>,
+    secrets: usize,
+    failed: Vec<String>,
+    copied: bool,
+    show: bool,
+}
+
+impl Memory {
+    fn new(files: Vec<memory::File>) -> Memory {
+        Memory { files, picked: HashSet::new(), reading: None, last: String::new(), parts: vec![], secrets: 0, failed: vec![], copied: false, show: false }
+    }
+
+    fn chosen(&self) -> Vec<memory::File> {
+        self.files.iter().enumerate().filter(|(n, f)| self.picked.contains(n) && !f.too_big()).map(|(_, f)| f.clone()).collect()
+    }
 }
 
 impl Importing {
     fn new(to: Into) -> Importing {
-        Importing { to, address: String::new(), text: String::new(), reading: None, masked: None, cut: false, problem: None, drafts: None, done: HashMap::new() }
+        Importing { to, address: String::new(), text: String::new(), reading: None, masked: None, cut: false, problem: None, drafts: None, done: HashMap::new(), memory: None }
+    }
+
+    /// Lists the files; none of them is read yet.
+    fn remembered() -> Importing {
+        Importing { memory: Some(Memory::new(memory::find())), ..Importing::new(Into::Cards) }
+    }
+
+    /// Pasted text wasn't looked through yet: whether it may go as it is, or
+    /// something was taken out of it just now.
+    fn clean(&mut self) -> bool {
+        let (text, masked, secrets) = match &self.memory {
+            Some(_) => memory::without(&self.text),
+            None => {
+                let (text, n) = import::mask(&self.text);
+                (text, n, 0)
+            }
+        };
+        if masked + secrets == 0 {
+            return true;
+        }
+        (self.text, self.masked) = (text, Some(masked));
+        if let Some(m) = &mut self.memory {
+            m.secrets = secrets;
+        }
+        false
+    }
+
+    /// Puts what was read into the text; an answer pasted before stays.
+    fn take_notes(&mut self, r: anyhow::Result<Notes>) {
+        let Some(m) = &mut self.memory else { return };
+        match r {
+            Ok(n) => {
+                let pasted = if self.text == m.last { String::new() } else { self.text.trim().to_string() };
+                let all = if pasted.is_empty() { n.page.text } else { format!("{}\n\n{pasted}", n.page.text) };
+                self.cut = n.page.cut || all.chars().count() > import::ROOM;
+                self.text = all.chars().take(import::ROOM).collect();
+                self.masked = Some(n.page.masked);
+                (m.last, m.parts, m.secrets, m.failed) = (self.text.clone(), n.parts, n.secrets, n.failed);
+            }
+            Err(e) => self.problem = Some(e.to_string()),
+        }
     }
 
     /// Drafts that were neither added nor left out, or are still to come.
@@ -199,6 +268,13 @@ impl Importing {
     }
 
     fn poll(&mut self) {
+        if let Some(r) = self.memory.as_mut().and_then(|m| {
+            let r = m.reading.as_ref()?.try_recv().ok()?;
+            m.reading = None;
+            Some(r)
+        }) {
+            self.take_notes(r);
+        }
         let Some(r) = self.reading.as_ref().and_then(|r| r.try_recv().ok()) else { return };
         self.reading = None;
         match r {
@@ -547,11 +623,28 @@ impl State {
         match import::read_file(&file) {
             Ok(p) => {
                 if crate::interview::coach::stand_in().is_some() {
-                    i.drafts = Some(Organizer::start(p.text.clone(), Arc::new(super::wake)));
+                    i.drafts = Some(Organizer::start(p.text.clone(), false, Arc::new(super::wake)));
                 }
                 (i.text, i.masked, i.cut) = (p.text, Some(p.masked), p.cut);
             }
             Err(e) => i.problem = Some(e.to_string()),
+        }
+        self.import = Some(i);
+    }
+
+    /// The page for AI memory with the first `pick` files read; with Claude's
+    /// stand-in and `send`, its drafts.
+    pub fn memory_for_test(&mut self, pick: usize, send: bool) {
+        let mut i = Importing::remembered();
+        if let Some(m) = &mut i.memory {
+            m.picked = (0..pick).collect();
+            let chosen = m.chosen();
+            if pick > 0 {
+                i.take_notes(memory::read(&chosen));
+            }
+        }
+        if send && crate::interview::coach::stand_in().is_some() {
+            i.drafts = Some(Organizer::start(i.text.clone(), true, Arc::new(super::wake)));
         }
         self.import = Some(i);
     }
@@ -1178,6 +1271,9 @@ fn prepare(ui: &mut Ui, st: &mut State) {
                     });
                     edit(ui, &mut c.keywords, "Keywords, separated by commas", 1);
                     edit(ui, &mut c.points, "Points, one a line", cards::POINTS);
+                    if !c.from.is_empty() {
+                        w::hint(ui, &tf("From AI memory, which may be wrong: {}", &[&c.from]));
+                    }
                     if !c.missing.is_empty() {
                         missing(ui, &c.missing);
                         if ui.button(t("I've Added These")).clicked() {
@@ -1194,6 +1290,9 @@ fn prepare(ui: &mut Ui, st: &mut State) {
                 }
                 if ui.button(t("From a Resume or LinkedIn…")).clicked() {
                     st.import = Some(Importing::new(Into::Cards));
+                }
+                if ui.button(t("From an AI's Memory…")).clicked() {
+                    st.import = Some(Importing::remembered());
                 }
                 if ui.button(t("Check My Material…")).clicked() {
                     st.checking = Some(Checking::new(""));
@@ -1270,6 +1369,44 @@ fn missing(ui: &mut Ui, what: &[String]) {
     }
 }
 
+/// Where a resume or a job is: a file or a public page.
+fn whereabouts(ui: &mut Ui, i: &mut Importing) {
+    let job = i.to == Into::Job;
+    heading(ui, if job { "Where is the job description?" } else { "Where is your experience?" });
+    w::card(ui, |ui| {
+        let busy = i.reading.is_some();
+        w::row(ui, "PDF, Word or text file", |ui| {
+            if ui.add_enabled(!busy, Button::new(t("Choose File…"))).clicked()
+                && let Some(f) = rfd::FileDialog::new().add_filter("PDF, Word, TXT", &["pdf", "docx", "doc", "rtf", "odt", "txt", "md"]).pick_file()
+            {
+                i.read(move || import::read_file(&f));
+            }
+        });
+        w::divider(ui);
+        let linkedin = import::is_linkedin(&i.address);
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let ok = !busy && !i.address.trim().is_empty();
+                let text = if linkedin { "Open LinkedIn" } else { "Read Page" };
+                if ui.add_enabled(ok, Button::new(t(text))).clicked() {
+                    let a = i.address.trim().to_string();
+                    if linkedin {
+                        super::macos::open_url(&if a.contains("://") { a } else { format!("https://{a}") });
+                    } else {
+                        i.read(move || import::read_url(&a));
+                    }
+                }
+                ui.add(TextEdit::singleline(&mut i.address).hint_text(t("Address of a public page, or your LinkedIn")).char_limit(1000).margin(vec2(8.0, 4.0)).desired_width(ui.available_width()));
+            });
+        });
+        if linkedin && job {
+            w::hint(ui, "LinkedIn doesn't let apps read its pages. Copy the job's text there and paste it below.");
+        } else if linkedin {
+            w::hint(ui, "LinkedIn doesn't let apps read profiles. On your profile choose Resources (or More), then Save to PDF, and choose that file here.");
+        }
+    });
+}
+
 /// From a file, page or pasted text to cards, or to the job.
 fn importing(ui: &mut Ui, st: &mut State) {
     let Some(mut i) = st.import.take() else { return };
@@ -1285,40 +1422,12 @@ fn importing(ui: &mut Ui, st: &mut State) {
             drafts(ui, st, &mut i, &mut over);
             return;
         }
-        heading(ui, if job { "Where is the job description?" } else { "Where is your experience?" });
-        w::card(ui, |ui| {
-            let busy = i.reading.is_some();
-            w::row(ui, "PDF, Word or text file", |ui| {
-                if ui.add_enabled(!busy, Button::new(t("Choose File…"))).clicked()
-                    && let Some(f) = rfd::FileDialog::new().add_filter("PDF, Word, TXT", &["pdf", "docx", "doc", "rtf", "odt", "txt", "md"]).pick_file()
-                {
-                    i.read(move || import::read_file(&f));
-                }
-            });
-            w::divider(ui);
-            let linkedin = import::is_linkedin(&i.address);
-            ui.horizontal(|ui| {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let ok = !busy && !i.address.trim().is_empty();
-                    let text = if linkedin { "Open LinkedIn" } else { "Read Page" };
-                    if ui.add_enabled(ok, Button::new(t(text))).clicked() {
-                        let a = i.address.trim().to_string();
-                        if linkedin {
-                            super::macos::open_url(&if a.contains("://") { a } else { format!("https://{a}") });
-                        } else {
-                            i.read(move || import::read_url(&a));
-                        }
-                    }
-                    ui.add(TextEdit::singleline(&mut i.address).hint_text(t("Address of a public page, or your LinkedIn")).char_limit(1000).margin(vec2(8.0, 4.0)).desired_width(ui.available_width()));
-                });
-            });
-            if linkedin && job {
-                w::hint(ui, "LinkedIn doesn't let apps read its pages. Copy the job's text there and paste it below.");
-            } else if linkedin {
-                w::hint(ui, "LinkedIn doesn't let apps read profiles. On your profile choose Resources (or More), then Save to PDF, and choose that file here.");
-            }
-        });
-        if i.reading.is_some() {
+        if let Some(m) = &mut i.memory {
+            remembered(ui, m);
+        } else {
+            whereabouts(ui, &mut i);
+        }
+        if i.reading.is_some() || i.memory.as_ref().is_some_and(|m| m.reading.is_some()) {
             ui.add_space(6.0);
             w::hint(ui, "Reading…");
         }
@@ -1333,6 +1442,15 @@ fn importing(ui: &mut Ui, st: &mut State) {
             });
             if let Some(n) = i.masked.filter(|n| *n > 0) {
                 w::hint(ui, &tf("Taken out: {} (e-mail, phone, birthday, ID number, address, LinkedIn link).", &[&n.to_string()]));
+            }
+            if let Some(m) = &i.memory {
+                if m.secrets > 0 {
+                    w::hint(ui, &tf("Also taken out: {} (keys, tokens, passwords, addresses with a password).", &[&m.secrets.to_string()]));
+                }
+                if !m.failed.is_empty() {
+                    problem(ui, &tf("These couldn't be read: {}", &[&m.failed.join(", ")]));
+                }
+                problem(ui, t("OpenIV can't tell what is a company secret, and may miss a key. Read it through and delete what must not leave this Mac."));
             }
             if i.cut || i.text.chars().count() > room {
                 problem(ui, &tf("Only the first {} letters are used.", &[&room.to_string()]));
@@ -1354,24 +1472,28 @@ fn importing(ui: &mut Ui, st: &mut State) {
             }
             return;
         }
-        w::hint(ui, &tf("Look it over first: the text above goes to Claude, which makes drafts of cards from it. It costs at most US${}.", &[&format!("{:.2}", import::most(&i.text) + 0.005)]));
+        w::hint(ui, &tf("Look it over first: the text above goes to Claude, which makes drafts of cards from it. It costs at most US${}.", &[&format!("{:.2}", import::most(&i.text, i.memory.is_some()) + 0.005)]));
+        if i.memory.is_some() {
+            w::hint(ui, "Nothing is sent before you press the button.");
+        }
         ui.add_space(6.0);
         if !st.has_key {
             problem(ui, t("Save a Claude API key first, or add the cards by hand."));
             ui.add_space(6.0);
         }
         if main(ui, "Send to Claude", enough && st.has_key) {
-            // Pasted text wasn't looked through yet.
-            let (text, n) = import::mask(&i.text);
-            if n > 0 {
-                (i.text, i.masked) = (text, Some(n));
-                i.problem = Some("Private details were taken out just now. Look it over and send it again.".into());
-            } else {
+            if i.clean() {
                 (i.problem, i.done) = (None, HashMap::new());
-                i.drafts = Some(Organizer::start(i.text.clone(), Arc::new(super::wake)));
+                i.drafts = Some(Organizer::start(i.text.clone(), i.memory.is_some(), Arc::new(super::wake)));
+            } else {
+                i.problem = Some("Private details were taken out just now. Look it over and send it again.".into());
             }
         }
         ui.add_space(6.0);
+        // An AI's rules and settings are no material to check.
+        if i.memory.is_some() {
+            return;
+        }
         if ui.add_enabled(enough, Button::new(t("Check My Material…"))).on_hover_text(t("Whether it is clear and agrees with your cards.")).clicked() {
             st.checking = Some(Checking::new(&i.text));
         }
@@ -1383,15 +1505,89 @@ fn importing(ui: &mut Ui, st: &mut State) {
     }
 }
 
+/// The AI memory on this Mac to pick from, and how to get one from the web.
+fn remembered(ui: &mut Ui, m: &mut Memory) {
+    let p = theme::pal(ui);
+    heading(ui, "AI memory on this Mac");
+    if m.files.is_empty() {
+        w::card(ui, |ui| w::hint(ui, "Claude Code, Codex and Gemini have no memory files on this Mac. Ask an AI on the web instead, as described below."));
+    } else {
+        w::hint(ui, "Tick what is about your work. Only these files are read, and nothing in them is changed.");
+        ui.add_space(6.0);
+        w::card(ui, |ui| {
+            ScrollArea::vertical().id_salt("files").max_height(232.0).show(ui, |ui| {
+                for (n, f) in m.files.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        let mut on = m.picked.contains(&n);
+                        let ok = !f.too_big() && m.reading.is_none();
+                        let mut changed = ui.add_enabled(ok, egui::Checkbox::without_text(&mut on)).changed();
+                        let r = ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            ui.add(Label::new(RichText::new(&f.name).size(BODY)).selectable(false).truncate());
+                            let kb = f.size.div_ceil(1000).to_string();
+                            let size = tf(if f.too_big() { "{} KB, too big" } else { "{} KB" }, &[&kb]);
+                            let about = [f.source.as_str(), &past::date(f.at), &size].join(" · ");
+                            ui.add(Label::new(RichText::new(about).size(SECONDARY).color(p.secondary)).selectable(false).truncate());
+                        });
+                        // The words too, as anywhere on a Mac.
+                        if ok && r.response.interact(Sense::click()).clicked() {
+                            (on, changed) = (!on, true);
+                        }
+                        if changed && on {
+                            m.picked.insert(n);
+                        } else if changed {
+                            m.picked.remove(&n);
+                        }
+                    });
+                    ui.add_space(4.0);
+                }
+            });
+            w::divider(ui);
+            let chosen = m.chosen();
+            if ui.add_enabled(!chosen.is_empty() && m.reading.is_none(), Button::new(tf("Read What I Ticked ({})", &[&chosen.len().to_string()]))).clicked() {
+                let (tx, rx) = channel();
+                std::thread::spawn(move || {
+                    let _ = tx.send(objc2::rc::autoreleasepool(|_| memory::read(&chosen)));
+                    super::wake();
+                });
+                m.reading = Some(rx);
+            }
+        });
+    }
+    heading(ui, "AI on the web");
+    w::card(ui, |ui| {
+        w::hint(ui, "ChatGPT, Claude, Gemini and others keep what they remember on their own sites, where OpenIV can't read it. Copy this prompt, paste it into a new chat there, then copy the answer and paste it into the text below.");
+        ui.horizontal_wrapped(|ui| {
+            if ui.button(t("Copy the Prompt")).clicked() {
+                ui.ctx().copy_text(t(memory::PROMPT).into());
+                m.copied = true;
+            }
+            if ui.button(t(if m.show { "Hide the Prompt" } else { "Show the Prompt" })).clicked() {
+                m.show = !m.show;
+            }
+        });
+        if m.copied {
+            ui.label(RichText::new(t("Copied. Paste it into a chat with that AI.")).size(SECONDARY + 1.0).color(theme::accent()));
+        }
+        if m.show {
+            ui.add(Label::new(RichText::new(t(memory::PROMPT)).size(SECONDARY).color(p.secondary)).wrap().selectable(true));
+        }
+    });
+}
+
 /// Claude's drafts, for the person to add or leave out one by one.
 fn drafts(ui: &mut Ui, st: &mut State, i: &mut Importing, over: &mut bool) {
     let Some(f) = i.drafts.as_ref().map(Organizer::found) else { return };
     let p = theme::pal(ui);
     heading(ui, "Drafts of cards");
     w::hint(ui, "Add only what is true. You can change a card after adding it.");
+    if i.memory.is_some() {
+        ui.add(Label::new(RichText::new(t("These come from AI memory, which may be wrong or about someone else. Compare each one with what really happened.")).size(SECONDARY + 1.0).color(ORANGE)).wrap());
+    }
     ui.add_space(8.0);
     let mut open = 0;
     for (n, d) in f.drafts.iter().enumerate() {
+        let card = i.memory.as_ref().map_or_else(|| d.card.clone(), |m| memory::card(d, &m.parts, t("an answer you pasted")));
         if let Some(added) = i.done.get(&n) {
             let title = if d.card.title.is_empty() { t("No title") } else { &d.card.title };
             let text = if *added { tf("Added: {}", &[&title]) } else { tf("Left out: {}", &[&title]) };
@@ -1406,6 +1602,9 @@ fn drafts(ui: &mut Ui, st: &mut State, i: &mut Importing, over: &mut bool) {
             if !d.card.keywords.is_empty() {
                 ui.add(Label::new(RichText::new(&d.card.keywords).size(SECONDARY).color(p.secondary)).wrap());
             }
+            if !card.from.is_empty() {
+                ui.add(Label::new(RichText::new(tf("From AI memory: {}", &[&card.from])).size(SECONDARY).color(theme::accent())).wrap());
+            }
             for (point, quote) in d.card.points.lines().zip(&d.quotes) {
                 bullet(ui, |ui| {
                     ui.add(Label::new(RichText::new(point).size(BODY)).wrap());
@@ -1417,7 +1616,7 @@ fn drafts(ui: &mut Ui, st: &mut State, i: &mut Importing, over: &mut bool) {
             }
             ui.horizontal(|ui| {
                 if ui.add_enabled(!st.locked, Button::new(t("Add This Card"))).clicked() {
-                    st.cards.push(d.card.clone());
+                    st.cards.push(card.clone());
                     st.unsaved = true;
                     st.save();
                     i.done.insert(n, true);
@@ -1438,6 +1637,7 @@ fn drafts(ui: &mut Ui, st: &mut State, i: &mut Importing, over: &mut bool) {
             ui.label(RichText::new(t("Claude is reading your text…")).color(theme::accent()));
             None
         }
+        import::State::Done(true) if f.drafts.is_empty() && i.memory.is_some() => Some(t("There is no experience in this AI memory that a card could be made from.").to_string()),
         import::State::Done(true) if f.drafts.is_empty() => Some(t("Claude found no experience in this text.").to_string()),
         import::State::Done(true) => None,
         import::State::Done(false) => Some(t("The answer was too long, so some experience may be missing.").to_string()),
@@ -1456,7 +1656,7 @@ fn drafts(ui: &mut Ui, st: &mut State, i: &mut Importing, over: &mut bool) {
                 *over = true;
             }
             if open == 0 && ui.button(t("Check My Material…")).clicked() {
-                st.checking = Some(Checking::new(&i.text));
+                st.checking = Some(Checking::new(if i.memory.is_some() { "" } else { &i.text }));
             }
         });
     }
@@ -2394,18 +2594,16 @@ mod tests {
 
     /// What `add` shows in a window this wide, in Chinese. Nothing may stick
     /// out on the right or be squeezed into a column of single letters.
-    fn drawn(width: f32, mut add: impl FnMut(&mut Ui)) -> String {
+    fn drawn(width: f32, add: impl FnMut(&mut Ui)) -> String {
+        pressed(width, "", add)
+    }
+
+    /// The same after a click on this text, if any.
+    fn pressed(width: f32, press: &str, mut add: impl FnMut(&mut Ui)) -> String {
         crate::i18n::CHINESE_HERE.set(true);
         let ctx = egui::Context::default();
         theme::install_fonts(&ctx);
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 6000.0));
-        let mut all = vec![];
-        for n in 0..4 {
-            let input = egui::RawInput { screen_rect: Some(screen), time: Some(n as f64 * 0.05), ..Default::default() };
-            let mut out = ctx.run_ui(input, |ui| body(ui, "drawn", &mut add));
-            out.textures_delta.clear();
-            all = out.shapes;
-        }
         fn texts(s: &egui::Shape, out: &mut Vec<(egui::Rect, Arc<egui::Galley>)>) {
             match s {
                 egui::Shape::Text(t) => out.push((t.visual_bounding_rect(), t.galley.clone())),
@@ -2414,7 +2612,18 @@ mod tests {
             }
         }
         let mut found = vec![];
-        all.iter().for_each(|s| texts(&s.shape, &mut found));
+        for n in 0..9 {
+            let mut events = vec![];
+            if let (3..=5, false) = (n, press.is_empty()) {
+                let pos = found.iter().find(|(_, g): &&(egui::Rect, Arc<egui::Galley>)| g.text() == press).unwrap_or_else(|| panic!("no {press}")).0.center();
+                events.push(if n == 3 { egui::Event::PointerMoved(pos) } else { egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: n == 4, modifiers: Default::default() } });
+            }
+            let input = egui::RawInput { screen_rect: Some(screen), time: Some(n as f64 * 0.05), events, ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| body(ui, "drawn", &mut add));
+            out.textures_delta.clear();
+            found.clear();
+            out.shapes.iter().for_each(|s| texts(&s.shape, &mut found));
+        }
         for (rect, g) in &found {
             let text = g.text();
             assert!(rect.left() >= 0.0 && rect.right() <= width - 16.0 + 1.0, "sticks out at {rect:?}: {text}");
@@ -2444,5 +2653,86 @@ mod tests {
         assert!(drawn(360.0, |ui| w::card(ui, |ui| voicing(ui, &mut st))).contains("自動選最好的：美佳"));
         st.voices.clear();
         assert!(drawn(360.0, |ui| w::card(ui, |ui| voicing(ui, &mut st))).contains("這台 Mac 預設的聲音"));
+    }
+
+    /// A made-up home folder with this many files of memory.
+    fn memories(name: &str, files: usize) -> (std::path::PathBuf, Vec<memory::File>) {
+        let home = std::env::temp_dir().join(format!("openiv-memories-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        for n in 0..files {
+            let d = home.join(format!(".claude/projects/a-project-with-a-rather-long-name-{}/memory", n % 7));
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join(format!("a-file-with-a-long-name-about-the-work-{n}.md")), format!("第 {n} 個檔案：我帶過 25 人的團隊，把盤點誤差由 3% 降到 0.5%，金鑰 ghp_a1B2c3D4e5F6g7H8a1B2")).unwrap();
+        }
+        std::fs::create_dir_all(&home).unwrap();
+        let found = memory::find_in(&home);
+        (home, found)
+    }
+
+    #[test]
+    fn ai_memory_is_only_read_once_it_is_ticked() {
+        let (home, files) = memories("ticked", 60);
+        let name = files[1].name.clone();
+        let mut m = Memory::new(files);
+        assert!(m.chosen().is_empty(), "none at first");
+        let shown = drawn(360.0, |ui| remembered(ui, &mut m));
+        for text in ["這台 Mac 上的 AI 記憶", "讀取勾選的檔案（0）", "網頁版的 AI", "複製提示詞", name.as_str()] {
+            assert!(shown.contains(text), "{text}\n{shown}");
+        }
+        assert!(!shown.contains("25 人") && m.reading.is_none(), "names only");
+        assert!(pressed(360.0, &name, |ui| remembered(ui, &mut m)).contains("讀取勾選的檔案（1）"));
+        assert_eq!(m.chosen().iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), [name.as_str()]);
+        assert!(pressed(360.0, "看提示詞", |ui| remembered(ui, &mut m)).contains("只列我本人做過的事"));
+        std::fs::remove_dir_all(home).unwrap();
+        // Nothing here: straight to the web.
+        let mut m = Memory::new(vec![]);
+        let shown = pressed(360.0, "複製提示詞", |ui| remembered(ui, &mut m));
+        assert!(shown.contains("沒有找到") && shown.contains("改用下面的方法") && shown.contains("已複製") && !shown.contains("讀取勾選"), "{shown}");
+    }
+
+    #[test]
+    fn ai_memory_is_looked_over_before_anything_is_sent() {
+        let (home, files) = memories("sent", 2);
+        let mut st = State::new();
+        st.for_test(vec![]);
+        (st.has_key, st.import) = (true, Some(Importing { memory: Some(Memory::new(files.clone())), ..Importing::new(Into::Cards) }));
+        let i = st.import.as_mut().unwrap();
+        // The web's answer first, then files: both stay.
+        i.text = "網頁版記得：我寫過銷售報表，密碼：hunter22".into();
+        i.take_notes(memory::read_in(&home.canonicalize().unwrap(), &files));
+        assert!(i.text.contains("第 0 個") && i.text.contains("第 1 個") && i.text.contains("銷售報表") && !i.text.contains("ghp_"));
+        assert_eq!(i.memory.as_ref().unwrap().secrets, 2);
+        let shown = drawn(360.0, |ui| importing(ui, &mut st));
+        for text in ["另外拿掉 2 處", "公司機密", "按下按鈕之前，什麼都不會送出", "US$", "送到 Claude 整理"] {
+            assert!(shown.contains(text), "{text}\n{shown}");
+        }
+        assert!(!shown.contains("審查素材"), "no check for an AI's rules");
+        let i = st.import.as_mut().unwrap();
+        assert!(i.drafts.is_none() && !i.clean() && !i.text.contains("hunter22"), "what was pasted is looked through before it goes");
+        assert!(i.clean(), "then it may");
+        // The same files again take the place of the last ones.
+        i.text = i.memory.as_ref().unwrap().last.clone();
+        i.take_notes(memory::read_in(&home.canonicalize().unwrap(), &files[..1]));
+        assert_eq!(i.text.matches("【").count(), 1);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn drafts_from_ai_memory_say_so() {
+        let draft = |quote: &str| import::Draft { card: Card { title: "帶團隊".into(), keywords: "團隊".into(), points: "帶 25 人".into(), ..Card::default() }, quotes: vec![quote.into()] };
+        let mut st = State::new();
+        st.for_test(vec![Card { title: "舊卡".into(), from: "Codex · b.md".into(), ..Card::default() }]);
+        let mut show = |drafts_: Vec<import::Draft>, memory: bool| {
+            let mut i = Importing::new(Into::Cards);
+            i.memory = memory.then(|| Memory { parts: vec![("Claude Code · a.md".into(), "我帶 25 人的團隊".into())], ..Memory::new(vec![]) });
+            i.drafts = Some(Organizer::with_found(import::Found { drafts: drafts_, dropped: 0, state: import::State::Done(true) }));
+            drawn(360.0, |ui| drafts(ui, &mut st, &mut i, &mut false))
+        };
+        let shown = show(vec![draft("帶 25 人的團隊"), draft("別的 25 人")], true);
+        for text in ["來自 AI 記憶：Claude Code · a.md", "來自 AI 記憶：你貼上的回答", "內容可能有錯", "加入這張"] {
+            assert!(shown.contains(text), "{text}\n{shown}");
+        }
+        assert!(!show(vec![draft("帶 25 人的團隊")], false).contains("AI 記憶"), "a resume doesn't");
+        assert!(show(vec![], true).contains("沒有找到可以做成卡片的經歷"));
     }
 }
