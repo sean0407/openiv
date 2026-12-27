@@ -854,8 +854,11 @@ mod tests {
         for (ask, text, from) in [(Ask::Leaving, "我想帶更大的團隊", 0), (Ask::Weakness, "我常常把事情攬在自己身上，現在每週一先把工作分給組員", 0), (Ask::Future, "三年後想負責整個北區的門市營運", 1)] {
             let c = choices(&d, ask);
             assert_eq!(c.iter().map(|c| bare(&c.text)).collect::<Vec<_>>(), [text], "{ask:?}");
-            assert!(c[0].from == parts()[from].0 && c[0].under.is_empty(), "{:?}", c[0]);
+            assert_eq!(c[0].from, parts()[from].0);
         }
+        // What they said before it comes along; at the beginning there is nothing.
+        assert!(choices(&d, Ask::Weakness)[0].under.contains("我在門市帶過 25 人的團隊，想帶更大的團隊"));
+        assert!([Ask::Leaving, Ask::Future].iter().all(|a| choices(&d, *a)[0].under.is_empty()));
         // Too few are too few: nothing else is put beside them.
         assert!(matches!(d.offer(Ask::Failure), Offer::Hints(_)) && matches!(d.offer(Ask::WhyYou), Offer::Directions(_)));
     }
@@ -930,6 +933,7 @@ mod tests {
             ("帶過海外團隊", "我從來沒有\n帶過海外團隊"),
             ("帶過海外團隊", "我很佩服曾經\n帶過海外團隊。"),
             ("帶過海外團隊", "帶過海外團隊\n的人是我主管。"),
+            ("帶過海外團隊", "- 帶過海外團隊\n的人是我主管。"),
             ("我帶過海外團隊", "「我帶過海外團隊。」這句是主管說的。"),
             // Still to be done.
             ("帶過海外團隊", "- [ ] 帶過海外團隊"),
@@ -976,14 +980,14 @@ mod tests {
         }
         // The line above alone is no answer.
         assert_eq!(check("還沒做過的事：", &from("還沒做過的事：\n- 帶過海外團隊")), None);
-        // Nothing is above it, or something that has nothing to do with it.
-        for text in ["- 帶過海外團隊", "我喜歡門市。\n- 帶過海外團隊", "- 開過新店\n- 帶過海外團隊"] {
+        // Nothing is above it but others of the list.
+        for text in ["- 帶過海外團隊", "- 開過新店\n- 帶過海外團隊"] {
             assert_eq!(check(item, &from(text)).expect(text).under, "", "{text}");
         }
     }
 
-    /// From the top heading down to the nearest line with a colon, in a list
-    /// or not; a heading ends the ones of its own level and below.
+    /// From the top heading down, and all that was said since the last one; a
+    /// heading ends the ones of its own level and below.
     #[test]
     fn every_heading_above_goes_along_and_no_other() {
         let item = "帶過海外團隊";
@@ -999,8 +1003,8 @@ mod tests {
             ("## 還沒做過的事\n國外：\n- 開過新店\n# 做過的事情\n- 帶過海外團隊", &["做過的事情"], &["還沒", "國外"]),
             // No list.
             ("## 還沒做過的事\n帶過海外團隊。", &["還沒做過的事"], &[]),
-            ("## 還沒做過的事\n\n我很想試試。\n\n帶過海外團隊。", &["還沒做過的事"], &["試試"]),
-            ("## 還沒做過的事\n我很想試試。帶過海外團隊。", &["還沒做過的事"], &["試試"]),
+            ("## 還沒做過的事\n\n我很想試試。\n\n帶過海外團隊。", &["還沒做過的事", "我很想試試"], &[]),
+            ("## 還沒做過的事\n我很想試試。帶過海外團隊。", &["還沒做過的事", "我很想試試"], &[]),
         ] {
             let c = check(item, &from(text)).unwrap_or_else(|| panic!("with its lines it is fine: {text}"));
             let in_order = |s: &str| under.iter().try_fold(0, |at, u| s[at..].find(u).map(|i| at + i + u.len()));
@@ -1018,26 +1022,65 @@ mod tests {
         }
     }
 
-    /// Pasted without its indents, or with other marks: when in doubt a line
-    /// has more above it, or isn't shown.
+    /// What any text before it says may turn it around, whatever it looks like.
+    /// Nobody has to tell which line is a heading: all of it goes along.
     #[test]
-    fn what_may_change_its_meaning_is_never_left_out() {
+    fn all_that_was_said_before_goes_along() {
         let item = "帶過海外團隊";
         for (text, under) in [
-            ("還沒做過的事：\n國外：\n- 帶過海外團隊", "還沒做過的事：國外"),
-            ("- 還沒做過的事：\n- 開過新店\n- 帶過海外團隊", "還沒做過的事"),
-            ("- 還沒做過的事：\n帶過海外團隊。", "還沒做過的事"),
-            ("還沒做過的事\n- 帶過海外團隊", "還沒做過的事"),
-            ("還沒做過的事\n\n- 開過新店\n- 帶過海外團隊", "還沒做過的事"),
-            ("**還沒做過的事**\n\n帶過海外團隊。", "還沒做過的事"),
-            ("**還沒做過的事：**\n- 帶過海外團隊", "還沒做過的事"),
-            ("我從來沒有，\n\n帶過海外團隊。", "我從來沒有"),
-            ("我很好。\n還沒做過的事：\n帶過海外團隊。", "還沒做過的事"),
-            ("---\nname: notes\n---\n\n帶過海外團隊。", ""),
+            ("以下是我還沒做過的事。\n- 帶過海外團隊", &["以下是我還沒做過的事"][..]),
+            ("以下是同事的事。帶過海外團隊。", &["以下是同事的事"]),
+            ("以下是同事的事。\n帶過海外團隊。", &["以下是同事的事"]),
+            ("同事小王的經歷：\n業務方面：\n- 拿下大客戶\n\n管理方面：\n- 帶過海外團隊", &["同事小王的經歷", "業務方面", "管理方面"]),
+            ("還沒做過的事\n\n帶過海外團隊。", &["還沒做過的事"]),
+            ("還沒做過的事\n\n\n\n\n- 帶過海外團隊", &["還沒做過的事"]),
+            ("【同事小王】\n- 帶過海外團隊", &["同事小王"]),
+            ("【同事小王】\n\n帶過海外團隊。", &["同事小王"]),
+            ("還沒做過的事\n===\n\n帶過海外團隊。", &["還沒做過的事"]),
+            ("還沒做過的事\n---\n- 帶過海外團隊", &["還沒做過的事"]),
+            ("❌ 還沒做過\n- 帶過海外團隊", &["還沒做過"]),
+            ("**還沒做過**\n**帶人方面**\n- 帶過海外團隊", &["還沒做過", "帶人方面"]),
+            ("**還沒做過**\n\n**帶人方面**\n\n帶過海外團隊。", &["還沒做過", "帶人方面"]),
+            ("**還沒做過：**\n- 帶過海外團隊", &["還沒做過"]),
+            ("我喜歡門市。\n我還沒開始。\n- 帶過海外團隊", &["我喜歡門市", "我還沒開始"]),
+            ("我從來沒有，\n\n帶過海外團隊。", &["我從來沒有"]),
+            ("還沒做過的事：\n國外：\n- 帶過海外團隊", &["還沒做過的事", "國外"]),
+            ("# 工作\n以下都是同事的。\n\n國外\n- 小明\n  - 帶過海外團隊", &["工作", "以下都是同事的", "國外", "小明"]),
+            // A table says something, too.
+            ("| 還沒做過 |\n|---|\n\n- 帶過海外團隊", &["還沒做過"]),
+            // A line with a colon, not further in, isn't part of the item.
+            ("- 開過新店\n還沒做過的事：\n- 帶過海外團隊", &["還沒做過的事"]),
         ] {
-            assert_eq!(check(item, &from(text)).unwrap_or_else(|| panic!("{text}")).under, under, "{text}");
+            let c = check(item, &from(text)).unwrap_or_else(|| panic!("with all of it it is fine: {text}"));
+            let in_order = |s: &str| under.iter().try_fold(0, |at, u| s[at..].find(u).map(|i| at + i + u.len()));
+            assert!(in_order(&c.under).is_some(), "{text}: {c:?}");
+            assert!(!["===", "---", "拿下大客戶", "開過新店"].iter().any(|w| c.under.contains(w)), "{text}: {c:?}");
+            let mut d = said_of(&from(text), &format!("- [6] {item}"));
+            d.pick(Ask::WhyYou, Pick::Choice(0));
+            let field = d.field(Ask::WhyYou, &[]).clone();
+            assert!(field.lines().any(|l| in_order(l).is_some_and(|at| l[at..].contains(item))), "{text}: {field:?}");
         }
+        // The item before such a line is whole.
+        let c = check(item, &from("- 帶過海外團隊\n還沒做過的事：\n- 開過新店")).expect("an item of its own");
+        assert_eq!(c.under, "");
+    }
+
+    /// Fewer choices, rather than one that says the opposite.
+    #[test]
+    fn what_it_belongs_to_is_clear_or_it_isnt_shown() {
+        let item = "帶過海外團隊";
         for (part, text) in [
+            // Behind a list: still what is above the list, or not any more?
+            ("我帶過 25 人的團隊", "還沒做過的事：\n- 管理預算\n\n我帶過 25 人的團隊。"),
+            (item, "# 工作\n以下是同事的事。\n1. 管理預算\n2. 開過新店\n\n帶過海外團隊。"),
+            (item, "還沒做過的事\n\n- 管理預算\n\n我很好。\n\n帶過海外團隊。"),
+            // Said twice, and not of the same.
+            (item, "# 做過的事\n- 帶過海外團隊\n# 還沒做過的事\n- 帶過海外團隊"),
+            (item, "- 帶過海外團隊\n\n# 還沒做過的事\n帶過海外團隊。"),
+            // Rows and cells of a table.
+            (item, "| 還沒做過 |\n|---|\n| 帶過海外團隊 |"),
+            ("| 帶過海外團隊 | 沒有 |", "| 帶過海外團隊 | 沒有 |"),
+            ("帶過海外團隊 | 沒有", "| 帶過海外團隊 | 沒有 |"),
             ("I led Acme Inc", "I led Acme Inc. Taiwan for a single day."),
             ("我管理 Yahoo", "我管理 Yahoo! 的對手"),
             (item, "帶過海外團隊。（其實沒有）"),
@@ -1048,6 +1091,15 @@ mod tests {
         ] {
             assert_eq!(check(part, &from(text)), None, "{part}, from {text}");
         }
+        // In two files as well.
+        let two = |a: &str, b: &str| [from(a), vec![("Codex · c.md".into(), b.into())]].concat();
+        assert_eq!(check(item, &two("- 帶過海外團隊", "還沒做過的事：\n- 帶過海外團隊")), None);
+        assert!(check(item, &two("做過的事：\n- 帶過海外團隊", "做過的事：\n- 帶過海外團隊")).is_some(), "twice the same");
+        // An item that leads to what comes after it, not further in: never alone.
+        for text in ["- 還沒做過的事：\n- 開過新店\n- 帶過海外團隊", "- 還沒做過的事：\n帶過海外團隊。"] {
+            let c = check(item, &from(text));
+            assert!(c.as_ref().is_none_or(|c| c.under.contains("還沒做過的事")), "{text}: {c:?}");
+        }
     }
 
     #[test]
@@ -1057,7 +1109,9 @@ mod tests {
         assert_eq!(check(&long(310), &from(&long(310))), None);
         // Nor cut off.
         assert_eq!(check(&long(290), &from(&long(310))), None);
-        // With what it is under.
+        // With what was said before it.
+        assert!(check(&long(150), &from(&format!("{}。\n\n{}。", long(100), long(150)))).is_some());
+        assert_eq!(check(&long(150), &from(&format!("{}。\n\n{}。{}。", long(100), "很".repeat(70), long(150)))), None);
         assert!(check(&long(150), &from(&format!("{}：\n- {}", long(100), long(150)))).is_some());
         assert_eq!(check(&long(150), &from(&format!("{}：\n- {}", long(170), long(150)))), None);
         for (text, whole) in [("我適合帶更大的團隊嗎？", "我適合帶更大的團隊嗎？"), ("我帶過海外團隊", "我帶過海外團隊？"), ("Should I lead a team", "Should I lead a team?")] {
@@ -1552,6 +1606,8 @@ mod tests {
     #[test]
     fn whoever_judges_the_cards_is_told_what_a_weakness_is() {
         assert!(["缺點", "失敗", "優點", "數字"].iter().all(|w| NO_MERITS.contains(w)), "{NO_MERITS:?}");
+        // How they differed with someone answers these as well.
+        assert!(["意見不同", "衝突", "合作"].iter().all(|w| NO_MERITS.contains(w)), "{NO_MERITS:?}");
         let cards = six();
         let s = Stand::new(&["END"]);
         let lines = [Line { who: Who::Them, text: "談談你自己".into(), ..Line::default() }];

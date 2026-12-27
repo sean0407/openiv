@@ -1714,6 +1714,17 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn it_is_told_not_to_guess_and_that_the_job_is_not_their_past() {
+        let all = [RULES, NO_MERITS, SKILL].join("\n");
+        let line = |words: &[&str]| all.lines().any(|l| words.iter().all(|w| l.contains(w)));
+        assert!(line(&["不猜"]));
+        assert!(["不可", "不能", "不要"].iter().any(|no| line(&["職缺", no, "說成", "做過"])), "what the job asks for isn't what they did");
+        // And what to do without a card.
+        let l = SKILL.lines().find(|l| l.contains("卡上沒有時")).expect("a line about it");
+        assert!(["[推測]", "還沒有做過", "[思路]"].iter().all(|w| l.contains(w)), "{l}");
+    }
+
+    #[test]
     fn no_line_tells_them_they_did_what_isnt_on_the_cards() {
         let all = |line: &str, on: &str| {
             let mut r = Reading { screen: true, ..Reading::default() };
