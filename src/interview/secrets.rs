@@ -1080,6 +1080,9 @@ fn of_a_link(c: char) -> bool {
 fn links(c: &[char]) -> Vec<Range> {
     let mut out: Vec<Range> = vec![];
     for i in (0..c.len()).filter(|i| at(c, *i, "://")) {
+        if stopped() {
+            break;
+        }
         if out.last().is_some_and(|l| i < l.1) {
             continue;
         }
@@ -1833,6 +1836,19 @@ mod tests {
         }
         let public = "-----BEGIN PUBLIC KEY-----\nabc\n-----END PUBLIC KEY-----";
         assert_eq!(take_out(public), (public.into(), 0));
+    }
+
+    #[test]
+    fn addresses_are_no_longer_looked_at_once_it_is_stopped() {
+        let text = "看 x://a.example/b 和 y://c 的說明\n".repeat(2_000);
+        let c: Vec<char> = text.chars().collect();
+        let looked = |stop: bool| {
+            let before = LOOKED_AT.get();
+            until(Arc::new(AtomicBool::new(stop)), || links(&c));
+            LOOKED_AT.get() - before
+        };
+        let (whole, stopped) = (looked(false), looked(true));
+        assert!(whole > 10_000 && stopped < 100, "{stopped} of {whole}");
     }
 
     #[test]

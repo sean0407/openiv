@@ -200,7 +200,7 @@ pub struct Piece {
     /// out or put back, so that Undo doesn't bring back what is gone.
     pub id: u64,
     /// Its own, for what was taken out of it.
-    key: u64,
+    pub key: u64,
     /// Lines the person put back and where they begin: they stay as long as
     /// they are the same, and only there.
     allowed: Vec<(usize, String)>,
@@ -520,23 +520,53 @@ impl Notes {
 
     /// The person changed this text on the last page: so it is from now on.
     /// A gap keeps what can be put back only if the lines around it say which
-    /// one it is. Otherwise it stays a gap: what was there never comes back by
-    /// itself, nor in another place.
-    pub fn rewrite(&mut self, key: u64, now: &str) {
-        let Some(p) = self.files.iter().chain([&self.pasted]).find(|p| p.key == key) else { return };
+    /// one it is, and after lines were deleted only if there was no other one
+    /// like it. Otherwise it stays a gap: what was there never comes back by
+    /// itself, nor in another place. How many can't be put back for that.
+    pub fn rewrite(&mut self, key: u64, now: &str) -> usize {
+        let Some(p) = self.files.iter().chain([&self.pasted]).find(|p| p.key == key) else { return 0 };
         let (old, of) = self.sent(p);
-        let known: HashMap<String, Vec<usize>> = signs(&framed(&old)).into_iter().zip(of).filter_map(|(s, ids)| Some((s?, ids))).collect();
-        let (mut text, mut i) = (String::with_capacity(now.len()), 0);
+        let old = framed(&old);
+        let nth = |text: &str, from: usize| text[..from].matches('\n').count();
+        // Lines were only added, so each gap is still what it was.
+        let added = {
+            let mut now = now.split('\n');
+            old.split('\n').all(|l| now.any(|n| n == l))
+        };
+        let as_many = old.matches('\n').count() == now.matches('\n').count();
+        // Each gap as it was: what it looks like, its line and what it is.
+        let was: Vec<(&str, usize, Vec<usize>)> = gaps(&old).into_iter().zip(of).map(|((from, to), ids)| (&old[from..to], nth(&old, from), ids)).collect();
+        let known: HashMap<String, usize> = signs(&old).into_iter().enumerate().filter_map(|(n, s)| Some((s?, n))).collect();
+        let (mut text, mut i, mut unclear) = (String::with_capacity(now.len()), 0, vec![]);
         for ((from, to), sign) in gaps(now).into_iter().zip(signs(now)) {
             text += &now[i..from];
-            match sign.and_then(|s| known.get(&s)).filter(|ids| !ids.is_empty()) {
-                Some(ids) => text += &ids.iter().map(|id| mark(*id)).collect::<Vec<_>>().join("\n"),
-                None => text += &now[from..to],
+            let one = sign.and_then(|s| known.get(&s)).map(|n| &was[*n]).filter(|(looks, line, ids)| {
+                let only = was.iter().filter(|w| w.0 == *looks).count() == 1;
+                !ids.is_empty() && (added || only || as_many && *line == nth(now, from))
+            });
+            match one {
+                Some((_, _, ids)) => text += &ids.iter().map(|id| mark(*id)).collect::<Vec<_>>().join("\n"),
+                None => {
+                    text += &now[from..to];
+                    unclear.push(&now[from..to]);
+                }
             }
             i = to;
         }
         text += &now[i..];
-        let Some(p) = self.files.iter_mut().chain([&mut self.pasted]).find(|p| p.key == key) else { return };
+        // Those that stand for nothing told nobody anything before, either.
+        let back = |ids: &[usize]| ids.iter().filter(|id| self.hole(**id).is_some_and(|h| !h.sure)).count();
+        let stay: HashSet<usize> = marks(&text).into_iter().filter_map(|m| m.2).collect();
+        let gone: Vec<(&str, usize)> = was.iter().filter(|w| !w.2.is_empty() && !w.2.iter().any(|id| stay.contains(id))).map(|w| (w.0, back(&w.2))).collect();
+        let looks: HashSet<&str> = unclear.iter().copied().collect();
+        let lost = looks.into_iter().map(|look| {
+            let typed = was.iter().filter(|w| w.0 == look && w.2.is_empty()).count();
+            let gaps = unclear.iter().filter(|u| **u == look).count().saturating_sub(typed);
+            let mut each: Vec<usize> = gone.iter().filter(|g| g.0 == look).map(|g| g.1).collect();
+            each.sort_by(|a, b| b.cmp(a));
+            each.into_iter().take(gaps).sum::<usize>()
+        }).sum();
+        let Some(p) = self.files.iter_mut().chain([&mut self.pasted]).find(|p| p.key == key) else { return 0 };
         for (_, was) in &mut p.allowed {
             *was = framed(was);
         }
@@ -544,6 +574,7 @@ impl Notes {
         // Nothing keeps what they deleted.
         let left: HashSet<usize> = marks(&p.text).into_iter().filter_map(|m| m.2).collect();
         self.holes.retain(|h| h.of != key || left.contains(&h.id));
+        lost
     }
 }
 
@@ -966,6 +997,48 @@ mod tests {
         let missed = still(&[("保險箱喔，先轉左 36 再右 12 再左 71", "36"), ("行李箱的號碼鎖是 3 7 9", "3 7 9"), ("Safe combination: 12 right, 34 left", "34"), ("padlock 8 then 21 then 3", "21")]);
         assert!(missed.is_empty(), "{}", missed.join("\n"));
         all_stay(&["分行保險箱汰換，2024 到 2025 年完成 35 處", "電子鎖產品線負責人，營收成長 20%，3 國上市"]);
+    }
+
+    /// Every way to delete whole lines from texts that repeat themselves: a
+    /// gap that stays is never taken for another one.
+    #[test]
+    fn a_gap_is_never_taken_for_another_one_after_lines_were_deleted() {
+        let mut kept = 0;
+        for text in [
+            ["專案", "-", "結果：好", "專案", "-", "結果：差"].as_slice(),
+            &["甲", "專案", "-", "乙", "甲", "-", "丙"],
+            &["-", "甲", "-", "甲", "-"],
+            &["甲", "-", "-", "乙", "甲", "-", "乙", "-"],
+            &["甲", "乙", "-", "丙", "丁"],
+        ] {
+            let mut n = Notes::default();
+            n.pasted.text = text.iter().enumerate().map(|(i, l)| if *l == "-" { format!("密碼：Zx81kQ{i}p") } else { l.to_string() }).collect::<Vec<_>>().join("\n");
+            n.clean();
+            let (sent, of) = n.sent(&n.pasted);
+            let lines: Vec<&str> = sent.split('\n').collect();
+            let mut next = of.into_iter();
+            let own: Vec<Vec<usize>> = lines.iter().map(|l| if gaps(l).is_empty() { vec![] } else { next.next().unwrap() }).collect();
+            for stay in 1..1u32 << lines.len() {
+                let left: Vec<usize> = (0..lines.len()).filter(|i| stay >> i & 1 == 1).collect();
+                let now = left.iter().map(|i| lines[*i]).collect::<Vec<_>>().join("\n");
+                let mut m = n.clone();
+                m.rewrite(m.pasted.key, &now);
+                // What it is now, or a gap with no number.
+                let mut at = m.pasted.text.split('\n').peekable();
+                for i in &left {
+                    if own[*i].is_empty() {
+                        assert_eq!(at.next(), Some(lines[*i]));
+                    } else if at.peek() == Some(&lines[*i]) {
+                        at.next();
+                    } else {
+                        own[*i].iter().for_each(|id| assert_eq!(at.next(), Some(&*mark(*id)), "{text:?} -> {now:?} -> {:?}", m.pasted.text));
+                        kept += 1;
+                    }
+                }
+                assert!(left.len() < lines.len() || m.pasted.text == n.pasted.text || text[0] == "-", "nothing was changed: {:?}", m.pasted.text);
+            }
+        }
+        assert!(kept > 10, "{kept}: some can be told");
     }
 
     #[test]

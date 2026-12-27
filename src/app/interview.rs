@@ -202,6 +202,9 @@ struct Memory {
     more: bool,
     /// How many of the places are listed.
     listed: usize,
+    /// How many can't be put back since they changed the last page: in files,
+    /// and in what was pasted.
+    lost: [usize; 2],
     /// Something pasted went beyond what a field takes.
     cut: bool,
     /// What the window shows of the notes, until they change.
@@ -225,6 +228,10 @@ struct Goes {
     /// may be pressed: the second click of two was meant for another one.
     since: Option<f64>,
     armed: bool,
+    /// Something was typed that may not be plain yet, and an input method is
+    /// in the middle of a word.
+    odd: bool,
+    spelling: bool,
     /// What they said yes to, while it is looked through once more.
     agreed: Option<String>,
     looking: Option<(Receiver<Vec<(String, usize)>>, Halt)>,
@@ -285,7 +292,7 @@ impl Goes {
     fn new(keys: &[u64], parts: &[(String, String)]) -> Goes {
         let parts: Vec<Part> = parts.iter().map(|(l, t)| Part::new(l, t)).collect();
         let known: Vec<String> = parts.iter().map(Part::text).collect();
-        Goes { first: keys.iter().copied().zip(known.iter().cloned()).collect(), known, parts, since: None, armed: false, agreed: None, looking: None, whole: None }
+        Goes { first: keys.iter().copied().zip(known.iter().cloned()).collect(), known, parts, since: None, armed: false, odd: false, spelling: false, agreed: None, looking: None, whole: None }
     }
 
     /// Those that have something left.
@@ -436,7 +443,7 @@ fn enough(text: &str) -> bool {
 
 impl Memory {
     fn new(files: Vec<memory::File>) -> Memory {
-        Memory { files, picked: HashSet::new(), reading: None, notes: Notes::default(), parts: vec![], copied: false, show: false, reveal: false, more: false, listed: LISTED, cut: false, seen: None, version: 0, scan: None, goes: None }
+        Memory { files, picked: HashSet::new(), reading: None, notes: Notes::default(), parts: vec![], copied: false, show: false, reveal: false, more: false, listed: LISTED, lost: [0; 2], cut: false, seen: None, version: 0, scan: None, goes: None }
     }
 
     /// The notes, to change them.
@@ -509,6 +516,7 @@ impl Importing {
     fn send(&mut self) {
         self.problem = None;
         if let Some(m) = &mut self.memory {
+            m.lost = [0; 2];
             m.scan = Some(Scan::start(m, None));
         } else if self.clean() {
             self.go();
@@ -546,7 +554,10 @@ impl Importing {
     fn take_notes(&mut self, r: anyhow::Result<memory::Read>) {
         let Some(m) = &mut self.memory else { return };
         match r {
-            Ok(r) => m.scan = Some(Scan::start(m, Some(r))),
+            Ok(r) => {
+                m.lost[0] = 0;
+                m.scan = Some(Scan::start(m, Some(r)));
+            }
             Err(e) => self.problem = Some(e.to_string()),
         }
     }
@@ -577,7 +588,8 @@ impl Importing {
         let Some(m) = &mut self.memory else { return };
         let Some(g) = m.goes.take() else { return };
         for (key, now) in g.changes() {
-            m.change().rewrite(key, &now);
+            let lost = m.change().rewrite(key, &now);
+            m.lost[(key == m.notes.pasted.key) as usize] += lost;
         }
     }
 
@@ -991,7 +1003,8 @@ impl State {
 
     /// The page for AI memory with the first `pick` files read; with Claude's
     /// stand-in and `send`, its drafts.
-    /// `busy`: as if it were still being looked through.
+    /// `busy`: as if it were still being looked through. `lost`: with places
+    /// that can't be put back any more.
     pub fn memory_for_test(&mut self, pick: usize, how: &str) {
         let mut i = Importing::remembered();
         if let Some(m) = &mut i.memory {
@@ -1014,6 +1027,22 @@ impl State {
                 g.agree();
             }
             i.settle();
+        }
+        // Back from the last page, where all between two gaps was deleted.
+        if how == "lost" && let Some(m) = &mut i.memory {
+            m.change().pasted.text = "我負責的專案\n密碼：Zx81kQ1p\n結果是客訴變少了\n我負責的專案\n密碼：Ab77kQ1p\n結果是業績變好了".into();
+            m.change().clean();
+            i.send();
+            i.settle();
+            if let Some(g) = i.memory.as_mut().and_then(|m| m.goes.as_mut()) {
+                for c in g.parts.iter_mut().flat_map(|p| &mut p.chunks) {
+                    if let (Some(a), Some(b)) = (c.text.find(secrets::GONE), c.text.rfind(secrets::GONE)) {
+                        c.text.replace_range(a..b, "");
+                    }
+                }
+                g.touched();
+            }
+            i.back();
         }
         self.import = Some(i);
     }
@@ -1959,7 +1988,29 @@ fn goes(ui: &mut Ui, has_key: bool, i: &mut Importing) {
         }
     }
     if touched {
+        g.odd = true;
         g.touched();
+    }
+    // What the field shows is what goes: plain at once, but never in the
+    // middle of a word that an input method still spells.
+    ui.input(|i| {
+        for e in &i.events {
+            match e {
+                egui::Event::Ime(egui::ImeEvent::Preedit { text, .. }) => g.spelling = !text.is_empty(),
+                egui::Event::Ime(egui::ImeEvent::Commit(_)) => g.spelling = false,
+                _ => {}
+            }
+        }
+    });
+    let focus = ui.memory(|m| m.focused());
+    g.spelling &= g.parts.iter().flat_map(|p| &p.chunks).any(|c| focus == Some(egui::Id::new(("goes", c.id))));
+    if g.odd && !g.spelling {
+        g.odd = false;
+        if g.parts.iter_mut().flat_map(|p| &mut p.chunks).fold(false, |any, c| made_plain(ui.ctx(), c) || any) {
+            touched = true;
+            g.touched();
+            ui.ctx().request_repaint();
+        }
     }
     ui.add_space(12.0);
     w::hint(ui, &tf("This is the end of the text. It costs at most US${}.", &[&format!("{:.2}", most + 0.005)]));
@@ -1981,7 +2032,7 @@ fn goes(ui: &mut Ui, has_key: bool, i: &mut Importing) {
     // Never later than now, by whichever clock.
     let since = g.since.map_or(now, |s| s.min(now));
     g.since = Some(since);
-    let on = has_key && g.armed && !looking && !touched && long <= import::ROOM && enough(&whole);
+    let on = has_key && g.armed && !g.odd && !looking && !touched && long <= import::ROOM && enough(&whole);
     let text = RichText::new(t("I've Looked It Over, Send")).font(theme::semibold(BODY));
     let b = if on { Button::new(text.color(Color32::WHITE)).fill(theme::accent()) } else { Button::new(text) };
     if ui.add_enabled(on, b.min_size(vec2(120.0, 32.0))).clicked() {
@@ -2000,6 +2051,28 @@ fn goes(ui: &mut Ui, has_key: bool, i: &mut Importing) {
     } else if back {
         i.back();
     }
+}
+
+/// The text of a field as it goes, with the cursor between the same letters.
+/// True if that changed anything.
+fn made_plain(ctx: &egui::Context, c: &mut Chunk) -> bool {
+    let plain = secrets::plain(&c.text);
+    if plain == c.text {
+        return false;
+    }
+    let id = egui::Id::new(("goes", c.id));
+    if let Some(mut state) = egui::text_edit::TextEditState::load(ctx, id)
+        && let Some(mut range) = state.cursor.char_range()
+    {
+        for at in [&mut range.primary, &mut range.secondary] {
+            let before: String = c.text.chars().take(at.index.0).collect();
+            at.index.0 = secrets::plain(&before).chars().count();
+        }
+        state.cursor.set_char_range(Some(range));
+        state.store(ctx, id);
+    }
+    c.text = plain;
+    true
 }
 
 /// What a warning is written with, and on what: it has to be easy to read.
@@ -2032,6 +2105,14 @@ fn noted(ui: &mut Ui, m: &mut Memory) {
     // Undo never brings back what was taken out: then it is another field.
     let field = |id: u64| egui::Id::new(("noted", id));
     let mut changed = false;
+    let said = [
+        "{} places can't be put back any more, as the text around them was changed. The file itself is as it was: you can read it again if you need them.",
+        "{} places in what you pasted can't be put back any more, as the text around them was changed. There is no file of it: paste it again if you need them.",
+    ];
+    for (n, text) in m.lost.iter().zip(said).filter(|(n, _)| **n > 0) {
+        warning(ui, &tf(text, &[&n.to_string()]));
+        ui.add_space(8.0);
+    }
     w::card(ui, |ui| {
         ui.label(RichText::new(t("An AI's answer from the web")).font(theme::semibold(SECONDARY + 1.0)));
         ScrollArea::vertical().id_salt("pasted").max_height(180.0).show(ui, |ui| {
@@ -2083,7 +2164,7 @@ fn noted(ui: &mut Ui, m: &mut Memory) {
         if !m.notes.failed.is_empty() {
             problem(ui, &tf("These couldn't be read or are empty: {}", &[&m.notes.failed.join(", ")]));
         }
-        problem(ui, t("OpenIV can't tell what is a company secret, and may miss a key. Read it through and delete what must not leave this Mac."));
+        warning(ui, t("OpenIV can't tell what is a company secret, and may miss a key. Read it through and delete what must not leave this Mac."));
         let masked = m.seen().masked;
         if masked > 0 {
             w::hint(ui, &tf("Taken out: {} (e-mail, phone, birthday, ID number, address, LinkedIn link).", &[&masked.to_string()]));
@@ -3264,7 +3345,7 @@ mod tests {
             found.clear();
             out.shapes.iter().for_each(|s| texts(&s.shape, &mut found));
         }
-        for (rect, g) in &found {
+        for (rect, g) in found.iter().filter(|(_, g)| !g.text().is_empty()) {
             let text = g.text();
             assert!(rect.left() >= 0.0 && rect.right() <= width - 16.0 + 1.0, "sticks out at {rect:?}: {text}");
             assert!(g.rows.len() < 3 || text.chars().count() / g.rows.len() >= 8, "squeezed into {} rows: {text}", g.rows.len());
@@ -3731,6 +3812,125 @@ mod tests {
         let warnings: Vec<_> = found.iter().filter(|(_, g)| g.text().starts_with("自動檢查會漏")).collect();
         assert_eq!(warnings.len(), 2);
         assert!(warnings.iter().all(|(_, g)| g.job.sections.iter().all(|s| s.format.color != ORANGE)));
+    }
+
+    #[test]
+    fn the_warning_on_the_first_page_is_easy_to_read_too() {
+        let mut st = State::new();
+        st.for_test(vec![]);
+        (st.has_key, st.import) = (true, Some(Importing { memory: Some(Memory::new(vec![])), ..Importing::new(Into::Cards) }));
+        crate::i18n::CHINESE_HERE.set(true);
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let mut found = vec![];
+        for _ in 0..3 {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(360.0, 3000.0))), ..Default::default() };
+            let out = ctx.run_ui(input, |ui| importing(ui, &mut st));
+            found.clear();
+            out.shapes.iter().for_each(|s| texts(&s.shape, &mut found));
+        }
+        let warning = &found.iter().find(|(_, g)| g.text().starts_with("OpenIV 分不出哪些是公司機密")).unwrap().1;
+        assert!(warning.job.sections.iter().all(|s| [false, true].map(|dark| warning_colors(dark).0).contains(&s.format.color)));
+    }
+
+    #[test]
+    fn what_can_no_longer_be_put_back_is_said() {
+        let text = "我負責的專案有這些內容\n密碼：Zx81kQ1p\n結果是門市的客訴變少了\n我負責的專案有這些內容\n密碼：Ab77kQ1p\n結果是門市的業績變好了";
+        // The first gap and the last line stay.
+        let change = |st: &mut State| {
+            let g = goes_of(st);
+            let c = &mut g.parts[0].chunks[0];
+            c.text = c.text.replace("結果是門市的客訴變少了\n我負責的專案有這些內容\n［已移除］\n", "");
+            g.touched();
+            pressed(360.0, "回上一頁", |ui| importing(ui, st))
+        };
+        let pasted = "貼上的內容有 1 處因為附近的內容改過，不能再放回。貼上的內容沒有原檔，需要時請重新貼上。";
+        let file = "有 1 處因為附近的內容改過，不能再放回。原本的檔案沒有變，需要時可以重新讀取。";
+        let mut st = second_look(text);
+        let shown = change(&mut st);
+        let m = st.import.as_ref().unwrap().memory.as_ref().unwrap();
+        assert!(shown.contains(pasted) && !shown.contains(file) && m.notes.places().is_empty(), "{shown}");
+        // Pressed again, it was read.
+        pressed(360.0, "看要送出的全文", |ui| importing(ui, &mut st));
+        st.import.as_mut().unwrap().settle();
+        assert!(!pressed(360.0, "回上一頁", |ui| importing(ui, &mut st)).contains("不能再放回。"));
+        // From a file.
+        let (home, _) = memories("lost", 1);
+        std::fs::write(home.join(".claude/projects/a-project-with-a-rather-long-name-0/memory/a-file-with-a-long-name-about-the-work-0.md"), text).unwrap();
+        let mut st = State::new();
+        st.for_test(vec![]);
+        let files = memory::find_in(&home);
+        let mut i = Importing { memory: Some(Memory::new(files.clone())), ..Importing::new(Into::Cards) };
+        i.take_notes(memory::read_in(&home.canonicalize().unwrap(), &files, import::ROOM));
+        i.settle();
+        i.send();
+        i.settle();
+        (st.has_key, st.import) = (true, Some(i));
+        let shown = change(&mut st);
+        assert!(shown.contains(file) && !shown.contains("重新貼上"), "{shown}");
+        std::fs::remove_dir_all(home).unwrap();
+        // A gap they deleted themselves is nothing to tell.
+        let mut st = second_look(text);
+        let g = goes_of(&mut st);
+        g.parts[0].chunks[0].text = "我負責的專案有這些內容\n結果是門市的客訴變少了\n我負責的專案有這些內容\n結果是門市的業績變好了".into();
+        g.touched();
+        let shown = pressed(360.0, "回上一頁", |ui| importing(ui, &mut st));
+        assert!(!shown.contains("附近的內容改過"), "{shown}");
+    }
+
+    /// As on the keyboard: what the field shows is what goes, the cursor stays
+    /// where it was, and a word being spelled is left alone.
+    #[test]
+    fn odd_spaces_are_plain_in_the_field_at_once() {
+        crate::i18n::CHINESE_HERE.set(true);
+        let mut st = last_page(LONG);
+        let id = egui::Id::new(("goes", goes_of(&mut st).parts[0].chunks[0].id));
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let mut time = 20.0;
+        let mut frame = |st: &mut State, events: Vec<egui::Event>| {
+            time += 0.3;
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 1500.0))), time: Some(time), events, focused: true, ..Default::default() };
+            let _ = ctx.run_ui(input, |ui| importing(ui, st));
+        };
+        let text = |st: &mut State| goes_of(st).parts[0].chunks[0].text.clone();
+        let spelled = |s: &str| vec![egui::Event::Ime(egui::ImeEvent::Preedit { text: s.into(), active_range_chars: None })];
+        ctx.memory_mut(|m| m.request_focus(id));
+        frame(&mut st, vec![]);
+        frame(&mut st, vec![]);
+        // After "我帶過".
+        let mut state = egui::text_edit::TextEditState::load(&ctx, id).unwrap();
+        state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(3))));
+        state.store(&ctx, id);
+        frame(&mut st, vec![egui::Event::Paste("\t\u{200b}甲\u{a0}\u{200d}乙\u{3000}".into())]);
+        assert!(text(&mut st).starts_with("我帶過 甲 乙  25 人"), "{:?}", text(&mut st));
+        frame(&mut st, vec![egui::Event::Text("丙".into())]);
+        assert!(text(&mut st).starts_with("我帶過 甲 乙 丙 25 人"), "the cursor is where it was: {:?}", text(&mut st));
+        // Spelled in Chinese: as the input method has it, until it is chosen.
+        for s in ["ㄋ", "ㄋ\u{a0}", "ㄋ\u{a0}ㄧ"] {
+            frame(&mut st, spelled(s));
+            assert!(text(&mut st).starts_with(&format!("我帶過 甲 乙 丙{s} 25 人")), "{:?}", text(&mut st));
+        }
+        frame(&mut st, vec![egui::Event::Ime(egui::ImeEvent::Commit("你\u{a0}".into()))]);
+        frame(&mut st, vec![egui::Event::Text("好".into())]);
+        assert!(text(&mut st).starts_with("我帶過 甲 乙 丙你 好 25 人"), "{:?}", text(&mut st));
+        // Left while it was spelled: plain, too.
+        frame(&mut st, spelled("ㄋ\u{a0}"));
+        ctx.memory_mut(|m| m.surrender_focus(id));
+        frame(&mut st, vec![]);
+        frame(&mut st, vec![]);
+        let shown = text(&mut st);
+        assert_eq!(secrets::plain(&shown), shown);
+        // Undo still goes back.
+        ctx.memory_mut(|m| m.request_focus(id));
+        (0..6).for_each(|_| frame(&mut st, vec![]));
+        let command = egui::Modifiers { mac_cmd: true, command: true, ..Default::default() };
+        for _ in 0..12 {
+            for pressed in [true, false] {
+                frame(&mut st, vec![egui::Event::Key { key: egui::Key::Z, physical_key: None, pressed, repeat: false, modifiers: command }]);
+            }
+        }
+        assert_eq!(text(&mut st), LONG);
     }
 
     #[test]

@@ -277,6 +277,8 @@ const ZH: &[(&str, &str)] = &[
     ("These couldn't be read or are empty: {}", "這些檔案讀不到，或裡面沒有文字：{}"),
     ("Taken out as secret or private", "可能是機密或個資，先拿掉的地方"),
     ("{} places. OpenIV takes out whole lines that look like a password, a key or private details. It misses some, so please read the text yourself. What is no secret can be put back, except real keys by their form and addresses with a password.", "共 {} 處。看起來像密碼、金鑰或個資的行，OpenIV 會先整行拿掉。它會漏，請自己看過。不是機密的可以放回；格式確定是真金鑰的，還有含帳號密碼的網址，不能放回。"),
+    ("{} places can't be put back any more, as the text around them was changed. The file itself is as it was: you can read it again if you need them.", "有 {} 處因為附近的內容改過，不能再放回。原本的檔案沒有變，需要時可以重新讀取。"),
+    ("{} places in what you pasted can't be put back any more, as the text around them was changed. There is no file of it: paste it again if you need them.", "貼上的內容有 {} 處因為附近的內容改過，不能再放回。貼上的內容沒有原檔，需要時請重新貼上。"),
     ("Stopped. Nothing was sent, and no file was added.", "已取消。內容沒有送出，也沒有加入檔案。"),
     ("Show What It Was", "顯示原本的內容"),
     ("Hide What It Was", "收起原本的內容"),
