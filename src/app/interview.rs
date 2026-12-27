@@ -37,6 +37,7 @@ use crate::interview::{Agreed, Consent, Interview, Lang, Line, Log, Phase, Plan,
 use crate::settings::Settings;
 use crate::tcc::{self, Status};
 
+mod facts_view;
 mod score_view;
 
 const ORANGE: Color32 = Color32::from_rgb(0xff, 0x95, 0x00);
@@ -99,6 +100,8 @@ pub struct State {
     review_saved: bool,
     /// Of a practice, by itself.
     score: score::Auto,
+    /// What the person confirmed about themselves.
+    facts: facts_view::Desk,
     /// Interviews saved on this Mac, and how many can't be read.
     past: (Vec<(std::path::PathBuf, Past)>, usize),
     folder: std::path::PathBuf,
@@ -729,6 +732,7 @@ impl State {
             review: None,
             review_saved: false,
             score: score::Auto::default(),
+            facts: facts_view::Desk::new(crate::interview::facts::Store::real()),
             past: past::list(&past::dir()),
             folder: past::dir(),
             closing: vec![],

@@ -8,6 +8,7 @@ pub mod budget;
 pub mod cards;
 pub mod claude;
 pub mod coach;
+pub mod facts;
 pub mod import;
 pub mod listen;
 pub mod look;
@@ -195,6 +196,9 @@ pub struct Shown {
 #[derive(Clone, Debug, Default)]
 pub struct Log {
     pub phase: Phase,
+    /// When it began, in seconds since 1970: the same as `Past::at` of its saved
+    /// text and `facts::Fact::at`.
+    pub at: i64,
     pub lines: Vec<Line>,
     /// The words being said, which may still change.
     pub partial: String,

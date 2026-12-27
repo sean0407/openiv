@@ -603,7 +603,7 @@ pub(crate) mod tests {
     pub(crate) struct Place {
         dir: PathBuf,
         url: String,
-        sent: Receiver<Value>,
+        pub(crate) sent: Receiver<Value>,
     }
 
     impl Drop for Place {
@@ -677,7 +677,7 @@ pub(crate) mod tests {
     const ONE: f64 = 0.01;
 
     impl Place {
-        fn book(&self) -> PathBuf {
+        pub(crate) fn book(&self) -> PathBuf {
             self.dir.join("claude.json")
         }
 
@@ -685,12 +685,12 @@ pub(crate) mod tests {
             Setup { url: self.url.clone(), book: self.book(), key: Box::new(|| Ok(Some("sk-test".into()))) }
         }
 
-        fn spent(&self) -> f64 {
+        pub(crate) fn spent(&self) -> f64 {
             Book::load(&self.book()).unwrap().spent()
         }
 
         /// Calls that came, with a moment for one too many.
-        fn calls(&self) -> usize {
+        pub(crate) fn calls(&self) -> usize {
             std::thread::sleep(Duration::from_millis(400));
             self.sent.try_iter().count()
         }

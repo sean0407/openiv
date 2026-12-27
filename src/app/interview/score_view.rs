@@ -181,7 +181,7 @@ pub(super) fn before(ui: &mut Ui, mic: Status, job: &str) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::app::interview) mod tests {
     use super::super::*;
     use super::{before, show};
     use crate::interview::score::{self, ASPECTS, Item, Note, Score, Why};
@@ -191,7 +191,7 @@ mod tests {
     /// What another go costs at most, and how it may not be rounded.
     const MORE: f64 = 0.1234;
 
-    type Seen = Vec<(egui::Rect, Arc<egui::Galley>, egui::Rect)>;
+    pub(in crate::app::interview) type Seen = Vec<(egui::Rect, Arc<egui::Galley>, egui::Rect)>;
 
     fn texts(s: &egui::Shape, clip: egui::Rect, out: &mut Seen) {
         match s {
@@ -202,34 +202,34 @@ mod tests {
     }
 
     /// A window, frame by frame; in Chinese if nothing else is said.
-    struct Window {
+    pub(in crate::app::interview) struct Window {
         ctx: egui::Context,
         size: egui::Vec2,
         time: f64,
     }
 
     impl Window {
-        fn new(width: f32, height: f32) -> Window {
+        pub(in crate::app::interview) fn new(width: f32, height: f32) -> Window {
             crate::i18n::CHINESE_HERE.set(true);
             let ctx = egui::Context::default();
             theme::install_fonts(&ctx);
             Window { ctx, size: vec2(width, height), time: 0.0 }
         }
 
-        fn english(width: f32, height: f32) -> Window {
+        pub(in crate::app::interview) fn english(width: f32, height: f32) -> Window {
             let w = Window::new(width, height);
             crate::i18n::CHINESE_HERE.set(false);
             w
         }
 
-        fn click(&mut self, pos: egui::Pos2, mut add: impl FnMut(&mut Ui)) {
+        pub(in crate::app::interview) fn click(&mut self, pos: egui::Pos2, mut add: impl FnMut(&mut Ui)) {
             let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
             for e in [egui::Event::PointerMoved(pos), button(true), button(false)] {
                 self.frame(vec![e], &mut add);
             }
         }
 
-        fn frame(&mut self, events: Vec<egui::Event>, add: impl FnMut(&mut Ui)) -> Seen {
+        pub(in crate::app::interview) fn frame(&mut self, events: Vec<egui::Event>, add: impl FnMut(&mut Ui)) -> Seen {
             self.time += 0.3;
             let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.size)), time: Some(self.time), events, ..Default::default() };
             let mut out = self.ctx.run_ui(input, add);
@@ -240,7 +240,7 @@ mod tests {
             found
         }
 
-        fn settled(&mut self, mut add: impl FnMut(&mut Ui)) -> Seen {
+        pub(in crate::app::interview) fn settled(&mut self, mut add: impl FnMut(&mut Ui)) -> Seen {
             for _ in 0..3 {
                 self.frame(vec![], &mut add);
             }
@@ -248,19 +248,24 @@ mod tests {
         }
     }
 
-    fn all(seen: &Seen) -> String {
+    pub(in crate::app::interview) fn all(seen: &Seen) -> String {
         seen.iter().map(|(_, g, _)| g.text().to_string() + "\n").collect()
     }
 
     /// Nothing sticks out, is squeezed or cut short, lies on something else, or
     /// is still in English.
     fn neat(seen: &Seen, width: f32) {
+        neat_but(seen, width, &[]);
+    }
+
+    /// These names are fine in English.
+    pub(in crate::app::interview) fn neat_but(seen: &Seen, width: f32, names: &[&str]) {
         for (i, (r, g, _)) in seen.iter().enumerate() {
             let text = g.text();
             assert!(r.left() >= 16.0 - 1.0 && r.right() <= width - 16.0 + 1.0, "sticks out at {r:?}: {text}");
             assert!(g.rows.len() < 3 || text.chars().count() / g.rows.len() >= 8, "squeezed into {} rows: {text}", g.rows.len());
             assert!(!g.elided, "cut short: {text}");
-            let english = text.replace("Claude API", "").replace("Claude", "").replace("US$", "");
+            let english = names.iter().fold(text.replace("Claude API", "").replace("Claude", "").replace("US$", ""), |s, n| s.replace(n, ""));
             assert!(!english.chars().any(|c| c.is_ascii_alphabetic()), "not in Chinese: {text}");
             for (o, h, _) in &seen[i + 1..] {
                 let both = r.intersect(*o);
@@ -299,12 +304,12 @@ mod tests {
         all(&seen)
     }
 
-    fn chinese(s: &str) -> bool {
+    pub(in crate::app::interview) fn chinese(s: &str) -> bool {
         s.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
     }
 
     /// The dollars after `before`.
-    fn dollars(text: &str, before: &str) -> f64 {
+    pub(in crate::app::interview) fn dollars(text: &str, before: &str) -> f64 {
         let after = text.split(before).nth(1).unwrap_or_else(|| panic!("no {before}: {text}"));
         after.trim_start().chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect::<String>().trim_end_matches('.').parse().unwrap_or_else(|_| panic!("no number after {before}: {text}"))
     }
