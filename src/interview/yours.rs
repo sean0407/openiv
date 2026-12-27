@@ -323,34 +323,38 @@ fn told(text: &str, wanted: &str) -> Vec<Option<String>> {
         // after it.
         let never = [title, body.as_str(), next].iter().any(|s| has(s, &["```", "~~~", "以上", "上述", "above"]));
         let mut neat = ![title, body.as_str()].iter().any(|s| has(s, &["以下", "如下", "下列", "下面", "the following", "below"]));
-        // Lines that go on in one another, with their indent; and that of the
-        // last one with a colon, until an item follows.
-        let (mut blocks, mut open, mut lead) = (Vec::<(usize, String)>::new(), false, None);
+        let leads = |s: &str| s.trim_end_matches(['*', '_', ' ']).ends_with([':', '：']);
+        // Lines that go on in one another, their indent and whether they are
+        // whole; and the indent of one with a colon, until an item follows.
+        let (mut blocks, mut open, mut lead) = (Vec::<(usize, String, bool)>::new(), false, None);
         for line in body.lines() {
             let bare = line.trim();
             if bare.trim_matches(['-', '=', '|', ':', ' ']).is_empty() {
                 (open, neat) = (false, neat && bare.is_empty()); // Or only a line across.
                 continue;
             }
-            let leads = bare.trim_end_matches(['*', '_', ' ']).ends_with([':', '：']);
             let indent = line.chars().take_while(|c| c.is_whitespace()).map(|c| if c == '\t' { 4 } else { 1 }).sum();
             let (item, inside) = (listed(bare).is_some(), blocks.last().is_some_and(|b| indent > b.0));
             neat &= !bare.contains('|') && if item { lead.take().is_none_or(|l| indent > l) } else { inside };
             match blocks.last_mut() {
-                Some(b) if !item && (open || inside) && !leads => b.1 = below(&b.1, bare),
-                _ => blocks.push((indent, bare.into())),
+                Some(b) if !item && (inside || open && listed(&b.1).is_none() && !leads(&b.1)) => b.1 = below(&b.1, bare),
+                last => {
+                    // An item that may go on in this line isn't.
+                    last.into_iter().for_each(|b| b.2 = item || !open || listed(&b.1).is_none());
+                    blocks.push((indent, bare.into(), true));
+                }
             }
-            (open, lead) = (!leads, if leads { blocks.last().map(|b| b.0) } else { lead });
+            (open, lead) = (true, if leads(bare) { blocks.last().map(|b| b.0) } else { lead });
         }
         neat &= lead.is_none();
         let mut above: Vec<(usize, &str)> = vec![];
-        for (indent, text) in &blocks {
+        for (indent, text, whole) in &blocks {
             above.retain(|a| !neat || a.0 < *indent);
             let own = sentences(text);
             for n in (0..own.len()).filter(|n| tidy(own[*n]) == wanted) {
                 let before = above.iter().map(|a| if neat { listed(a.1).unwrap_or(a.1) } else { a.1 });
                 let under: Vec<&str> = heads.iter().map(|h| h.1).chain(before).chain(own[..n].iter().copied()).filter(|s| !s.is_empty()).collect();
-                out.push((!never && !text.contains('|')).then(|| under.join(" ")));
+                out.push((!never && *whole && !text.contains('|')).then(|| under.join(" ")));
             }
             above.push((*indent, text));
         }
