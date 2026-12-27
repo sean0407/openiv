@@ -1700,7 +1700,7 @@ mod tests {
     #[test]
     fn talk_after_a_question_isnt_asked_about_over_and_over() {
         let (sent, setup) = api(200.0, stream("NOQ"));
-        let script = r#"echo '{"type":"ready"}'; t=你怎麼處理幻覺; for i in 1 2 3 4 5 6; do echo "{\"type\":\"partial\",\"text\":\"$t\"}"; t="$t我們公司做電商"; sleep 1.4; done; exec sleep 30"#;
+        let script = r#"echo '{"type":"ready"}'; t=你怎麼處理幻覺; for i in 1 2 3 4 5 6; do echo "{\"type\":\"partial\",\"text\":\"$t\"}"; t="${t}我們公司做電商"; sleep 1.4; done; exec sleep 30"#;
         let iv = with_coach(script, ALL, setup);
         std::thread::sleep(Duration::from_secs(10));
         assert_eq!(sent.try_iter().count(), 3);
