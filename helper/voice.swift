@@ -28,6 +28,9 @@ final class Mouth: NSObject, AVSpeechSynthesizerDelegate, @unchecked Sendable {
     var frames = 0
     var problem: String?
     var told = Date.distantPast
+    /// What is being said. Anything that still comes from an earlier one is
+    /// too late: its file may be finished already.
+    var current: AVSpeechUtterance?
 
     override init() {
         super.init()
@@ -70,8 +73,9 @@ final class Mouth: NSObject, AVSpeechSynthesizerDelegate, @unchecked Sendable {
         }
         u.rate = (a["rate"] as? NSNumber)?.floatValue ?? AVSpeechUtteranceDefaultSpeechRate
         u.pitchMultiplier = (a["pitch"] as? NSNumber)?.floatValue ?? 1
+        current = u
         synth.write(u) { [self] b in
-            guard let b = b as? AVAudioPCMBuffer, b.frameLength > 0 else { return }
+            guard current === u, let b = b as? AVAudioPCMBuffer, b.frameLength > 0 else { return }
             take(b, a)
         }
     }
@@ -105,7 +109,7 @@ final class Mouth: NSObject, AVSpeechSynthesizerDelegate, @unchecked Sendable {
 
     func end(_ a: [String: Any]) {
         // Closed before it is said to be there.
-        file = nil
+        (file, current) = (nil, nil)
         if problem == nil, frames > 0 {
             emit("said", ["n": a["n"] ?? 0])
         } else {
@@ -117,11 +121,13 @@ final class Mouth: NSObject, AVSpeechSynthesizerDelegate, @unchecked Sendable {
 
     // The end of a sentence is only told here: there is no empty last buffer.
     func speechSynthesizer(_ s: AVSpeechSynthesizer, didFinish u: AVSpeechUtterance) {
+        guard current === u else { return }
         if !parts.isEmpty { breathe((asked.first?["pause"] as? NSNumber)?.doubleValue ?? 0) }
         next()
     }
 
     func speechSynthesizer(_ s: AVSpeechSynthesizer, didCancel u: AVSpeechUtterance) {
+        guard current === u else { return }
         if problem == nil { problem = "cancelled" }
         next()
     }

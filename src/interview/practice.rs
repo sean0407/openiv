@@ -30,6 +30,8 @@ pub struct Shown {
     pub aloud: bool,
     /// In which voice.
     pub say: voice::Say,
+    /// The voice that speaks isn't the one it should be.
+    pub changed: Option<voice::Changed>,
 }
 
 fn request(cards: &[Card], job: &str, lang: Lang) -> Value {
@@ -109,6 +111,9 @@ fn preparing(mut teller: voice::Teller, log: &Arc<Mutex<Log>>, stop: &Arc<Atomic
             let said = objc2::rc::autoreleasepool(|_| {
                 let file = teller.tell(&text, &stop)?;
                 let samples = super::read_file(file.path())?;
+                if let Some(p) = &mut log.lock().unwrap().practice {
+                    p.changed = teller.changed().cloned();
+                }
                 ensure!(!samples.is_empty(), "macOS can't say the question");
                 Ok(Said { file, samples })
             });
@@ -183,7 +188,7 @@ mod tests {
         let shown = Shown { questions: questions.iter().map(|q| q.to_string()).collect(), ..Shown::default() };
         let (log, stop) = (Arc::new(Mutex::new(Log { practice: Some(shown), ..Log::default() })), Arc::new(AtomicBool::new(false)));
         let program = voice::tests::script(name, &[], on);
-        let ready = preparing(voice::Teller::with(Ok(program), voice::Say::default(), Lang::Chinese, Duration::from_secs(20)), &log, &stop);
+        let ready = preparing(voice::Teller::with(Ok(program), voice::Say::default(), Lang::Chinese, (Duration::from_secs(20), Duration::from_secs(20))), &log, &stop);
         let (tx, rx) = std::sync::mpsc::sync_channel(4096);
         let (l, s) = (log.clone(), stop.clone());
         (log, stop, rx, std::thread::spawn(move || ask(&l, ready, tx, &s)))

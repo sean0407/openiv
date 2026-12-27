@@ -4,7 +4,7 @@
 //! not their keys, settings, conversations or databases.
 
 use std::collections::HashSet;
-use std::io::Read;
+use std::io::Read as _;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
@@ -12,8 +12,8 @@ use anyhow::{Context, Result, ensure};
 
 use super::cards::Card;
 use super::coach::letters;
-use super::import::{self, Draft, Page};
-use super::secrets;
+use super::import::{self, Draft};
+use super::secrets::{self, GONE};
 
 /// A bigger one isn't notes.
 pub const BYTES: u64 = 200_000;
@@ -26,8 +26,10 @@ const DEEP: usize = 4;
 /// A file that was found, not read.
 #[derive(Clone, Debug, PartialEq)]
 pub struct File {
-    /// The program it belongs to, with the project if it has one.
-    pub source: String,
+    /// The program it belongs to.
+    tool: &'static str,
+    /// Its folder there, which tells of a path on this Mac: only shown here.
+    project: String,
     pub name: String,
     /// Seconds since 1970.
     pub at: i64,
@@ -40,28 +42,32 @@ impl File {
         self.size > BYTES
     }
 
-    /// For the person and on a card.
+    /// Whose it is, for the person.
+    pub fn source(&self) -> String {
+        if self.project.is_empty() { self.tool.into() } else { format!("{} · {}", self.tool, self.project) }
+    }
+
     pub fn label(&self) -> String {
-        format!("{} · {}", self.source, self.name)
+        format!("{} · {}", self.source(), self.name)
     }
 }
 
 /// The program that a file belongs to, by where it is below the home folder;
 /// None for everything else.
-fn belongs(home: &Path, path: &Path) -> Option<String> {
+fn belongs(home: &Path, path: &Path) -> Option<(&'static str, String)> {
     let parts: Vec<&str> = path.strip_prefix(home).ok()?.components().map(|c| c.as_os_str().to_str()).collect::<Option<_>>()?;
     let md = |name: &str| name.to_lowercase().ends_with(".md") && !name.starts_with('.');
     match parts[..] {
-        [".claude", "CLAUDE.md"] => Some("Claude Code".into()),
+        [".claude", "CLAUDE.md"] => Some(("Claude Code", String::new())),
         [".claude", "projects", project, "memory", name] if md(name) => {
             // Its folder's name is the project's path: without the home folder.
             let home: String = home.to_str()?.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
             let project = project.strip_prefix(&home).unwrap_or(project).trim_matches('-');
-            Some(if project.is_empty() { "Claude Code".into() } else { format!("Claude Code · {project}") })
+            Some(("Claude Code", project.into()))
         }
-        [".codex", "AGENTS.md"] => Some("Codex".into()),
-        [".codex", "memories", ref inside @ .., name] if md(name) && inside.len() < DEEP && !inside.iter().any(|p| p.starts_with('.')) => Some("Codex".into()),
-        [".gemini", "GEMINI.md"] => Some("Gemini".into()),
+        [".codex", "AGENTS.md"] => Some(("Codex", String::new())),
+        [".codex", "memories", ref inside @ .., name] if md(name) && inside.len() < DEEP && !inside.iter().any(|p| p.starts_with('.')) => Some(("Codex", String::new())),
+        [".gemini", "GEMINI.md"] => Some(("Gemini", String::new())),
         _ => None,
     }
 }
@@ -111,10 +117,10 @@ pub(crate) fn find_in(home: &Path) -> Vec<File> {
 /// doesn't count.
 fn look(home: &Path, path: &Path) -> Option<File> {
     let real = path.canonicalize().ok()?;
-    let source = belongs(home, &real)?;
+    let (tool, project) = belongs(home, &real)?;
     let m = real.symlink_metadata().ok().filter(|m| m.is_file())?;
     let at = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
-    Some(File { source, name: real.file_name()?.to_str()?.into(), at, size: m.len(), path: real })
+    Some(File { tool, project, name: real.file_name()?.to_str()?.into(), at, size: m.len(), path: real })
 }
 
 /// It may have changed since it was listed: everything is checked again.
@@ -129,71 +135,238 @@ fn read_one(home: &Path, f: &File) -> Result<String> {
     import::words(&b)
 }
 
-/// The text of the picked files, and where each part of it comes from.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Notes {
-    pub page: Page,
-    /// Keys, tokens and passwords that were taken out.
-    pub secrets: usize,
-    /// What a file is called, and what is left of its text.
-    pub parts: Vec<(String, String)>,
-    /// Files that couldn't be read.
+/// The texts of the picked files, as they are.
+#[derive(Debug, Default)]
+pub struct Read {
+    pub texts: Vec<(File, String)>,
+    /// Files that couldn't be read or have no text.
     pub failed: Vec<String>,
+    /// Files there was no room for.
+    pub left: Vec<String>,
 }
 
-pub fn read(files: &[File]) -> Result<Notes> {
-    read_in(&home().canonicalize()?, files)
+/// `room`: letters that still fit. The file that goes beyond it is the last
+/// one, and it stays whole: what to leave out is the person's to say.
+pub fn read(files: &[File], room: usize) -> Result<Read> {
+    read_in(&home().canonicalize()?, files, room)
 }
 
-pub(crate) fn read_in(home: &Path, files: &[File]) -> Result<Notes> {
-    let mut n = Notes::default();
-    let mut all = vec![];
+pub(crate) fn read_in(home: &Path, files: &[File], room: usize) -> Result<Read> {
+    let (mut r, mut used) = (Read::default(), 0);
     for f in files {
-        let text = match read_one(home, f) {
-            Ok(t) => import::clean(&t),
-            Err(_) => {
-                n.failed.push(f.label());
+        if used >= room {
+            r.left.push(f.label());
+            continue;
+        }
+        match read_one(home, f).map(|t| import::clean(&t)) {
+            Ok(t) if letters(&t) > 0 => {
+                used += t.chars().count();
+                r.texts.push((f.clone(), t));
+            }
+            _ => r.failed.push(f.label()),
+        }
+    }
+    Ok(r)
+}
+
+/// One text on its way to Claude: a file's, or what the person pasted. They
+/// may change it as they like.
+#[derive(Clone, Debug, Default)]
+pub struct Piece {
+    /// What Claude and a card call it.
+    pub label: String,
+    /// Whose it is, for the person only.
+    pub about: String,
+    file: Option<PathBuf>,
+    pub text: String,
+    /// What the person put back: it stays.
+    allowed: Vec<String>,
+}
+
+/// Something that was taken out.
+#[derive(Clone, Debug)]
+struct Hole {
+    id: usize,
+    was: String,
+    sure: bool,
+}
+
+/// A place where something was taken out, for the person to look at.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Place {
+    pub id: usize,
+    /// Which text it is in, and the words around it.
+    pub label: String,
+    pub around: String,
+    /// What was there; None if it is a real key by its form, which stays out.
+    pub was: Option<String>,
+}
+
+/// All that is to go to Claude. What is read and what is pasted stay apart:
+/// reading more files changes nothing that is there.
+#[derive(Clone, Debug, Default)]
+pub struct Notes {
+    pub files: Vec<Piece>,
+    pub pasted: Piece,
+    holes: Vec<Hole>,
+    next: usize,
+    pub failed: Vec<String>,
+    pub left: Vec<String>,
+}
+
+fn mark(id: usize) -> String {
+    format!("{} {id}］", GONE.trim_end_matches('］'))
+}
+
+impl Notes {
+    /// This file was read already.
+    pub fn has(&self, f: &File) -> bool {
+        self.files.iter().any(|p| p.file.as_ref() == Some(&f.path))
+    }
+
+    pub fn add(&mut self, r: Read) {
+        (self.failed, self.left) = (r.failed, r.left);
+        for (f, text) in r.texts {
+            if self.has(&f) {
                 continue;
             }
-        };
-        let (text, masked, secrets) = without(&text);
-        (n.page.masked, n.secrets) = (n.page.masked + masked, n.secrets + secrets);
-        all.push(format!("【{}】\n{text}", f.label()));
-        n.parts.push((f.label(), text));
+            // Its name may tell something, too.
+            let name = without(&format!("{} · {}", f.tool, f.name));
+            let label = (1..).map(|n| if n == 1 { name.clone() } else { format!("{name} ({n})") }).find(|l| self.files.iter().all(|p| p.label != *l)).unwrap_or_default();
+            let mut p = Piece { label, about: f.project.clone(), file: Some(f.path), text, allowed: vec![] };
+            self.hide(&mut p);
+            self.files.push(p);
+        }
     }
-    let all = all.join("\n\n");
-    ensure!(!n.parts.is_empty(), "None of these files could be read.");
-    ensure!(n.parts.iter().map(|p| letters(&p.1)).sum::<usize>() > 0, "There is hardly any text in them.");
-    n.page.cut = all.chars().count() > import::ROOM;
-    n.page.text = all.chars().take(import::ROOM).collect();
-    Ok(n)
+
+    /// Takes a file's text away; the file may be read again.
+    pub fn remove(&mut self, n: usize) {
+        self.files.remove(n);
+    }
+
+    /// Takes out what is secret or private, and says how much it was. Keys go
+    /// first: with a hole in it for something like a phone number, the rest of
+    /// a key would no longer look like one.
+    fn hide(&mut self, p: &mut Piece) -> usize {
+        let mut n = 0;
+        for _ in 0..secrets::ROUNDS {
+            let c: Vec<char> = p.text.chars().collect();
+            let back = |f: &secrets::Found| {
+                !f.sure && p.allowed.iter().any(|a| {
+                    let a: Vec<char> = a.chars().collect();
+                    (f.to.saturating_sub(a.len())..=f.from).any(|i| c[i..].starts_with(&a))
+                })
+            };
+            let found: Vec<secrets::Found> = secrets::find(&p.text).into_iter().filter(|f| !back(f)).collect();
+            if found.is_empty() {
+                break;
+            }
+            n += found.len();
+            let before = p.text.clone();
+            p.text = secrets::replace(&before, &found, |f, was| {
+                self.next += 1;
+                // The text may have such a mark of its own.
+                while before.contains(&mark(self.next)) {
+                    self.next += 1;
+                }
+                self.holes.push(Hole { id: self.next, was, sure: f.sure });
+                mark(self.next)
+            });
+        }
+        let (text, masked) = import::mask(&p.text);
+        if masked > 0 {
+            p.text = text;
+        }
+        n + masked
+    }
+
+    /// Once more, before it goes: they may have pasted or typed something.
+    /// How much was taken out just now.
+    pub fn clean(&mut self) -> usize {
+        let (mut files, mut pasted) = (std::mem::take(&mut self.files), std::mem::take(&mut self.pasted));
+        let n = files.iter_mut().chain([&mut pasted]).map(|p| self.hide(p)).sum();
+        (self.files, self.pasted) = (files, pasted);
+        n
+    }
+
+    /// Where something was taken out and still is.
+    pub fn places(&self) -> Vec<Place> {
+        let mut out = vec![];
+        for p in self.files.iter().chain([&self.pasted]) {
+            for h in &self.holes {
+                let m = mark(h.id);
+                let Some(at) = p.text.find(&m) else { continue };
+                let (before, after) = (&p.text[..at], &p.text[at + m.len()..]);
+                let line = |s: &str| s.chars().filter(|c| !c.is_control()).collect::<String>();
+                let before: String = line(before.rsplit('\n').next().unwrap_or_default());
+                let skip = before.chars().count().saturating_sub(16);
+                let before: String = before.chars().skip(skip).collect();
+                let after: String = line(after.lines().next().unwrap_or_default()).chars().take(16).collect();
+                out.push(Place { id: h.id, label: p.label.clone(), around: format!("{before}{m}{after}"), was: (!h.sure).then(|| h.was.clone()) });
+            }
+        }
+        out
+    }
+
+    /// The person says it is no secret.
+    pub fn restore(&mut self, id: usize) {
+        let Some(h) = self.holes.iter().find(|h| h.id == id && !h.sure).cloned() else { return };
+        let m = mark(id);
+        if let Some(p) = self.files.iter_mut().chain([&mut self.pasted]).find(|p| p.text.contains(&m)) {
+            // Private details in it stay out.
+            let (was, _) = import::mask(&h.was);
+            p.text = p.text.replacen(&m, &was, 1);
+            p.allowed.push(was);
+        }
+    }
+
+    /// Private details that were taken out.
+    pub fn masked(&self) -> usize {
+        self.files.iter().chain([&self.pasted]).map(|p| p.text.matches(import::MASK).count()).sum()
+    }
+
+    /// What goes to Claude, and where each part is from. `pasted`: what to
+    /// call that one.
+    pub fn parts(&self, pasted: &str) -> Vec<(String, String)> {
+        let label = |p: &Piece| if p.file.is_some() { p.label.clone() } else { pasted.to_string() };
+        self.files.iter().chain([&self.pasted]).filter(|p| letters(&p.text) > 0).map(|p| {
+            let mut text = p.text.trim().to_string();
+            for h in &self.holes {
+                text = text.replace(&mark(h.id), GONE);
+            }
+            (label(p), text)
+        }).collect()
+    }
 }
 
-/// Neither private details nor keys, and how many of each there were. Keys go
-/// first: with a hole in it for something like a phone number, the rest of a
-/// key would no longer look like one.
-pub fn without(text: &str) -> (String, usize, usize) {
-    let (text, secrets) = secrets::take_out(text);
-    let (text, masked) = import::mask(&text);
-    (text, masked, secrets)
+/// The parts as one text.
+pub fn whole(parts: &[(String, String)]) -> String {
+    parts.iter().map(|(label, text)| format!("【{label}】\n{text}")).collect::<Vec<_>>().join("\n\n")
 }
 
-/// The files that a draft's words are in; what was pasted is in none.
-pub fn origin(d: &Draft, parts: &[(String, String)], pasted: &str) -> String {
+/// Neither private details nor keys.
+fn without(text: &str) -> String {
+    let text = secrets::replace(text, &secrets::find(text), |_, _| GONE.into());
+    import::mask(&text).0
+}
+
+/// The parts that a draft's words are in; `unclear` if none can be told.
+pub fn origin(d: &Draft, parts: &[(String, String)], unclear: &str) -> String {
     let mut out: Vec<&str> = vec![];
     for q in &d.quotes {
         let q = import::bare(q);
-        let from = parts.iter().find(|(_, text)| import::bare(text).contains(&q)).map_or(pasted, |p| &p.0);
-        if !out.contains(&from) {
+        if let Some((from, _)) = parts.iter().find(|(_, text)| import::bare(text).contains(&q))
+            && !out.contains(&from.as_str())
+        {
             out.push(from);
         }
     }
-    out.join(", ")
+    if out.is_empty() { unclear.into() } else { out.join(", ") }
 }
 
 /// A draft as the person adds it.
-pub fn card(d: &Draft, parts: &[(String, String)], pasted: &str) -> Card {
-    Card { from: origin(d, parts, pasted), ..d.card.clone() }
+pub fn card(d: &Draft, parts: &[(String, String)], unclear: &str) -> Card {
+    Card { from: origin(d, parts, unclear), ..d.card.clone() }
 }
 
 /// For an AI on the web, which can't be read from here: the person asks it.
@@ -236,7 +409,13 @@ mod tests {
         }
 
         fn read(&self) -> Notes {
-            read_in(&self.0, &find_in(&self.0)).unwrap()
+            let mut n = Notes::default();
+            n.add(read_in(&self.0, &find_in(&self.0), import::ROOM).unwrap());
+            n
+        }
+
+        fn text(&self) -> String {
+            whole(&self.read().parts("貼上的回答"))
         }
     }
 
@@ -264,7 +443,7 @@ mod tests {
         assert_eq!(h.found(), ["Claude Code · CLAUDE.md", "Claude Code · other · MEMORY.md", "Claude Code · work-shop · role.md", "Codex · AGENTS.md", "Codex · a.md", "Codex · b.md", "Gemini · GEMINI.md"]);
         let f = &find_in(&h.0)[0];
         assert!(f.size == 6 && super::super::past::now() - f.at < 60);
-        assert!(!h.read().page.text.contains("不該看到"));
+        assert!(!h.text().contains("不該看到"));
     }
 
     #[test]
@@ -288,7 +467,8 @@ mod tests {
         let files = find_in(&h.0);
         std::fs::remove_file(&files[0].path).unwrap();
         symlink(&secret, &files[0].path).unwrap();
-        assert!(read_in(&h.0, &files).is_err());
+        let r = read_in(&h.0, &files, import::ROOM).unwrap();
+        assert!(r.texts.is_empty() && r.failed == ["Codex · real.md"]);
     }
 
     #[test]
@@ -302,11 +482,17 @@ mod tests {
         let before = std::fs::metadata(&ok).unwrap().modified().unwrap();
         let all = find_in(&h.0);
         assert_eq!(all.iter().filter(|f| f.too_big()).map(|f| f.name.as_str()).collect::<Vec<_>>(), ["big.md"]);
-        let n = read_in(&h.0, &all).unwrap();
+        let n = read_in(&h.0, &all, 100_000).unwrap();
         let mut failed = n.failed.clone();
         failed.sort();
         assert_eq!(failed, ["Codex · bad.md", "Codex · big.md"]);
-        assert!(n.page.cut && n.page.text.chars().count() == import::ROOM);
+        // Whole, however long; what then has no room is said.
+        assert!(n.texts.iter().any(|(_, t)| t.chars().count() > import::ROOM) && n.left.is_empty());
+        let big = all.iter().position(|f| f.name == "CLAUDE.md").unwrap();
+        let mut order = all.clone();
+        order.swap(0, big);
+        let n = read_in(&h.0, &order, import::ROOM).unwrap();
+        assert_eq!((n.texts.len(), n.left.len()), (1, all.len() - 1));
         assert_eq!((std::fs::metadata(&ok).unwrap().modified().unwrap(), std::fs::read_to_string(&ok).unwrap()), (before, "我把盤點誤差降到 0.5%".into()));
         for i in 0..MANY + 20 {
             h.write(&format!(".codex/memories/n{i}.md"), "一");
@@ -319,25 +505,103 @@ mod tests {
         let h = Home::new("private");
         let key = format!("sk-ant-api03-{}", "a1B2c3D4".repeat(8));
         h.write(".claude/CLAUDE.md", &format!("手機 0912-345-678，信箱 me@example.com\n金鑰 {key}\n資料庫 postgres://amy:pw0912345678@db.example.com/x\n負責 token 用量控管，每月少 40%"));
-        let n = h.read();
+        let mut n = h.read();
+        let text = h.text();
         for gone in ["0912", "me@example", "sk-ant", "amy", "db.example"] {
-            assert!(!n.page.text.contains(gone), "{gone}: {}", n.page.text);
+            assert!(!text.contains(gone), "{gone}: {text}");
         }
-        assert!(n.page.text.contains("負責 token 用量控管，每月少 40%") && n.page.text.starts_with("【Claude Code · CLAUDE.md】"));
-        assert_eq!((n.page.masked, n.secrets), (2, 2));
-        assert_eq!(without(&n.page.text), (n.page.text.clone(), 0, 0), "once is enough");
+        assert!(text.contains("負責 token 用量控管，每月少 40%") && text.starts_with("【Claude Code · CLAUDE.md】"));
+        assert_eq!((n.masked(), n.places().len()), (2, 2));
+        assert_eq!(n.clean(), 0, "once is enough");
         // A key with something like a phone number in it goes whole.
-        let (out, _, secrets) = without("sk-proj-abcdefgh-0912345678-abcdefgh1234");
-        assert!(secrets == 1 && !out.contains("abcdefgh"), "{out}");
+        n.pasted.text = "sk-proj-abcdefgh-0912345678-abcdefgh1234".into();
+        assert_eq!(n.clean(), 1);
+        assert!(!n.pasted.text.contains("abcdefgh"), "{}", n.pasted.text);
+    }
+
+    #[test]
+    fn a_projects_path_stays_on_this_mac() {
+        let h = Home::new("paths");
+        for project in ["-Volumes-work-secret-client", "-Users-amy-other-client"] {
+            h.write(&format!(".claude/projects/{project}/memory/MEMORY.md"), &format!("在 {} 帶過 25 人", project.len()));
+        }
+        h.write(".codex/memories/amy 0912-345-678.md", "帶過 3 人");
+        assert!(h.found().iter().any(|l| l.contains("secret-client")), "the person can tell them apart");
+        let text = h.text();
+        assert!(text.contains("【Claude Code · MEMORY.md】") && text.contains("【Claude Code · MEMORY.md (2)】") && !text.contains("client") && !text.contains("0912"), "{text}");
+    }
+
+    #[test]
+    fn what_is_there_stays_when_more_is_read() {
+        let h = Home::new("apart");
+        for n in 1..=3 {
+            h.write(&format!(".codex/memories/{n}.md"), &format!("第 {n} 個檔案\n這行是機密 {n}"));
+        }
+        let mut files = find_in(&h.0);
+        files.sort_by(|a, b| a.name.cmp(&b.name));
+        let mut n = Notes::default();
+        n.pasted.text = "網頁版的回答".into();
+        n.add(read_in(&h.0, &files[..1], import::ROOM).unwrap());
+        n.files[0].text = "第 1 個檔案，改過".into();
+        // Twice, the first one among them.
+        for _ in 0..2 {
+            n.add(read_in(&h.0, &files, import::ROOM).unwrap());
+        }
+        let text = whole(&n.parts("貼上的回答"));
+        assert_eq!(text, "【Codex · 1.md】\n第 1 個檔案，改過\n\n【Codex · 2.md】\n第 2 個檔案\n這行是機密 2\n\n【Codex · 3.md】\n第 3 個檔案\n這行是機密 3\n\n【貼上的回答】\n網頁版的回答");
+        n.files[1].text.clear();
+        assert!(!whole(&n.parts("")).contains("2.md"), "an emptied one doesn't go");
+        n.remove(0);
+        assert!(!n.has(&files[0]) && n.has(&files[1]));
+    }
+
+    #[test]
+    fn what_was_taken_out_can_be_put_back_but_no_real_key() {
+        let mut n = Notes::default();
+        let key = format!("ghp_{}", "a1B2c3D4".repeat(5));
+        // It has a mark of its own.
+        n.pasted.text = format!("［已移除 1］\n密碼改成 abcd1234 那種長度\n用 {key}\n密碼：0912345678");
+        assert_eq!(n.clean(), 3);
+        let places = n.places();
+        assert_eq!(places.iter().map(|p| (p.id, p.was.as_deref())).collect::<Vec<_>>(), [(2, Some("abcd1234")), (3, None), (4, Some("0912345678"))]);
+        assert_eq!(places[0].around, "密碼改成 ［已移除 2］ 那種長度");
+        for id in [2, 3, 4, 99] {
+            n.restore(id);
+        }
+        assert!(n.pasted.text.contains("改成 abcd1234 那種") && !n.pasted.text.contains("ghp_") && !n.pasted.text.contains("0912"), "{}", n.pasted.text);
+        assert_eq!(n.clean(), 0, "what they put back stays");
+        assert_eq!(n.places().len(), 1);
+        assert!(whole(&n.parts("")).contains("用 ［已移除］\n"), "Claude gets no numbers");
+        // But only there, and nothing else.
+        n.pasted.text += "\n密碼：efgh5678";
+        assert_eq!(n.clean(), 1);
+        let mut other = Read::default();
+        other.texts.push((File { tool: "Codex", project: String::new(), name: "a.md".into(), at: 0, size: 1, path: "/a.md".into() }, "密碼：abcd1234".into()));
+        n.add(other);
+        assert!(!n.files[0].text.contains("abcd1234"));
+    }
+
+    /// Whatever is put back, the same text may go then.
+    #[test]
+    fn putting_everything_back_comes_to_an_end() {
+        for (_, text, _) in secrets::samples::secret() {
+            let mut n = Notes::default();
+            n.pasted.text = format!("{text}\n密碼：Zz11yy22 和 {text}");
+            let rounds = (0..12).take_while(|_| {
+                n.places().iter().for_each(|p| n.restore(p.id));
+                n.clean() > 0
+            }).count();
+            assert!(rounds < 6, "{text}: {}", n.pasted.text);
+        }
     }
 
     #[test]
     fn a_draft_says_which_file_it_is_from() {
         let parts = vec![("Claude Code · a.md".to_string(), "帶 25 人的\n團隊".to_string()), ("Codex · b.md".into(), "誤差降到 0.5%".into())];
         let draft = |quotes: &[&str]| Draft { quotes: quotes.iter().map(|q| q.to_string()).collect(), ..Draft::default() };
-        assert_eq!(origin(&draft(&["帶 25 人的團隊"]), &parts, "貼上的回答"), "Claude Code · a.md");
-        assert_eq!(origin(&draft(&["誤差降到 0.5%", "帶 25 人的團隊", "誤差降到"]), &parts, "貼上的回答"), "Codex · b.md, Claude Code · a.md");
-        assert_eq!(card(&draft(&["別處的話"]), &parts, "貼上的回答").from, "貼上的回答");
+        assert_eq!(origin(&draft(&["帶 25 人的團隊"]), &parts, "分不出來"), "Claude Code · a.md");
+        assert_eq!(origin(&draft(&["誤差降到 0.5%", "帶 25 人的團隊", "誤差降到"]), &parts, "分不出來"), "Codex · b.md, Claude Code · a.md");
+        assert_eq!(card(&draft(&["別處的話"]), &parts, "分不出來").from, "分不出來", "never what wasn't pasted");
     }
 
     #[test]

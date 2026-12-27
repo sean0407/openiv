@@ -9,7 +9,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -167,6 +167,21 @@ fn sentences(text: &str) -> Vec<String> {
 /// A sound file of our own that is gone afterwards.
 pub struct Sound(PathBuf);
 
+/// Files that were left behind when the app was ended: ours by their name,
+/// and too old to belong to one that still runs.
+pub fn tidy(dir: &Path) {
+    const OLD: Duration = Duration::from_secs(24 * 3600);
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = e.file_name();
+        let numbers = name.to_str().and_then(|n| n.strip_prefix("openiv-question-")?.strip_suffix(".caf")?.split_once('-'));
+        let ours = numbers.is_some_and(|(a, b)| [a, b].iter().all(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit())));
+        let old = || e.metadata().ok().filter(|m| m.is_file())?.modified().ok().and_then(|t| SystemTime::now().duration_since(t).ok());
+        if ours && old().is_some_and(|t| t > OLD) {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
 impl Sound {
     fn new() -> Sound {
         static N: AtomicU32 = AtomicU32::new(0);
@@ -201,6 +216,8 @@ impl Drop for Playing {
 
 /// Nothing from the helper for this long: it hangs.
 const PATIENCE: Duration = Duration::from_secs(4);
+/// The first time it has to load the voice, which takes long on a busy Mac.
+const FIRST: Duration = Duration::from_secs(15);
 
 /// The helper at work. It stays for the next question: loading the voice is
 /// what takes long.
@@ -211,6 +228,8 @@ struct Mouth {
     lines: Receiver<Value>,
     voices: Vec<Voice>,
     asked: usize,
+    /// Voices it has spoken with.
+    loaded: HashSet<Option<String>>,
 }
 
 impl Mouth {
@@ -227,7 +246,7 @@ impl Mouth {
                 }
             }
         });
-        let mut m = Mouth { _helper, input, lines, voices: vec![], asked: 0 };
+        let mut m = Mouth { _helper, input, lines, voices: vec![], asked: 0, loaded: HashSet::new() };
         let first = m.line(patience, stop)?;
         m.voices = serde_json::from_value(first["voices"].clone()).context("the voices")?;
         Ok(m)
@@ -261,30 +280,44 @@ impl Mouth {
     }
 }
 
+/// Another voice had to step in. None: one that isn't known by name.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Changed {
+    pub from: Option<Voice>,
+    pub to: Option<Voice>,
+}
+
 /// Turns questions into sound, with the best voice that works.
 pub struct Teller {
     program: Result<PathBuf>,
     say: Say,
     lang: Lang,
-    patience: Duration,
+    /// The first time with a voice, and later.
+    patience: (Duration, Duration),
     mouth: Option<Mouth>,
     /// Voices that failed: not again.
     broken: HashSet<Option<String>>,
+    changed: Option<Changed>,
 }
 
 impl Teller {
     pub fn new(say: Say, lang: Lang) -> Teller {
-        Teller::with(super::transcriber(), say, lang, PATIENCE)
+        Teller::with(super::transcriber(), say, lang, (FIRST, PATIENCE))
     }
 
-    pub(super) fn with(program: Result<PathBuf>, say: Say, lang: Lang, patience: Duration) -> Teller {
-        Teller { program, say, lang, patience, mouth: None, broken: HashSet::new() }
+    pub(super) fn with(program: Result<PathBuf>, say: Say, lang: Lang, patience: (Duration, Duration)) -> Teller {
+        Teller { program, say, lang, patience, mouth: None, broken: HashSet::new(), changed: None }
+    }
+
+    /// Whether the last sound is in another voice than it should be.
+    pub fn changed(&self) -> Option<&Changed> {
+        self.changed.as_ref()
     }
 
     fn mouth(&mut self, stop: &AtomicBool) -> Result<&mut Mouth> {
         if self.mouth.is_none() {
             let program = self.program.as_ref().map_err(|e| anyhow::anyhow!("{e:#}"))?;
-            self.mouth = Some(Mouth::start(program, self.patience, stop)?);
+            self.mouth = Some(Mouth::start(program, self.patience.0, stop)?);
         }
         Ok(self.mouth.as_mut().unwrap())
     }
@@ -294,14 +327,21 @@ impl Teller {
         ensure!(!parts.is_empty(), "macOS can't say the question");
         let (how, lang, patience) = (self.say.clone(), self.lang, self.patience);
         // Its list is there once it runs, also after it had to be ended.
-        let order = self.mouth(stop).map(|m| how.order(&m.voices, lang)).unwrap_or_default();
+        let (order, voices) = self.mouth(stop).map(|m| (how.order(&m.voices, lang), m.voices.clone())).unwrap_or_default();
+        let named = |id: &Option<String>| voices.iter().find(|v| Some(&v.id) == id.as_ref()).cloned();
+        let first = order.first().cloned();
         for voice in order {
             if self.broken.contains(&voice) {
                 continue;
             }
             let Ok(m) = self.mouth(stop) else { break };
-            match m.say(&parts, voice.as_deref(), &how, lang, &sound.0, patience, stop) {
-                Ok(true) => return Ok(sound),
+            let wait = if m.loaded.contains(&voice) { patience.1 } else { patience.0 };
+            match m.say(&parts, voice.as_deref(), &how, lang, &sound.0, wait, stop) {
+                Ok(true) => {
+                    m.loaded.insert(voice.clone());
+                    self.changed = (first != Some(voice.clone())).then(|| Changed { from: first.as_ref().and_then(named), to: named(&voice) });
+                    return Ok(sound);
+                }
                 Ok(false) => {}
                 Err(_) => self.mouth = None,
             }
@@ -310,6 +350,7 @@ impl Teller {
         }
         ensure!(!stop.load(Ordering::SeqCst), "stopped");
         plainly(&parts.join("\n"), lang, &sound.0)?;
+        self.changed = Some(Changed { from: first.as_ref().and_then(named), to: None });
         Ok(sound)
     }
 }
@@ -338,7 +379,7 @@ pub fn voices() -> Result<Vec<Voice>> {
     if let Some(p) = std::env::var_os("REC_INTERVIEW_VOICES") {
         return Ok(serde_json::from_slice(&std::fs::read(p)?)?);
     }
-    Ok(Mouth::start(&super::transcriber()?, PATIENCE, &AtomicBool::new(false))?.voices)
+    Ok(Mouth::start(&super::transcriber()?, FIRST, &AtomicBool::new(false))?.voices)
 }
 
 /// One sentence, to hear how it sounds. Dropping it ends it.
@@ -346,6 +387,8 @@ pub struct Trial {
     stop: Arc<AtomicBool>,
     /// Some once it is over, with what went wrong.
     end: Arc<Mutex<Option<Option<String>>>>,
+    playing: Arc<Mutex<Option<Playing>>>,
+    changed: Arc<Mutex<Option<Changed>>>,
 }
 
 impl Trial {
@@ -354,8 +397,8 @@ impl Trial {
     }
 
     fn with(mut teller: Teller, wake: Wake, play: impl FnOnce(&Sound) -> Result<Playing> + Send + 'static) -> Trial {
-        let t = Trial { stop: Arc::default(), end: Arc::default() };
-        let (stop, end) = (t.stop.clone(), t.end.clone());
+        let t = Trial { stop: Arc::default(), end: Arc::default(), playing: Arc::default(), changed: Arc::default() };
+        let (stop, end, playing, changed) = (t.stop.clone(), t.end.clone(), t.playing.clone(), t.changed.clone());
         std::thread::spawn(move || {
             let r = (|| -> Result<()> {
                 let text = match teller.lang {
@@ -363,11 +406,25 @@ impl Trial {
                     Lang::English => "Hello, thanks for coming in today. Could you tell me a little about yourself?",
                 };
                 let sound = teller.tell(text, &stop)?;
-                let mut playing = play(&sound)?;
-                while !stop.load(Ordering::SeqCst) && playing.0.try_wait()?.is_none() {
+                *changed.lock().unwrap() = teller.changed().cloned();
+                {
+                    // Either it isn't dropped yet and will end this, or it
+                    // doesn't begin.
+                    let mut playing = playing.lock().unwrap();
+                    ensure!(!stop.load(Ordering::SeqCst), "stopped");
+                    *playing = Some(play(&sound)?);
+                }
+                loop {
+                    // Not locked while it waits.
+                    let on = match playing.lock().unwrap().as_mut() {
+                        Some(p) => p.0.try_wait()?.is_none(),
+                        None => false,
+                    };
+                    if !on {
+                        return Ok(());
+                    }
                     std::thread::sleep(Duration::from_millis(20));
                 }
-                Ok(())
             })();
             *end.lock().unwrap() = Some(r.err().map(|e| format!("{e:#}")));
             wake();
@@ -378,11 +435,17 @@ impl Trial {
     pub fn end(&self) -> Option<Option<String>> {
         self.end.lock().unwrap().clone()
     }
+
+    pub fn changed(&self) -> Option<Changed> {
+        self.changed.lock().unwrap().clone()
+    }
 }
 
 impl Drop for Trial {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        // At once: when the app quits, nobody else would end it.
+        self.playing.lock().unwrap().take();
     }
 }
 
@@ -499,13 +562,15 @@ pub(super) mod tests {
         let v = [voice("best", "zh-TW", 3), voice("good", "zh-TW", 2), voice("plain", "zh-TW", 1)];
         let on = format!(r#"case "$l" in *'"best"'*) sleep 30;; *'"good"'*) echo "{{\"type\":\"error\",\"n\":$n}}";; *) {SAID};; esac"#);
         let p = script("gives-way", &v, &on);
-        let mut t = Teller::with(Ok(p.clone()), Say::default(), Lang::Chinese, Duration::from_millis(400));
+        let mut t = Teller::with(Ok(p.clone()), Say::default(), Lang::Chinese, (Duration::from_millis(400), Duration::from_millis(400)));
         let go = AtomicBool::new(false);
         let at = Instant::now();
         let s = t.tell("第一題。說說看？", &go).unwrap();
         assert!(at.elapsed() < Duration::from_secs(3), "{:?}", at.elapsed());
         let asked: Value = serde_json::from_slice(&std::fs::read(s.path()).unwrap()).unwrap();
         assert_eq!((asked["voice"].as_str(), &asked["parts"]), (Some("plain"), &json!(["第一題。", "說說看？"])));
+        let names = t.changed().map(|c| (c.from.as_ref().unwrap().id.clone(), c.to.as_ref().unwrap().id.clone()));
+        assert_eq!(names, Some(("best".into(), "plain".into())), "and it is said");
         let at = Instant::now();
         t.tell("第二題", &go).unwrap();
         assert!(at.elapsed() < Duration::from_millis(300), "it doesn't wait for the broken one again: {:?}", at.elapsed());
@@ -513,6 +578,38 @@ pub(super) mod tests {
         drop(s);
         assert!(!gone.exists());
         std::fs::remove_file(p).unwrap();
+    }
+
+    #[test]
+    fn a_slow_start_is_no_reason_for_a_worse_voice() {
+        let v = [voice("best", "zh-TW", 3), voice("plain", "zh-TW", 1)];
+        // The first time it takes a second.
+        let p = script("slow", &v, &format!(r#"[ "$n" = 1 ] && sleep 1; {SAID}"#));
+        let mut t = Teller::with(Ok(p.clone()), Say::default(), Lang::Chinese, (Duration::from_secs(20), Duration::from_millis(300)));
+        let s = t.tell("第一題", &AtomicBool::new(false)).unwrap();
+        let asked: Value = serde_json::from_slice(&std::fs::read(s.path()).unwrap()).unwrap();
+        assert_eq!((asked["voice"].as_str(), t.changed()), (Some("best"), None));
+        assert!(FIRST > PATIENCE * 2);
+        std::fs::remove_file(p).unwrap();
+    }
+
+    #[test]
+    fn only_our_own_old_files_are_tidied_up() {
+        let dir = std::env::temp_dir().join(format!("openiv-tidy-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("openiv-question-9-9.caf")).unwrap();
+        let old = SystemTime::now() - Duration::from_secs(48 * 3600);
+        let kept = ["openiv-question-1-new.caf", "openiv-question-1.caf", "openiv-question--1.caf", "openiv-question-1-2.wav", "my-openiv-question-1-2.caf", "openiv-page-1-2"];
+        for n in ["openiv-question-1-2.caf", "openiv-question-77-0.caf"].iter().chain(&kept) {
+            std::fs::File::create(dir.join(n)).unwrap().set_modified(old).unwrap();
+        }
+        std::fs::write(dir.join("openiv-question-5-5.caf"), "still in use").unwrap();
+        tidy(&dir);
+        let mut left: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        left.sort();
+        let mut want: Vec<&str> = kept.iter().copied().chain(["openiv-question-5-5.caf", "openiv-question-9-9.caf"]).collect();
+        want.sort();
+        assert_eq!(left, want);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -525,14 +622,14 @@ pub(super) mod tests {
             s.store(true, Ordering::SeqCst);
         });
         let at = Instant::now();
-        let r = Teller::with(Ok(p.clone()), Say::default(), Lang::Chinese, Duration::from_secs(20)).tell("你好", &stop);
+        let r = Teller::with(Ok(p.clone()), Say::default(), Lang::Chinese, (Duration::from_secs(20), PATIENCE)).tell("你好", &stop);
         assert!(r.is_err() && at.elapsed() < Duration::from_secs(1), "{:?}", at.elapsed());
         std::fs::remove_file(p).unwrap();
     }
 
     #[test]
     fn without_the_helper_the_macs_command_says_it() {
-        let mut t = Teller::with(Err(anyhow::anyhow!("missing")), Say::default(), Lang::Chinese, PATIENCE);
+        let mut t = Teller::with(Err(anyhow::anyhow!("missing")), Say::default(), Lang::Chinese, (PATIENCE, PATIENCE));
         let s = t.tell("你好", &AtomicBool::new(false)).unwrap();
         assert!(super::super::read_file(s.path()).unwrap().len() > 4800);
     }
@@ -560,7 +657,7 @@ pub(super) mod tests {
         let v = [voice("best", "zh-TW", 3)];
         let p = script("trial", &v, SAID);
         let quiet = |secs: &'static str| move |_: &Sound| Ok(Playing(Command::new("/bin/sleep").arg(secs).spawn()?));
-        let start = |secs| Trial::with(Teller::with(Ok(p.clone()), Say::default(), Lang::Chinese, PATIENCE), Arc::new(|| {}), quiet(secs));
+        let start = |secs| Trial::with(Teller::with(Ok(p.clone()), Say::default(), Lang::Chinese, (PATIENCE, PATIENCE)), Arc::new(|| {}), quiet(secs));
         let over = |end: &Mutex<Option<Option<String>>>| {
             let at = Instant::now();
             while end.lock().unwrap().is_none() {
@@ -576,7 +673,11 @@ pub(super) mod tests {
         std::thread::sleep(Duration::from_millis(500));
         assert_eq!(t.end(), None);
         let end = t.end.clone();
+        let pid = t.playing.lock().unwrap().as_ref().unwrap().0.id();
         drop(t);
+        // At once, not when the thread comes round to it: the app may be gone.
+        // SAFETY: signal 0 only asks whether it is there.
+        assert_eq!(unsafe { libc::kill(pid as i32, 0) }, -1, "silent");
         assert!(over(&end) < Duration::from_millis(500));
         std::fs::remove_file(p).unwrap();
     }

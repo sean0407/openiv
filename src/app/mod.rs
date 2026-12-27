@@ -680,6 +680,7 @@ impl App {
             update: Default::default(),
             interview: interview::State::new(),
         };
+        std::thread::spawn(|| crate::interview::voice::tidy(&std::env::temp_dir()));
         st.live.set_config(st.settings.live_config());
         load_devices(&mut st);
         let changed = || {

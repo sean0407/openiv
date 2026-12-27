@@ -221,7 +221,7 @@ pub(super) fn clean(s: &str) -> String {
     out.trim().into()
 }
 
-const MASK: &str = "［已遮］";
+pub(super) const MASK: &str = "［已遮］";
 
 /// Takes out e-mail addresses, phone numbers, Taiwan ID numbers, birthdays,
 /// postal addresses and LinkedIn links, as far as they are easy to tell.
