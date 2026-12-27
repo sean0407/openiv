@@ -128,13 +128,26 @@ pub fn lines(text: &str) -> Vec<Found> {
     let mut n = 0;
     while n < each.len() {
         let mut last = n;
-        if let Some(work) = announces(&c[each[n].0..each[n].1]) {
+        let line = |n: usize| &c[each[n].0..each[n].1];
+        let paragraph = |from: usize| (from..each.len()).find(|n| empty(*n)).unwrap_or(each.len());
+        let next = |n: usize| (n + 1..each.len().min(n + 4)).find(|n| !empty(*n));
+        if asks(line(n)) {
+            // The answer may be anything: it goes with what is below.
+            last = if n + 1 < each.len() && empty(n + 1) { next(n).map_or(n, |n| paragraph(n) - 1) } else { paragraph(n) - 1 };
+            hit[n] = true;
+        } else if let Some(work) = announces(line(n)) {
             // One empty line in between doesn't count.
             let first = if n + 1 < each.len() && empty(n + 1) { n + 2 } else { n + 1 };
             let end = (first..each.len()).find(|n| empty(*n)).unwrap_or(each.len());
-            let line = |n: usize| &c[each[n].0..each[n].1];
             if (first..end).any(|n| if work { is_private(line(n), true) } else { has(line(n), |c| c.is_alphanumeric()) }) {
                 (hit[n], last) = (true, end - 1);
+            }
+        }
+        // Whatever the line says of it, what looks like values below it goes.
+        if last == n && let Some(plain) = names_one(line(n)) {
+            // One with a hint of its own is a place of its own.
+            while let Some(m) = next(last).filter(|m| hints(line(*m)).is_empty() && is_value(line(*m), plain)) {
+                (hit[n], last) = (true, m);
             }
         }
         let (a, b) = (each[n].0, each[last].1);
@@ -144,6 +157,44 @@ pub fn lines(text: &str) -> Vec<Found> {
         n = last + 1;
     }
     on_lines(text, &out)
+}
+
+/// A question that only the person can answer, for when a password is lost.
+fn asks(c: &[char]) -> bool {
+    let l = text(c).to_lowercase();
+    let sure = ["安全提問", "安全性問題", "安全性提問", "提示問題", "密碼提示", "驗證問題", "security question", "secret question", "challenge question", "password hint"].iter().any(|w| l.contains(w));
+    // "修補 14 個安全問題" is work.
+    let some = l.contains("安全問題") && ["答案", "寵物", "舊姓"].iter().any(|w| l.contains(w));
+    let work = ["流程", "改善", "導入", "制度", "優化", "負責", "redesign", "policy", "flow"].iter().any(|w| l.contains(w));
+    some || sure && (!work || l.contains("答案") || l.contains(':'))
+}
+
+/// The line hints at something that may be below it. Some(true): even a plain
+/// word is one, as nothing else is said after "密碼".
+fn names_one(c: &[char]) -> Option<bool> {
+    let hints = hints(c);
+    let last = hints.last()?;
+    let rest = &c[last.1..];
+    let after = rest.iter().filter(|c| c.is_alphanumeric()).count();
+    let aside = rest.iter().find(|c| !c.is_whitespace()).is_some_and(|c| "(（".contains(*c));
+    Some(last.2 != Hint::Key && (after == 0 || aside) && !["重設", "重置", "忘記", "更換", "reset"].iter().any(|w| (0..last.0).any(|i| at_any(c, i, w))))
+}
+
+/// A line that is hardly more than a value.
+fn is_value(c: &[char], plain: bool) -> bool {
+    if c.contains(&HOLE) || c.len() > 300 {
+        return false;
+    }
+    let chinese = c.iter().filter(|c| c.is_alphanumeric() && !c.is_ascii()).count();
+    let line = text(c);
+    let words: Vec<&str> = line.split(|c: char| c.is_whitespace() || "|,;".contains(c)).map(|w| w.trim_matches(|c: char| !c.is_ascii_alphanumeric())).filter(|w| !w.is_empty()).collect();
+    let said = words.iter().filter(|w| w.len() > 1 && w.chars().all(|c| c.is_ascii_alphabetic())).count();
+    if chinese <= 8 && said <= 4 && is_private(c, true) {
+        return true;
+    }
+    // "mapleleaf"
+    let one: Vec<char> = words.first().map(|w| w.chars().collect()).unwrap_or_default();
+    plain && chinese == 0 && words.len() == 1 && one.len() >= 6 && one.iter().all(char::is_ascii_graphic) && !harmless(&one, Kind::Password, &one, one.len())
 }
 
 /// What a word hints at decides what counts as its value.
@@ -164,6 +215,9 @@ const HINTS: &[(&str, Hint)] = &[
     ("護照", Hint::Private), ("护照", Hint::Private), ("身分證", Hint::Private), ("身份證", Hint::Private), ("身份证", Hint::Private), ("居留證", Hint::Private), ("健保卡", Hint::Private), ("駕照", Hint::Private), ("病歷", Hint::Private), ("病历", Hint::Private), ("車牌", Hint::Private), ("保單", Hint::Private),
     ("微信號", Hint::Private), ("微信号", Hint::Private), ("住址", Hint::Private), ("住處", Hint::Private), ("收件地址", Hint::Private), ("通訊地址", Hint::Private), ("戶籍", Hint::Private), ("地址", Hint::Number),
     ("登入", Hint::Key), ("登录", Hint::Key), ("金鑰", Hint::Key), ("金钥", Hint::Key), ("密鑰", Hint::Key), ("密钥", Hint::Key), ("私鑰", Hint::Key), ("權杖", Hint::Key), ("憑證", Hint::Key), ("令牌", Hint::Key), ("存取碼", Hint::Key), ("授權碼", Hint::Number), ("授權序號", Hint::Number), ("序號", Hint::Number), ("啟用碼", Hint::Number),
+    ("兩步驟", Hint::Number), ("二步驟", Hint::Number), ("兩階段", Hint::Number), ("雙重驗證", Hint::Number), ("雙因素", Hint::Number), ("驗證器", Hint::Number), ("設定碼", Hint::Number), ("設定金鑰", Hint::Number), ("2FA", Hint::Number),
+    ("備援碼", Hint::Number), ("備份碼", Hint::Number), ("備用代碼", Hint::Number), ("復原代碼", Hint::Number), ("救援代碼", Hint::Number), ("一次性代碼", Hint::Number),
+    ("開門", Hint::Number), ("後門", Hint::Number), ("大門", Hint::Number), ("鐵門", Hint::Number), ("側門", Hint::Number), ("門鎖", Hint::Number), ("電子鎖", Hint::Number), ("密碼鎖", Hint::Number), ("鑰匙盒", Hint::Number), ("鑰匙箱", Hint::Number), ("置物櫃", Hint::Number), ("儲物櫃", Hint::Number), ("行李箱", Hint::Number), ("警報", Hint::Number), ("設防", Hint::Number),
     ("助記詞", Hint::Private), ("助记词", Hint::Private), ("註記詞", Hint::Private), ("恢復詞", Hint::Private), ("復原詞", Hint::Private), ("種子短語", Hint::Private), ("恢復短語", Hint::Private),
 ];
 
@@ -173,20 +227,26 @@ const NAMES: &[(&str, Hint)] = &[
     ("account", Hint::Number), ("acct", Hint::Number), ("username", Hint::Number), ("userid", Hint::Number), ("card", Hint::Number), ("cvv", Hint::Number), ("cvc", Hint::Number), ("iban", Hint::Number), ("ssn", Hint::Number), ("serial", Hint::Number), ("license", Hint::Number), ("licence", Hint::Number), ("recovery", Hint::Number),
     ("passport", Hint::Private), ("mnemonic", Hint::Private), ("seed", Hint::Key), ("wallet", Hint::Key),
     ("login", Hint::Key), ("logins", Hint::Key), ("signin", Hint::Key), ("token", Hint::Key), ("tokens", Hint::Key), ("key", Hint::Key), ("keys", Hint::Key), ("apikey", Hint::Key), ("secret", Hint::Key), ("secrets", Hint::Key), ("credential", Hint::Key), ("credentials", Hint::Key), ("creds", Hint::Key),
-    ("bearer", Hint::Key), ("auth", Hint::Key), ("authorization", Hint::Key), ("session", Hint::Key), ("sessionid", Hint::Key), ("cookie", Hint::Key), ("cookies", Hint::Key), ("webhook", Hint::Key), ("signature", Hint::Key), ("identified", Hint::Key), ("ssid", Hint::Number),
+    ("bearer", Hint::Key), ("auth", Hint::Key), ("authorization", Hint::Key), ("session", Hint::Key), ("sessionid", Hint::Key), ("cookie", Hint::Key), ("cookies", Hint::Key), ("webhook", Hint::Key), ("signature", Hint::Key), ("identified", Hint::Key), ("ssid", Hint::Number), ("mfa", Hint::Number), ("authenticator", Hint::Number), ("keypad", Hint::Number), ("locker", Hint::Number),
 ];
 
 /// Where the line hints at something, in order.
 fn hints(c: &[char]) -> Vec<(usize, usize, Hint)> {
     let mut out = vec![];
-    for i in (0..c.len()).filter(|i| !c[*i].is_ascii()) {
-        out.extend(HINTS.iter().find(|(w, _)| at(c, i, w)).map(|(w, h)| (i, i + w.chars().count(), *h)));
+    for i in (0..c.len()).filter(|i| !c[*i].is_ascii() || c[*i] == '2') {
+        // "三大門市" is no door.
+        out.extend(HINTS.iter().find(|(w, _)| at(c, i, w) && !(w.ends_with('門') && c.get(i + w.chars().count()).is_some_and(|c| "市檻派診".contains(*c)))).map(|(w, h)| (i, i + w.chars().count(), *h)));
     }
     let mut i = 0;
     let mut before = false;
+    // The word before it: "setup key", "door code".
+    let mut last = String::new();
     while i < c.len() {
         if !c[i].is_ascii_alphabetic() {
             before &= c[i] == ' ' || c[i] == '_';
+            if !" _-".contains(c[i]) {
+                last.clear();
+            }
             i += 1;
             continue;
         }
@@ -202,8 +262,11 @@ fn hints(c: &[char]) -> Vec<(usize, usize, Hint)> {
             let hint = NAMES.iter().find(|(n, _)| *n == w).map(|n| n.1).or_else(|| ["password", "passwd"].iter().any(|e| w.ends_with(e)).then_some(Hint::Number)).or_else(|| ["token", "secret", "apikey"].iter().any(|e| w.ends_with(e)).then_some(Hint::Key));
             // "ID 是 …", "LINE ID"
             let id = w == "id" && (before || said(c, to).is_some());
+            let code = ["code", "codes", "key", "combination", "combo", "seed"].contains(&w.as_str()) && ["backup", "recovery", "setup", "verification", "security", "access", "door", "gate", "garage", "alarm", "unlock", "entry", "safe", "locker", "activation", "invite", "scratch", "rescue", "authenticator"].contains(&last.as_str());
+            let hint = if code { Some(Hint::Number) } else { hint };
             out.extend(hint.or(id.then_some(Hint::Private)).map(|h| (i, to, h)));
             before = chat.contains(&w.as_str());
+            last = w;
         }
         i = to;
     }
@@ -291,7 +354,8 @@ fn is_private(c: &[char], below: bool) -> bool {
             continue;
         }
         // "QX7P2 - M9KD4 - 8RTW6"
-        groups = if v.len() >= 4 && has(v, char::is_ascii_uppercase) && has(v, char::is_ascii_digit) && v.iter().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()) { groups + 1 } else if v == ['-'] { groups } else { 0 };
+        // With a hint, letters alone will do: "KRUG EIDU MFRA GGZT".
+        groups = if v.len() >= 4 && has(v, char::is_ascii_uppercase) && (below || !hints.is_empty() && v.len() <= 8 || has(v, char::is_ascii_digit)) && v.iter().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()) { groups + 1 } else if v == ['-'] { groups } else { 0 };
         if groups >= 3 || v.len() <= 300 && !(sum && v.iter().all(char::is_ascii_hexdigit)) && odd(v, below || !hints.is_empty(), numbers, c, from, next) || v.len() > 300 && !wordy(&v[..300]) {
             return true;
         }
@@ -398,7 +462,7 @@ fn odd(v: &[char], hinted: bool, numbers: bool, line: &[char], from: usize, to: 
     let Some(a) = v.iter().position(|c| !trim(c)) else { return false };
     let b = v.iter().rposition(|c| !trim(c)).map_or(a, |b| b + 1);
     let t = &v[a..b];
-    if t.len() < if hinted { 3 } else { 6 } {
+    if t.len() < if hinted { 3 } else { 5 } {
         return false;
     }
     let (from, to) = (from + a, to - (v.len() - b));
@@ -412,13 +476,27 @@ fn odd(v: &[char], hinted: bool, numbers: bool, line: &[char], from: usize, to: 
         return false;
     }
     let (digit, letter) = (has(t, char::is_ascii_digit), has(t, char::is_ascii_alphabetic));
+    // These are words.
+    let s = ["R&D", "Q&A", "P&L", "M&A", "S&OP"].iter().fold(s, |s, w| s.replace(w, ""));
+    let plain = PLAIN.iter().any(|(_, is)| is(&s));
     // "Tq9!vm": signs inside of a word.
     let signs = t.windows(3).any(|w| "!@#$%^*".contains(w[1]) && w[0].is_ascii_alphanumeric() && w[2].is_ascii_alphanumeric());
-    if signs && letter && t.len() >= 6 && (digit || hinted && !s.contains('/')) && !s.contains('\\') {
+    if signs && !plain && letter && t.len() >= 6 && (digit || hinted && !s.contains('/')) && !s.contains('\\') {
         return true;
     }
     if !digit {
         return false;
+    }
+    // Letters, digits and signs together: one, unless it plainly is something
+    // else. A sign at the end counts, too: "Summer2026!".
+    let ends = v[b..].iter().any(|c| "!@#$%^&*?".contains(*c));
+    if letter && (ends || s.contains(|c: char| !c.is_ascii_alphanumeric())) {
+        if !plain {
+            return true;
+        }
+        if !hinted {
+            return false;
+        }
     }
     let pieces: Vec<&str> = s.split(|c: char| !c.is_ascii_alphanumeric()).filter(|p| !p.is_empty()).collect();
     let all = |p: &str, f: fn(&char) -> bool| p.chars().all(|c| f(&c));
@@ -430,15 +508,153 @@ fn odd(v: &[char], hinted: bool, numbers: bool, line: &[char], from: usize, to: 
     }
     if !letter {
         // Also "0123-456-789012", but no date, version or size.
-        let date = pieces.len() >= 2 && (year(pieces[0]) || pieces.len() == 3 && year(pieces[2])) && pieces.iter().skip(1).all(|p| p.len() <= 4) || pieces.iter().all(|p| p.len() <= 2);
+        let date = pieces.len() >= 2 && (year(pieces[0]) || pieces.len() == 3 && year(pieces[2])) && pieces.iter().skip(1).all(|p| p.len() <= 2 || year(p)) || pieces.iter().all(|p| p.len() <= 2);
         let digits: usize = numeric.iter().map(|p| p.len()).sum();
         let grouped = line.get(to) == Some(&',') && line.get(to + 1).is_some_and(char::is_ascii_digit) || before == Some(',') && from >= 2 && line[from - 2].is_ascii_digit();
-        return numbers && digits >= if t.len() == digits { 4 } else { 6 } && !date && !year(&s) && !s.contains('.') && !grouped && !s.contains('/') || numbers && t.len() == 3 && code(line, from);
+        return numbers && digits >= if t.len() == digits { 4 } else { 6 } && !date && !year(&s) && !s.contains('.') && !grouped && !s.contains('/') || numbers && t.len() == 3 && code(line, from) || numbers && digits >= 3 && lock(line, from);
     }
     // "amber-Tiger-6620", "winter_5521", "MR-7782913"
     let long = |n: usize| numeric.iter().any(|p| p.len() >= n && !year(p));
     let last = pieces.last().is_some_and(|p| all(p, char::is_ascii_digit));
     words >= 2 && last && long(2) || words >= 1 && last && long(3) || numbers && long(4)
+}
+
+/// "保險箱左三圈 8-24-61" is no date.
+fn lock(line: &[char], from: usize) -> bool {
+    let before = text(&line[from.saturating_sub(16)..from]).to_lowercase();
+    ["保險", "鎖", "櫃", "箱", "鐵門", "safe", "lock", "combination"].iter().any(|w| before.contains(w))
+}
+
+type Is = fn(&str) -> bool;
+
+/// What has letters, digits and signs together and is no secret. Everything
+/// else that has goes, so each needs a test.
+const PLAIN: [(&str, Is); 8] = [
+    ("a date or time", is_date),
+    ("a version", is_version),
+    ("a product, model, course or standard", is_model),
+    ("a technique", is_technique),
+    ("an amount or a measure", is_amount),
+    ("a file", is_file),
+    ("a folder or an address on the web", is_path),
+    ("a short number after one word", is_numbered),
+];
+
+fn pieces(s: &str) -> Vec<&str> {
+    s.split(|c: char| !c.is_ascii_alphanumeric()).filter(|p| !p.is_empty()).collect()
+}
+
+fn digits(p: &str) -> bool {
+    p.bytes().all(|c| c.is_ascii_digit())
+}
+
+fn alphabetic(p: &str) -> bool {
+    p.bytes().all(|c| c.is_ascii_alphabetic())
+}
+
+/// Only these signs, besides letters and digits.
+fn only(s: &str, signs: &str) -> bool {
+    s.chars().all(|c| c.is_ascii_alphanumeric() || signs.contains(c))
+}
+
+/// "2026-Q3", "FY26-Q4", "12-Mar-2026", "TW-2026-Q3"
+fn is_date(s: &str) -> bool {
+    let p = pieces(s);
+    let year = |p: &str| p.len() == 4 && digits(p) && (p.starts_with("19") || p.starts_with("20"));
+    let part = |p: &str| {
+        let small = p.to_lowercase();
+        let after = |of: &[&str], most: usize| of.iter().any(|w| small.strip_prefix(w).is_some_and(|n| !n.is_empty() && n.len() <= most && digits(n)));
+        after(&["q", "h", "w"], 2) || after(&["fy", "cy"], 4) || after(&["d"], 2) || MONTHS.iter().any(|m| small.starts_with(m)) && alphabetic(p) && p.len() <= 9 || year(p) || small.split('t').all(|n| n.len() <= 2 && digits(n)) || small.ends_with('z') && digits(&small[..small.len() - 1])
+    };
+    let place = p.iter().filter(|p| !part(p)).collect::<Vec<_>>();
+    // "2025-Q4-Roadmap-Planning-Workshop"
+    let quarter = |p: &str| p.len() == 2 && p.starts_with(['Q', 'H']) && digits(&p[1..]);
+    if p.len() <= 6 && only(s, "-_") && p.iter().any(|p| year(p)) && p.iter().any(|p| quarter(p)) && p.iter().all(|p| year(p) || quarter(p) || alphabetic(p) && p.len() >= 2) {
+        return true;
+    }
+    only(s, "-/._~'") && p.len() <= 6 && place.len() <= 1 && place.iter().all(|p| p.len() <= 4 && p.chars().all(|c| c.is_ascii_uppercase())) && p.iter().any(|p| part(p) && (year(p) || !digits(p)))
+}
+
+const MONTHS: [&str; 12] = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+
+/// "v2.3.1-rc1", "Python-3.12", "user-account-v2"
+fn is_version(s: &str) -> bool {
+    let p = pieces(s);
+    let begins = p.iter().take_while(|p| alphabetic(p) && !p.eq_ignore_ascii_case("v")).count();
+    let number = |p: &str| p.len() <= 3 && digits(p);
+    let v = |p: &str| p.strip_prefix(['v', 'V']).is_some_and(|n| !n.is_empty() && number(n));
+    let Some(first) = p.get(begins) else { return false };
+    // "2026.12.27-beta"
+    let year = |p: &str| p.len() == 4 && digits(p) && p.starts_with("20");
+    let numbers = p[begins + 1..].iter().take_while(|p| number(p)).count();
+    let after = &p[begins + 1 + numbers..];
+    const STAGES: [&str; 12] = ["alpha", "beta", "rc", "lts", "preview", "final", "dev", "m", "hotfix", "release", "stable", "b"];
+    let stage = |p: &&str| number(p) || STAGES.contains(&p.to_lowercase().trim_end_matches(|c: char| c.is_ascii_digit()));
+    let dotted = s.contains('.') && numbers >= 1;
+    only(s, ".-_+") && begins <= 3 && (v(first) || (number(first) || year(first)) && dotted) && after.len() <= 3 && after.iter().all(stage) && (begins == 0 || p[..begins].iter().all(|p| p.len() >= 2))
+}
+
+/// "WH-1000XM5", "SAA-C03", "ISO/IEC27001", "gpt-4o-mini", "B2B/B2C"
+fn is_model(s: &str) -> bool {
+    let p = pieces(s);
+    let number = |p: &str| p.chars().filter(char::is_ascii_digit).count();
+    let small = p.first().map(|p| p.to_lowercase()).unwrap_or_default();
+    let name = small.trim_end_matches(|c: char| c.is_ascii_digit());
+    // By the name it begins with.
+    if name.len() >= 3 && PRODUCTS.contains(&name) && only(s, "-_./ ") && p.len() <= 5 && p.iter().all(|p| alphabetic(p) || number(p) <= 4 && p.len() - number(p) <= 2 || p.to_lowercase().starts_with(name)) {
+        return true;
+    }
+    let short = |p: &&str| p.len() <= 3 && number(p) == 1 && p.starts_with(|c: char| c.is_ascii_uppercase());
+    let code = p.iter().all(|p| p.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()));
+    // "LOGI-MXKeys-S-2024-TW": with a brand's and a country's letters.
+    let capitals = p.iter().filter(|p| p.len() >= 2 && p.bytes().all(|c| c.is_ascii_uppercase())).count();
+    if capitals >= 2 && only(s, "-_") && p.iter().all(|p| alphabetic(p) || short(p) || p.len() == 4 && digits(p) && p.starts_with("20")) {
+        return true;
+    }
+    // "PROJ-482": letters first, and few of both.
+    only(s, "-/") && (p.len() <= 4 && p.iter().all(short) && p.iter().all(|p| p.ends_with(|c: char| c.is_ascii_uppercase())) || code && p.len() <= 3 && p[0].len() <= 5 && p[0].starts_with(|c: char| c.is_ascii_uppercase()) && s.len() <= 14 && p.iter().filter(|p| number(p) > 0).count() == 1 && p.iter().map(|p| number(p)).sum::<usize>() <= 5)
+}
+
+/// "AES-256-GCM", "HTTP/2", "C++17", "S&P500"
+fn is_technique(s: &str) -> bool {
+    const NAMES: [&str; 22] = ["c++", "c#", "f#", "s&p", "http/", "tls", "ssl", "oauth", "usb", "wi-fi", "wifi", "web", "ipv", "es", "utf-", "sha-", "802.", "ie", "bluetooth", "cat.", "hdmi", "pcie"];
+    let small = s.to_lowercase();
+    known(s, Kind::Password) || NAMES.iter().any(|n| small.strip_prefix(n).is_some_and(|r| r.len() <= 6 && r.trim_start_matches('-').chars().all(|c| c.is_ascii_digit() || ".abcegnx".contains(c)) && r.chars().filter(char::is_ascii_digit).count() <= 4))
+}
+
+/// "US$1200", "1.5x-2x", "p95/p99", "10K+", "4K/60fps"
+fn is_amount(s: &str) -> bool {
+    const MONEY: [&str; 14] = ["us", "nt", "hk", "a", "s", "ca", "usd", "ntd", "twd", "eur", "jpy", "rmb", "cny", "gbp"];
+    let unit = |p: &str| UNITS.contains(&p) || ["day", "week", "month", "year", "hour", "user", "person", "night", "unit", "bn", "mn"].contains(&p);
+    only(s, "$.,-~/+%") && pieces(s).iter().all(|p| {
+        let small = p.to_lowercase();
+        let after = small.trim_start_matches(|c: char| c.is_ascii_digit());
+        digits(p) || (MONEY.contains(&small.as_str()) && s.contains('$')) || unit(after) || small.strip_prefix('p').is_some_and(|n| ["50", "75", "90", "95", "99", "999"].contains(&n))
+    })
+}
+
+/// "2026Q4_TW_sellthrough_v2_final.xlsx"
+fn is_file(s: &str) -> bool {
+    const KINDS: [&str; 48] = [
+        "md", "txt", "pdf", "doc", "docx", "xls", "xlsx", "csv", "tsv", "ppt", "pptx", "key", "numbers", "pages", "png", "jpg", "jpeg", "gif", "svg", "psd", "ai", "mp3", "mp4", "mov", "wav", "zip", "gz", "json", "yaml", "yml", "toml", "xml", "html", "css", "js", "ts", "tsx", "jsx", "py", "rs", "go", "swift", "java", "kt", "rb", "php", "sh", "sql",
+    ];
+    only(s, "-_.") && s.rsplit_once('.').is_some_and(|(name, kind)| name.len() >= 2 && KINDS.contains(&kind.to_lowercase().as_str())) && !pieces(s).iter().any(|p| p.len() >= 10 && mixed(p, false))
+}
+
+/// "github.com/team/repo2", "src/app2/main.rs"
+fn is_path(s: &str) -> bool {
+    const ENDS: [&str; 22] = ["com", "org", "net", "io", "dev", "tw", "ai", "app", "co", "gov", "edu", "me", "cn", "jp", "hk", "sg", "uk", "de", "info", "local", "cloud", "tv"];
+    let host = s.split('/').next().unwrap_or_default();
+    let site = host.contains('.') && host.rsplit('.').next().is_some_and(|e| ENDS.contains(&e.to_lowercase().as_str()));
+    let folders = s.contains('/') && s.split('/').filter(|p| p.len() >= 3 && p.chars().filter(char::is_ascii_alphabetic).count() >= 3).count() >= 2;
+    (site && only(s, "-_./#?&%+~") || folders && only(s, "-_./~")) && !pieces(s).iter().any(|p| mixed(p, false))
+}
+
+/// "sprint-42", "COVID-19", "PR#4821"
+fn is_numbered(s: &str) -> bool {
+    let p = pieces(s);
+    let ticket = p.len() == 2 && ["pr", "issue", "ticket", "no", "case", "bug", "mr", "task", "epic"].contains(&p[0].to_lowercase().as_str());
+    p.len() == 2 && p[0].len() >= 2 && alphabetic(p[0]) && digits(p[1]) && s.len() == p[0].len() + p[1].len() + 1 && (p[1].len() <= 2 && only(s, "-_/#.") || ticket && p[1].len() <= 6)
 }
 
 /// "CVV 372": three digits are enough after these.
@@ -486,6 +702,10 @@ fn mixed(p: &str, hinted: bool) -> bool {
     }
     // "Interview2026", but nobody hints at a password.
     if !hinted && letters_only(head) && head.len() >= 3 && wordy(&c[..head.len()]) && small[head.len()..].len() == 4 && ["19", "20"].iter().any(|y| small[head.len()..].starts_with(y)) {
+        return false;
+    }
+    // "2026Budget"
+    if !hinted && digits == 4 && small.starts_with("20") && letters_only(tail) && tail.len() >= 3 && wordy(&c) {
         return false;
     }
     // A model: "RTX4090", "WH1000XM5".
@@ -1384,7 +1604,7 @@ fn length(s: &str, c: &[char], end: usize) -> bool {
     }
     let next = near(c, end, blank);
     let word = text(&c[next.min(c.len())..near(c, next, |c| c.is_ascii_alphabetic())]).to_lowercase();
-    number.len() <= 7 && (c.get(next).is_some_and(|c| "碼码位字個个天次分秒小週周月年項项人台種种版%萬万千組组條条元塊美筆笔封張张家店名間间場场倍題题".contains(*c)) || LONG.contains(&word.as_str()) || ["bit", "bits", "times", "people", "users", "employees"].contains(&word.as_str()))
+    number.len() <= 7 && (c.get(next).is_some_and(|c| "碼码位字個个天次分秒小週周月年項项人台種种版%萬万千組组條条元塊美筆笔封張张家店名間间場场倍題题處处坪件張笔臺點点線线區区".contains(*c)) || LONG.contains(&word.as_str()) || ["bit", "bits", "times", "people", "users", "employees"].contains(&word.as_str()))
 }
 
 /// Techniques, standards and certificates that people write after such labels.

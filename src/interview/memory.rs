@@ -146,7 +146,7 @@ fn read_one(home: &Path, f: &File) -> Result<String> {
 }
 
 /// The texts of the picked files, as they are.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Read {
     pub texts: Vec<(File, String)>,
     /// Files that couldn't be read or have no text.
@@ -724,6 +724,86 @@ mod tests {
             assert_eq!(left(work), (work.into(), 0));
         }
         assert_eq!(left("改善登入流程：\n- 測試用 ak52mei\n\n完").0, "［已移除 1］\n\n完");
+    }
+
+    /// What still has one of these in it.
+    fn still(all: &[(&str, &str)]) -> Vec<String> {
+        all.iter().map(|(text, gone)| { assert!(text.contains(gone), "{text}"); (left(text).0, gone) }).filter(|(out, gone)| out.contains(**gone)).map(|(out, _)| out).collect()
+    }
+
+    fn all_stay(all: &[&str]) {
+        let wrong: Vec<String> = all.iter().map(|t| (t, left(t).0)).filter(|(t, out)| ***t != **out).map(|(t, out)| format!("{t:?} -> {out:?}")).collect();
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// The six that the third review got through.
+    #[test]
+    fn what_the_third_review_found_goes() {
+        let missed = still(&[
+            ("辦公室後門按 4826# 就會開，週末保全不在", "4826"),
+            ("Google 備用碼（用過就劃掉）\n8812 4471\n2093 5567\n7740 1182", "1182"),
+            ("老樣子，後台用 admin 配 Hippo$$2023 進去", "2023"),
+            ("路由器管理頁的密碼\n\nzX81-mNop-44", "mNop"),
+            ("2FA 手動設定碼 JBSW Y3DP EHPK 3PXP，換手機要用", "Y3DP"),
+            ("安全提問答案：第一隻寵物「阿福」、母親舊姓「蔡」", "阿福"),
+        ]);
+        assert!(missed.is_empty(), "{}", missed.join("\n"));
+    }
+
+    #[test]
+    fn values_below_a_hint_go_whatever_is_said_about_it() {
+        let missed = still(&[
+            ("負責管理公司 NAS 的登入資訊（內部用）\n\nadmin / kx82mPq", "kx82"),
+            ("帳號管理系統的測試帳號，大家共用\n- tester01\n- tester02\n- 77120934", "77120934"),
+            ("改善流程用的 token 放這\n\n\nab12cd34ef", "ab12"),
+            ("帳號管理系統密碼 (staging)\nmapleleaf", "mapleleaf"),
+            ("備用碼：4821 9037\n7715 2648\n0394 8862", "8862"),
+            ("Shared login for the review team, don't lose it\n> nW7-kettle-20", "kettle"),
+        ]);
+        assert!(missed.is_empty(), "{}", missed.join("\n"));
+        all_stay(&[
+            "負責帳號管理系統\n- 涵蓋 1200 人\n- 客訴由 12% 降到 3%", "改善登入流程\n\n2024 年第三季上線，登入失敗率降到 0.8%", "API 金鑰輪替制度\n每 90 天換一次，涵蓋 45 個服務", "協助同仁重設密碼\n- 每月 300 件\n- 導入 Okta 後少一半",
+            "負責會員帳號整併\n專案代號 Falcon\n預算 NT$1200000", "Login redesign\n- Shipped in 2025 Q2\n- 30% fewer tickets",
+        ]);
+    }
+
+    #[test]
+    fn letters_digits_and_signs_together_go_without_any_hint() {
+        let missed = still(&[
+            ("後台進去打 blue%7fox 就好", "fox"), ("用 river_88_stone 開", "stone"), ("Tango.77!kilo", "kilo"), ("那台貼 m4ple-Leaf", "Leaf"), ("新的是 Summer2026!", "Summer"), ("Kx9?rT", "Kx9"), ("試試 a1-b2-c3-d4", "c3"), ("ABCD-1234-EFGH-5678", "EFGH"), ("貼 maple&leaf22", "leaf22"), ("hello+world123", "world"),
+        ]);
+        assert!(missed.is_empty(), "{}", missed.join("\n"));
+    }
+
+    /// The exceptions, one list for each.
+    #[test]
+    fn what_is_plainly_no_secret_stays() {
+        // Dates and times.
+        all_stay(&["2026-Q3 上線", "FY26-Q4 目標", "12-Mar-2026 簽約", "2026-12-27T10:30 開始", "TW-2026-Q3 檔期"]);
+        // Versions.
+        all_stay(&["升級到 v2.3.1-rc1", "1.4.0-beta.2 釋出", "改寫 user-account-v2", "用 Python-3.12"]);
+        // Products, models, courses and standards.
+        all_stay(&["推 WH-1000XM5 耳機", "考過 SAA-C03", "符合 ISO-27001 與 ISO/IEC27001", "用 gpt-4o-mini 摘要", "claude-3.5-sonnet 比較", "處理 PROJ-482", "B2B/B2C 通路"]);
+        // Techniques.
+        all_stay(&["改用 AES-256-GCM", "SHA-256 與 UTF-8", "HTTP/2 與 TLS1.3", "OAuth2.0 登入改版", "以 C++17 重寫", "S&P500 成分股", "Wi-Fi6 佈建"]);
+        // Amounts and measures.
+        all_stay(&["省下 US$1200", "NT$350K/月", "快 1.5x-2x", "p95/p99 延遲", "約 10K+ 使用者", "12.5GB/day", "4K/60fps 影片"]);
+        // Files, folders and addresses.
+        all_stay(&["檔案 2026Q4_TW_sellthrough_v2_final.xlsx", "寫 deploy-prod2.sh", "看 https://docs.example.com/a/b-2?tab=c3#top", "在 github.com/team/repo2", "放在 /srv/app2/logs", "改 src/app2/main.rs"]);
+        // A short number after one word.
+        all_stay(&["sprint-42 完成", "COVID-19 期間", "phase_2 驗收", "修好 PR#4821", "issue#12"]);
+    }
+
+    #[test]
+    fn more_kinds_of_hints() {
+        let missed = still(&[
+            ("兩步驟驗證的種子 KRUG S4ZA MFRA GG33", "MFRA"), ("驗證器設定碼：krugs4zanfzsa", "krugs"), ("Authenticator setup key KRUG EIDU MFRA GGZT", "MFRA"), ("backup codes, keep one offline\n8812-4471\n2093-5567", "5567"), ("備援碼 3317 8804", "3317"),
+            ("倉庫鐵門 5530 井字", "5530"), ("保險箱左三圈 8-24-61", "8-24-61"), ("電子鎖按 9921*", "9921"), ("The door code is 4471#", "4471"), ("置物櫃 0826", "0826"), ("alarm code 7719", "7719"),
+            ("安全提問\n第一隻寵物：阿福\n國小：中正\n\n帶過 25 人", "中正"), ("忘記密碼的提示問題\n\n母親舊姓是蔡\n小學是中正", "中正"), ("Security questions\nFirst pet: Biscuit", "Biscuit"), ("安全性問題，寵物叫阿福", "阿福"), ("密碼提示：阿嬤家那條狗", "狗"),
+        ]);
+        assert!(missed.is_empty(), "{}", missed.join("\n"));
+        assert!(left("安全提問\n第一隻寵物：阿福\n\n帶過 25 人").0.ends_with("\n\n帶過 25 人"), "and no more than that");
+        all_stay(&["改善安全提問流程，客服電話少 20%", "管理全台三大門市 4500 坪", "最大門市 2300 萬業績", "導入兩步驟驗證，涵蓋 1200 人", "修補 14 個安全問題", "security code review 每週 2 次", "負責門禁系統汰換，共 36 處"]);
     }
 
     #[test]

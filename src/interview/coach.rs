@@ -109,6 +109,10 @@ impl Setup {
                 Err(e) => Setup { url: String::new(), book, key: Box::new(|| Err(e)) },
             };
         }
+        // A test never reads the person's key, asks Claude or costs anything.
+        if cfg!(test) {
+            return Setup { url: "http://127.0.0.1:9/".into(), book: std::env::temp_dir().join("openiv-claude-test.json"), key: Box::new(|| Ok(None)) };
+        }
         Setup { url: "https://api.anthropic.com/v1/messages".into(), book: Book::path(), key: Box::new(|| KEY.read()) }
     }
 }
