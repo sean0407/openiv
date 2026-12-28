@@ -245,6 +245,9 @@ pub struct Log {
     pub heard_sound: bool,
     /// The last time it was as loud as talk.
     pub loud: Option<Instant>,
+    /// When the sound would have begun, by when it was last that loud; None:
+    /// with the listening.
+    began: Option<Instant>,
     /// The language it listens in, and the one it should.
     pub lang: Lang,
     pub want: Lang,
@@ -363,6 +366,12 @@ impl Log {
 
     fn heard(&mut self, start: f64, end: f64) {
         self.said = Some((self.base + start, self.base + end));
+    }
+
+    /// Whether all the talk so far is in words.
+    fn covered(&self) -> bool {
+        let (Some(began), Some(said), Some(loud)) = (self.began.or(self.since), self.said, self.loud) else { return false };
+        began + Duration::from_secs_f64(said.1.max(0.0)) >= loud
     }
 
     /// Words that were never settled are kept as they are.
@@ -783,6 +792,7 @@ pub(crate) struct Ear {
     lang: Lang,
     helper: Option<Helper>,
     sound: Option<SyncSender<Vec<u8>>>,
+    ahead: Arc<Mutex<pace::Ahead>>,
     threads: Vec<std::thread::JoinHandle<()>>,
 }
 
@@ -799,8 +809,12 @@ impl Ear {
         let output = child.stdout.take().unwrap();
         let helper = Helper(child);
         no_sigpipe(&input).context("starting the transcriber")?;
+        let ahead = Arc::new(Mutex::new(pace::Ahead::default()));
+        let sent = ahead.clone();
         let reader = std::thread::spawn(move || {
             for line in BufReader::new(output).lines().map_while(Result::ok) {
+                // Its times are those of what it was sent.
+                let line = sent.lock().unwrap().line(&line);
                 hear(&line);
             }
         });
@@ -808,7 +822,7 @@ impl Ear {
         // stops the capture. About ten seconds of sound.
         let (tx, rx) = sync_channel::<Vec<u8>>(512);
         let writer = std::thread::spawn(move || write(input, rx));
-        Ok(Ear { id, lang, helper: Some(helper), sound: Some(tx), threads: vec![writer, reader] })
+        Ok(Ear { id, lang, helper: Some(helper), sound: Some(tx), ahead, threads: vec![writer, reader] })
     }
 
     /// Why it stopped, if it did.
@@ -821,7 +835,11 @@ impl Ear {
         Ok(())
     }
 
-    fn send(&self, bytes: Vec<u8>) -> Result<()> {
+    fn send(&self, sound: &[f32]) -> Result<()> {
+        let bytes: Vec<u8> = self.ahead.lock().unwrap().pass(sound).iter().flat_map(|v| v.to_le_bytes()).collect();
+        if bytes.is_empty() {
+            return Ok(());
+        }
         match self.sound.as_ref().map(|s| s.try_send(bytes)) {
             Some(Err(TrySendError::Full(_))) => bail!("the transcriber doesn't keep up"),
             Some(Err(TrySendError::Disconnected(_))) => bail!("the transcriber stopped"),
@@ -933,7 +951,7 @@ fn change_language(ear: &mut Ear, next: &mut Option<Ear>, start: &dyn Fn(usize, 
         let from = log.lock().unwrap().hand_over(n.id, recent.secs());
         // The other one ends here.
         *ear = next.take().unwrap();
-        ear.send(recent.since(from).iter().flat_map(|v| v.to_le_bytes()).collect())?;
+        ear.send(&recent.since(from))?;
     } else {
         return Ok(());
     }
@@ -1035,20 +1053,21 @@ fn feed(source: Source, mic: Option<Option<String>>, ear: &mut Ear, start: &dyn 
         }
         match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(Sound::Samples(s)) => {
+                recent.add(&s);
                 let peak = s.iter().fold(0.0f32, |m, v| m.max(v.abs()));
-                if peak > 0.001 {
+                if peak > pace::FAINT {
                     let mut log = log.lock().unwrap();
                     log.heard_sound = true;
                     // Above a call's background noise.
-                    if peak > 0.01 {
-                        log.loud = Some(Instant::now());
+                    if peak > pace::TALK {
+                        let now = Instant::now();
+                        (log.loud, log.began) = (Some(now), now.checked_sub(Duration::from_secs_f64(recent.secs())));
                     }
                 }
                 if let Some(o) = own {
                     o.gate.plays(&s);
                 }
-                recent.add(&s);
-                ear.send(s.iter().flat_map(|v| v.to_le_bytes()).collect())?;
+                ear.send(&s)?;
             }
             Ok(Sound::Mine(s)) => {
                 if let Some(o) = own {

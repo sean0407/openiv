@@ -62,6 +62,8 @@
 
 use std::time::{Duration, Instant};
 
+use super::RATE;
+
 /// What time it is, and waiting. A test has its own.
 pub(super) trait Clock: Send + Sync {
     fn now(&self) -> Instant;
@@ -81,22 +83,90 @@ impl Clock for Real {
 }
 
 /// Between the sound and a transcriber: see above.
-// Not built yet: it passes everything on as it is, and nothing uses it.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Default)]
-pub(super) struct Ahead {}
+pub(super) struct Ahead {
+    /// Samples of the sound so far, and how many more were sent.
+    came: usize,
+    lead: usize,
+    /// For how long they have been quiet since they talked; None once that
+    /// had its silence.
+    quiet: Option<usize>,
+    /// Where the transcriber's time and the sound's part, in order.
+    turns: Vec<Turn>,
+}
 
-#[cfg_attr(not(test), allow(dead_code))]
+/// From sample `theirs` of what was sent on, it is sample `real` of the sound;
+/// the ones after it too, or they `go_on` from there.
+struct Turn {
+    theirs: usize,
+    real: usize,
+    go_on: bool,
+}
+
+/// A sample over this isn't silence, and one over that may be talk.
+pub(super) const FAINT: f32 = 0.001;
+pub(super) const TALK: f32 = 0.01;
+/// Quiet for this long: they may be done. Then the silence goes ahead, and
+/// the question goes out.
+pub(super) const SOON: Duration = Duration::from_millis(300);
+/// Samples of silence that go ahead.
+const LEAD: usize = RATE as usize;
+/// 20 ms, which are judged as a whole.
+const FRAME: usize = RATE as usize / 50;
+
 impl Ahead {
     /// What to send for the next piece of sound.
     pub fn pass(&mut self, sound: &[f32]) -> Vec<f32> {
-        sound.to_vec()
+        let mut out = Vec::with_capacity(sound.len());
+        for f in sound.chunks(FRAME) {
+            self.frame(f, &mut out);
+        }
+        out
+    }
+
+    fn frame(&mut self, f: &[f32], out: &mut Vec<f32>) {
+        let peak = f.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        // Silence that it has already.
+        let had = if peak > FAINT { 0 } else { self.lead.min(f.len()) };
+        if had > 0 {
+            let theirs = self.came + self.lead;
+            self.came += had;
+            self.lead -= had;
+            self.turns.pop_if(|t| t.theirs == theirs);
+            self.turns.push(Turn { theirs, real: self.came, go_on: true });
+        }
+        out.extend(&f[had..]);
+        self.came += f.len() - had;
+        self.quiet = if peak > TALK { Some(0) } else { self.quiet.map(|q| q + f.len()) };
+        if self.quiet.is_some_and(|q| q as f64 >= SOON.as_secs_f64() * RATE) {
+            self.quiet = None;
+            let (theirs, more) = (self.came + self.lead, LEAD - self.lead);
+            self.turns.push(Turn { theirs, real: self.came, go_on: false });
+            self.turns.push(Turn { theirs: theirs + more, real: self.came, go_on: true });
+            self.lead = LEAD;
+            out.resize(out.len() + more, 0.0);
+        }
     }
 
     /// Where in the sound the transcriber's second `at` is, where words begin
     /// or `end`: those that end where silence wasn't sent end before it.
-    pub fn real(&self, at: f64, _end: bool) -> f64 {
-        at
+    pub fn real(&self, at: f64, end: bool) -> f64 {
+        // It rounds.
+        let near = if end { at - 0.001 } else { at + 0.001 };
+        let Some(t) = self.turns.iter().rfind(|t| t.theirs as f64 / RATE <= near) else { return at };
+        let since = if t.go_on { at - t.theirs as f64 / RATE } else { 0.0 };
+        t.real as f64 / RATE + since
+    }
+
+    /// A line of the transcriber's, with the times of the sound.
+    pub fn line(&self, line: &str) -> String {
+        let Ok(mut e) = serde_json::from_str::<serde_json::Value>(line) else { return line.into() };
+        for k in ["start", "end"] {
+            if let Some(at) = e[k].as_f64() {
+                e[k] = self.real(at, k == "end").into();
+            }
+        }
+        e.to_string()
     }
 }
 
