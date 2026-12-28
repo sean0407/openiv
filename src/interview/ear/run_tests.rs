@@ -7,7 +7,7 @@
 //! own key and in one for the service, and runs in both.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -262,7 +262,9 @@ fn begin(desk: impl Desk + 'static, engine: Arc<dyn Engine>, source: Source, mic
     let (l, s, w) = (log.clone(), stop.clone(), woken.clone());
     let ready = matches!(source, Source::Practice(..)).then(|| {
         let on = r#"cp "${0%.sh}.wav" "$to"; echo "{\"type\":\"said\",\"n\":$n}""#;
-        let program = voice::tests::script("ear.sh", &[], on);
+        // Each has its own: another test may be running its.
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        let program = voice::tests::script(&format!("ear{}.sh", COUNT.fetch_add(1, SeqCst)), &[], on);
         // A second of quiet, and a second of a question.
         write_wav(&program.with_extension("wav"), &sound(&[(0.0, 1000), (0.3, 1000)]).concat());
         let patience = Duration::from_secs(20);
@@ -416,6 +418,380 @@ fn the_model_is_loaded_once_and_let_go() {
     assert!(!going.over());
     assert_eq!(going.stop(), Ok(()));
     until("it is let go", || made.see(|m| m.dropped == m.opened.len()));
+}
+
+/// Each that is opened is one of its own. The first `good` are ready at once, and
+/// what comes after them does as `then` says.
+struct Nth {
+    good: usize,
+    then: Bad,
+    opened: Arc<Mutex<usize>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Bad {
+    Never,
+    Refuses,
+    Fails,
+}
+
+struct One(Option<Heard>);
+
+impl Engine for Nth {
+    fn open(&self, _: interview_audio::Lang) -> Result<Box<dyn Hearing>> {
+        let n = {
+            let mut opened = self.opened.lock().unwrap();
+            *opened += 1;
+            *opened
+        };
+        Ok(Box::new(One(match self.then {
+            _ if n <= self.good => Some(Heard::Ready),
+            Bad::Never => None,
+            Bad::Refuses => bail!("no room"),
+            Bad::Fails => Some(Heard::Failed(Why::Failed("no room".into()))),
+        })))
+    }
+
+    fn load_timeout(&self) -> Duration {
+        Duration::from_millis(500)
+    }
+}
+
+impl Hearing for One {
+    fn push(&mut self, _: &[f32]) -> Result<()> {
+        Ok(())
+    }
+
+    fn poll(&mut self) -> Vec<Heard> {
+        self.0.take().into_iter().collect()
+    }
+
+    fn finish(self: Box<Self>) -> Vec<Heard> {
+        vec![]
+    }
+}
+
+/// A session of two sides opens the engine for both. This writes down how many
+/// were opened before that, and whether each side's was ready at once.
+struct Opens(Stage, Arc<Mutex<usize>>, Arc<Mutex<(usize, Vec<bool>)>>);
+
+impl Desk for Opens {
+    fn access(&self, device: Device) -> Access {
+        self.0.access(device)
+    }
+
+    fn ask(&self, device: Device) {
+        self.0.ask(device);
+    }
+
+    fn begin(&self, input: Input, lang: interview_audio::Lang, engine: Arc<dyn Engine>) -> Result<Box<dyn Talk>> {
+        let before = *self.1.lock().unwrap();
+        let both = [engine.open(lang), engine.open(lang)];
+        *self.2.lock().unwrap() = (before, both.into_iter().map(|h| h.is_ok_and(|mut h| h.poll() == [Heard::Ready])).collect());
+        self.0.begin(input, lang, engine)
+    }
+}
+
+/// `open` doesn't tell which side it is for, and the microphone's may be the
+/// first: so both have to be there before.
+#[test]
+fn their_side_never_waits_for_the_model() {
+    let (stage, sides, opened) = (Stage::default(), Arc::<Mutex<(usize, Vec<bool>)>>::default(), Arc::<Mutex<usize>>::default());
+    let engine = Arc::new(Nth { good: 2, then: Bad::Never, opened: opened.clone() });
+    let going = begin(Opens(stage.clone(), opened.clone(), sides.clone()), engine, Source::System, Some(None));
+    going.listens();
+    assert_eq!(*sides.lock().unwrap(), (2, vec![true, true]), "one of them is still to be loaded, and that may be theirs");
+    assert_eq!((stage.began(), *opened.lock().unwrap()), (vec!["computer, Default".into()], 2));
+    assert_eq!(going.see(|l| l.mine.problem.clone()), None);
+    assert_eq!(going.stop(), Ok(()));
+
+    // Nobody else needs one.
+    let (stage, opened) = (Stage::default(), Arc::<Mutex<usize>>::default());
+    let going = begin(stage.clone(), Arc::new(Nth { good: 1, then: Bad::Never, opened: opened.clone() }), Source::System, None);
+    going.listens();
+    assert_eq!(*opened.lock().unwrap(), 1);
+    assert_eq!(going.stop(), Ok(()));
+}
+
+/// If there is only one, it is theirs: without them there is no interview.
+#[test]
+fn a_model_that_fails_is_the_microphones() {
+    for (then, why) in [(Bad::Refuses, "no room"), (Bad::Fails, "no room"), (Bad::Never, "the transcriber took too long to load")] {
+        let stage = Stage::default();
+        let going = begin(stage.clone(), Arc::new(Nth { good: 1, then, opened: Arc::default() }), Source::System, Some(None));
+        going.listens();
+        assert_eq!(stage.began(), ["computer, Off"], "{then:?}: it may be their side that fails");
+        assert_eq!(going.see(|l| l.mine.problem.clone()).as_deref(), Some(why), "{then:?}");
+        stage.say(settled(THEM, "請說", 0.1, 0.5));
+        until("their words", || going.see(|l| l.lines.len() == 1));
+        assert_eq!(going.stop(), Ok(()));
+    }
+    // And with none it ends.
+    let stage = Stage::default();
+    let end = begin(stage.clone(), Arc::new(Nth { good: 0, then: Bad::Refuses, opened: Arc::default() }), Source::System, Some(None)).end();
+    assert!(end.as_ref().is_err_and(|e| e.contains("no room")), "{end:?}");
+    assert!(stage.began().is_empty());
+}
+
+/// Engines whose strings a test holds, each its own: the first that is opened is 0.
+#[derive(Clone, Default)]
+struct Hands(Arc<Mutex<Held>>);
+
+#[derive(Default)]
+struct Held {
+    opened: usize,
+    says: Vec<VecDeque<Heard>>,
+    patience: Duration,
+}
+
+struct Hand(Hands, usize);
+
+impl Hands {
+    fn new(patience: Duration) -> Hands {
+        let hands = Hands::default();
+        hands.0.lock().unwrap().patience = patience;
+        hands
+    }
+
+    /// Also before it is opened.
+    fn say(&self, which: usize, h: Heard) {
+        let mut held = self.0.lock().unwrap();
+        if held.says.len() <= which {
+            held.says.resize_with(which + 1, VecDeque::new);
+        }
+        held.says[which].push_back(h);
+    }
+
+    fn opened(&self) -> usize {
+        self.0.lock().unwrap().opened
+    }
+
+    /// That was heard, and whoever waits for it had time to see it.
+    fn seen(&self, which: usize) {
+        until("it is heard", || self.0.lock().unwrap().says[which].is_empty());
+        std::thread::sleep(Duration::from_millis(60));
+    }
+}
+
+impl Engine for Hands {
+    fn open(&self, _: interview_audio::Lang) -> Result<Box<dyn Hearing>> {
+        let mut held = self.0.lock().unwrap();
+        held.opened += 1;
+        Ok(Box::new(Hand(self.clone(), held.opened - 1)))
+    }
+
+    fn load_timeout(&self) -> Duration {
+        self.0.lock().unwrap().patience
+    }
+}
+
+impl Hearing for Hand {
+    fn push(&mut self, _: &[f32]) -> Result<()> {
+        Ok(())
+    }
+
+    fn poll(&mut self) -> Vec<Heard> {
+        self.0.0.lock().unwrap().says.get_mut(self.1).and_then(|s| s.pop_front()).into_iter().collect()
+    }
+
+    fn finish(self: Box<Self>) -> Vec<Heard> {
+        vec![]
+    }
+}
+
+fn fails(why: &str) -> Heard {
+    Heard::Failed(Why::Failed(why.into()))
+}
+
+/// Opens the engine for each side, and writes down what they say in a moment.
+/// `ends`: this one ends just before that.
+struct Sides {
+    stage: Stage,
+    hands: Hands,
+    ends: Option<usize>,
+    said: Arc<Mutex<Vec<Vec<Heard>>>>,
+}
+
+impl Sides {
+    fn new(hands: &Hands, ends: Option<usize>) -> Sides {
+        Sides { stage: Stage::default(), hands: hands.clone(), ends, said: Arc::default() }
+    }
+}
+
+impl Desk for Sides {
+    fn access(&self, device: Device) -> Access {
+        self.stage.access(device)
+    }
+
+    fn ask(&self, device: Device) {
+        self.stage.ask(device);
+    }
+
+    fn begin(&self, input: Input, lang: interview_audio::Lang, engine: Arc<dyn Engine>) -> Result<Box<dyn Talk>> {
+        if let Some(which) = self.ends {
+            self.hands.say(which, fails("gone"));
+        }
+        let many = if listens(&input).ends_with("Off") { 1 } else { 2 };
+        let mut all: Vec<_> = (0..many).map(|_| (engine.open(lang).unwrap(), vec![])).collect();
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_millis(100) || all.iter().any(|a| a.1.is_empty()) && t.elapsed() < Duration::from_secs(5) {
+            all.iter_mut().for_each(|(h, said)| said.extend(h.poll()));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        *self.said.lock().unwrap() = all.into_iter().map(|a| a.1).collect();
+        self.stage.begin(input, lang, engine)
+    }
+}
+
+/// Why it failed is known: nobody waits for ever for the other.
+#[test]
+fn one_that_fails_is_told_though_the_other_says_nothing() {
+    for before in [vec![], vec![Heard::Downloading]] {
+        let (stage, hands) = (Stage::default(), Hands::new(Duration::from_millis(500)));
+        before.into_iter().for_each(|h| hands.say(1, h));
+        hands.say(0, fails("no room"));
+        let end = begin(stage.clone(), Arc::new(hands.clone()), Source::System, Some(None)).end();
+        assert_eq!(end, Err("no room".into()));
+        assert!(stage.began().is_empty());
+        assert_eq!(hands.opened(), 2, "no other was ready");
+    }
+}
+
+/// The first time on a Mac: both fetch the model, and macOS refuses one of them.
+/// It takes longer than `load_timeout`, and each `Downloading` is a sign of life.
+#[test]
+fn one_that_was_refused_while_the_other_fetched_the_model_is_tried_again() {
+    let hands = Hands::new(Duration::from_secs(2));
+    let desk = Sides::new(&hands, None);
+    let (stage, said) = (desk.stage.clone(), desk.said.clone());
+    hands.say(0, Heard::Failed(Why::NoModel));
+    hands.say(2, Heard::Ready);
+    let going = begin(desk, Arc::new(hands.clone()), Source::System, Some(None));
+    let t = Instant::now();
+    while t.elapsed() < Duration::from_millis(2500) {
+        hands.say(1, Heard::Downloading);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!going.over(), "it is still being fetched");
+    assert_eq!((hands.opened(), stage.began().len()), (2, 0), "not before the other is ready");
+    hands.say(1, Heard::Ready);
+    going.listens();
+    assert_eq!((stage.began(), hands.opened()), (vec!["computer, Default".into()], 3));
+    assert_eq!(*said.lock().unwrap(), [[Heard::Ready], [Heard::Ready]]);
+    assert_eq!(going.see(|l| l.mine.problem.clone()), None);
+    assert_eq!(going.stop(), Ok(()));
+}
+
+/// The same, but it only waits, and says nothing of it.
+#[test]
+fn one_that_was_silent_while_the_other_fetched_the_model_is_tried_again() {
+    let (stage, hands) = (Stage::default(), Hands::new(Duration::from_secs(1)));
+    hands.say(0, Heard::Downloading);
+    hands.say(2, Heard::Ready);
+    let going = begin(stage.clone(), Arc::new(hands.clone()), Source::System, Some(None));
+    until("both are opened", || hands.opened() == 2);
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(!going.over() && stage.began().is_empty(), "neither is ready, and neither failed");
+    hands.say(0, Heard::Ready);
+    going.listens();
+    assert_eq!((stage.began(), hands.opened()), (vec!["computer, Default".into()], 3));
+    assert_eq!(going.stop(), Ok(()));
+}
+
+/// Only once; and then it is known why.
+#[test]
+fn one_that_fails_twice_is_the_microphones() {
+    for (again, why) in [(Some("still no room"), "still no room"), (None, "no room")] {
+        let (stage, hands) = (Stage::default(), Hands::new(Duration::from_secs(1)));
+        hands.say(0, fails("no room"));
+        hands.say(1, Heard::Ready);
+        again.into_iter().for_each(|w| hands.say(2, fails(w)));
+        hands.say(3, Heard::Ready);
+        let going = begin(stage.clone(), Arc::new(hands.clone()), Source::System, Some(None));
+        going.listens();
+        assert_eq!((stage.began(), hands.opened()), (vec!["computer, Off".into()], 3));
+        assert_eq!(going.see(|l| l.mine.problem.clone()).as_deref(), Some(why));
+        assert_eq!(going.stop(), Ok(()));
+    }
+}
+
+/// The interview waits no longer for the second try than it would have for the
+/// first; and the person can stop it.
+#[test]
+fn the_second_try_has_only_the_time_that_is_left() {
+    let (stage, hands) = (Stage::default(), Hands::new(Duration::from_secs(4)));
+    hands.say(0, Heard::Ready);
+    let going = begin(stage.clone(), Arc::new(hands.clone()), Source::System, Some(None));
+    hands.seen(0);
+    let t = Instant::now();
+    std::thread::sleep(Duration::from_millis(2800));
+    hands.say(1, fails("no room"));
+    until("it is tried again", || hands.opened() == 3 || !stage.began().is_empty());
+    assert_eq!(hands.opened(), 3, "it wasn't tried again");
+    going.listens();
+    assert!(t.elapsed() < Duration::from_secs(6), "{:?}", t.elapsed());
+    assert_eq!(stage.began(), ["computer, Off"]);
+    assert_eq!(going.stop(), Ok(()));
+
+    let (stage, hands) = (Stage::default(), Hands::new(Duration::from_secs(30)));
+    hands.say(0, Heard::Ready);
+    hands.say(1, fails("no room"));
+    let going = begin(stage.clone(), Arc::new(hands.clone()), Source::System, Some(None));
+    until("it is tried again", || hands.opened() == 3);
+    let t = Instant::now();
+    assert_eq!(going.stop(), Ok(()));
+    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+    assert!(stage.began().is_empty());
+}
+
+/// It was ready, and ended while the other was waited for: nobody gets that one.
+#[test]
+fn one_that_ended_after_it_was_ready_is_nobodys() {
+    // What another in its place says, and what it then listens to.
+    for (again, is) in [(Heard::Ready, "computer, Default"), (fails("gone, too"), "computer, Off")] {
+        let hands = Hands::new(Duration::from_secs(10));
+        let desk = Sides::new(&hands, None);
+        let (stage, said) = (desk.stage.clone(), desk.said.clone());
+        hands.say(0, Heard::Ready);
+        hands.say(2, again);
+        let going = begin(desk, Arc::new(hands.clone()), Source::System, Some(None));
+        hands.seen(0);
+        hands.say(0, fails("gone"));
+        hands.seen(0);
+        assert!(!going.over() && stage.began().is_empty(), "the other is still on its way");
+        hands.say(1, Heard::Ready);
+        going.listens();
+        assert_eq!((stage.began(), hands.opened()), (vec![is.to_string()], 3));
+        assert!(said.lock().unwrap().iter().all(|s| *s == [Heard::Ready]), "{said:?}");
+        assert_eq!(going.see(|l| l.mine.problem.clone()).as_deref(), is.ends_with("Off").then_some("gone, too"));
+        assert_eq!(going.stop(), Ok(()));
+    }
+    // The other fails, too: there is none.
+    let (stage, hands) = (Stage::default(), Hands::new(Duration::from_secs(10)));
+    hands.say(0, Heard::Ready);
+    let going = begin(stage.clone(), Arc::new(hands.clone()), Source::System, Some(None));
+    hands.seen(0);
+    hands.say(0, fails("gone"));
+    hands.seen(0);
+    hands.say(1, fails("gone"));
+    assert_eq!(going.end(), Err("gone".into()));
+    assert!(stage.began().is_empty());
+}
+
+/// Or just before the session opens it.
+#[test]
+fn one_that_ended_isnt_handed_out() {
+    for mic in [false, true] {
+        let hands = Hands::new(Duration::from_secs(10));
+        // One more than there are sides, in its place.
+        (0..2 + mic as usize).for_each(|i| hands.say(i, Heard::Ready));
+        let desk = Sides::new(&hands, Some(0));
+        let said = desk.said.clone();
+        let going = begin(desk, Arc::new(hands.clone()), Source::System, mic.then_some(None));
+        going.listens();
+        assert_eq!(*said.lock().unwrap(), vec![[Heard::Ready]; 1 + mic as usize], "a side got one that had ended");
+        assert_eq!(going.stop(), Ok(()));
+    }
 }
 
 // ---- when a question is over
@@ -612,6 +988,38 @@ fn without_permission_for_their_sound_macos_asks_and_it_says_why() {
     let end = begin(stage.clone(), model().engine(), Source::System, None).end();
     assert_eq!(end, Err("the devices take too long to open".into()));
     assert!(stage.see(|p| p.asked.is_empty()));
+}
+
+/// The shared part's error is text; a person reads the same as when it is lost
+/// later. Theirs is the first.
+#[test]
+fn why_it_cant_begin_is_said_as_when_it_is_lost() {
+    let quoted = Why::Failed("\"Display 1\", gone:\n無法擷取".into());
+    let slow = Why::Failed("macOS doesn't answer".into());
+    for why in [Why::NoDevice, Why::NoPermission, slow, quoted] {
+        for (mic, others) in [(false, vec![]), (true, vec![Why::NoPermission]), (true, vec![Why::Failed("the microphone doesn't start".into())])] {
+            let stage = Stage::default();
+            let all: Vec<String> = [&why].into_iter().chain(&others).map(|w| format!("{w:?}")).collect();
+            stage.see(|p| p.fails = Some(format!("nothing to listen to: {}", all.join(", "))));
+            let end = begin(stage.clone(), model().engine(), Source::System, mic.then_some(None)).end();
+            assert_eq!(end, Err(words(Who::Them, &why, Lang::Chinese)), "{all:?}");
+
+            let (stage, going) = staged(mic);
+            stage.say(Event::Lost { speaker: THEM, why: why.clone() });
+            assert_eq!(going.end(), end, "two texts for the same");
+        }
+    }
+}
+
+#[test]
+fn why_their_sound_cant_be_had_is_there_in_both_languages() {
+    let slow = ["macOS doesn't answer", "the devices take too long to open"].map(|s| Why::Failed(s.into()));
+    for why in [Why::NoDevice].into_iter().chain(slow) {
+        let key = words(Who::Them, &why, Lang::Chinese);
+        assert_eq!(crate::i18n::translate(false, &key), key);
+        let zh = crate::i18n::translate(true, &key);
+        assert!(zh.chars().any(|c| ('一'..='龥').contains(&c)), "not in Chinese: {key}");
+    }
 }
 
 /// `i18n` has all that a person may get to read of this.
@@ -829,7 +1237,329 @@ fn the_question_before_the_change_is_heard_again() {
     assert_eq!(going.stop(), Ok(()));
 }
 
+// ---- the last seconds, heard again
+
+const EN: interview_audio::Lang = interview_audio::Lang::EnUs;
+const ZH: interview_audio::Lang = interview_audio::Lang::ZhTw;
+
+/// They have said `old`, the language changes, and the shared part has `new` of
+/// the same seconds. The lines after that.
+fn changed(old: &[Event], new: &[Event]) -> Vec<(Who, String)> {
+    let (stage, going) = staged(true);
+    old.iter().for_each(|e| stage.say(e.clone()));
+    going.see(|l| l.want = Lang::English);
+    until("it is told", || stage.see(|p| p.changes == [EN]));
+    for speaker in [THEM, ME] {
+        stage.say(Event::Lang { speaker, lang: EN, from: 0.0 });
+    }
+    new.iter().for_each(|e| stage.say(e.clone()));
+    // What comes after it has been seen, too.
+    stage.say(settled(THEM, "the end", 90.0, 91.0));
+    until("all of it", || going.see(|l| l.lines.last().is_some_and(|l| l.text == "the end")));
+    let mut all = going.see(|l| lines(l));
+    all.pop();
+    assert_eq!(going.stop(), Ok(()));
+    all
+}
+
+/// Today only the last line is heard again; the shared part hears 10 seconds.
+#[test]
+fn only_the_last_line_of_theirs_is_there_in_both_languages() {
+    let a = settled(THEM, "請自我介紹", 1.0, 3.0);
+    let b = settled(THEM, "hao du yu", 3.2, 6.0);
+    let (old_a, old_b) = (line(Who::Them, "請自我介紹"), line(Who::Them, "hao du yu"));
+    let both = [a.clone(), b.clone()];
+    // What the new one makes of it, and which of that counts.
+    type Said<'a> = (&'a str, f64, f64, bool);
+    let cases: [(&str, &[Said]); 6] = [
+        ("the same sentences", &[("Introduce yourself", 1.0, 3.0, false), ("How do you do it?", 3.2, 6.0, true)]),
+        ("they end elsewhere", &[("Introduce yourself", 0.9, 3.4, false), ("How do you do it?", 3.4, 6.1, true)]),
+        ("all of it is one", &[("Introduce yourself, how do you do it?", 1.0, 6.0, true)]),
+        ("one goes on into the last", &[("Introduce yourself, how", 1.0, 4.2, true), ("do you do it?", 4.3, 6.0, true)]),
+        ("a word right before it", &[("Introduce yourself", 1.0, 2.8, false), ("So", 2.95, 3.15, true), ("How do you do it?", 3.2, 6.0, true)]),
+        ("more sentences", &[("Introduce", 1.0, 1.8, false), ("yourself", 1.9, 2.9, false), ("How do you", 3.2, 4.0, true), ("do it?", 4.1, 6.0, true)]),
+    ];
+    for (what, said) in cases {
+        let new: Vec<Event> = said.iter().map(|s| settled(THEM, s.0, s.1, s.2)).collect();
+        let mut all = vec![old_a.clone(), old_b.clone()];
+        all.extend(said.iter().filter(|s| s.3).map(|s| line(Who::Them, s.0)));
+        assert_eq!(changed(&both, &new), all, "{what}");
+        // It is the same if the last one wasn't settled yet.
+        let open = [a.clone(), partial(THEM, "hao du yu", 3.2, 6.0)];
+        assert_eq!(changed(&open, &new), all, "{what}, while it is said");
+    }
+}
+
+/// Nothing that was said is missing.
+#[test]
+fn what_no_line_of_theirs_has_is_heard_whenever_it_was() {
+    let new = |text: &str, start, end| settled(THEM, text, start, end);
+    // The old language wrote nothing at all.
+    let all = changed(&[], &[new("Hello", 0.2, 0.9), new("How are you?", 1.0, 2.0)]);
+    assert_eq!(all, [line(Who::Them, "Hello"), line(Who::Them, "How are you?")]);
+    // Only the person did, later than that.
+    let all = changed(&[settled(ME, "我做過三年門市", 5.0, 8.0)], &[new("How are you?", 1.0, 2.0)]);
+    assert!(all.contains(&line(Who::Them, "How are you?")), "{all:?}");
+    // It wrote something long ago, and nothing since.
+    let all = changed(&[new("請自我介紹", 1.0, 3.0)], &[new("Go on", 31.0, 32.0), new("How do you do it?", 33.0, 35.0)]);
+    assert_eq!(all, [line(Who::Them, "請自我介紹"), line(Who::Them, "Go on"), line(Who::Them, "How do you do it?")]);
+}
+
+/// Unsettled words: they are left out until they go on into the last line.
+#[test]
+fn unsettled_words_from_before_the_last_line_arent_shown() {
+    let (stage, going) = staged(false);
+    stage.say(settled(THEM, "請自我介紹", 1.0, 3.0));
+    stage.say(settled(THEM, "hao du yu", 3.2, 6.0));
+    until("both", || going.see(|l| l.lines.len() == 2));
+    going.see(|l| l.want = Lang::English);
+    stage.say(Event::Lang { speaker: THEM, lang: EN, from: 0.0 });
+    until("it has changed", || going.see(|l| l.lang == Lang::English));
+    let woken = || *going.woken.lock().unwrap();
+    let seen = |e: Event| {
+        let before = woken();
+        stage.say(e);
+        until("it is seen", || woken() > before);
+        going.see(|l| (l.partial.clone(), l.foreign, l.lines.len()))
+    };
+    assert_eq!(seen(partial(THEM, "Introduce", 1.0, 2.0)), ("".into(), true, 2), "that is there already");
+    assert_eq!(seen(partial(THEM, "Introduce yourself, how do", 1.0, 4.6)), ("Introduce yourself, how do".into(), false, 2));
+    // It thinks better of it.
+    assert_eq!(seen(settled(THEM, "Introduce yourself", 1.0, 3.0)).0, "", "what it took back is still shown");
+    assert_eq!(seen(partial(THEM, "How do you", 3.2, 5.0)), ("How do you".into(), false, 2));
+    assert_eq!(going.stop(), Ok(()));
+    assert!(stage.see(|p| p.stopped == 1));
+}
+
+/// Changed again before the new one wrote anything: the last line is still the
+/// same, and nothing before it is there a third time.
+#[test]
+fn after_two_quick_changes_the_last_line_is_still_heard_again() {
+    for wrote in [false, true] {
+        let (stage, going) = staged(false);
+        stage.say(settled(THEM, "請自我介紹", 1.0, 3.0));
+        stage.say(settled(THEM, "你怎麼排班？", 3.2, 6.0));
+        until("both", || going.see(|l| l.lines.len() == 2));
+        for (lang, to) in [(Lang::English, EN), (Lang::Chinese, ZH)] {
+            going.see(|l| l.want = lang);
+            until("it is told", || stage.see(|p| p.changes.last() == Some(&to)));
+            stage.say(Event::Lang { speaker: THEM, lang: to, from: 0.0 });
+            if wrote && to == EN {
+                stage.say(settled(THEM, "Introduce yourself", 1.0, 3.0));
+            }
+            until("it has changed", || going.see(|l| l.lang == lang));
+        }
+        stage.say(settled(THEM, "自我介紹", 1.0, 3.0));
+        stage.say(settled(THEM, "你怎麼排班", 3.2, 6.0));
+        stage.say(settled(THEM, "請說", 7.0, 8.0));
+        until("the end", || going.see(|l| l.lines.last().is_some_and(|l| l.text == "請說")));
+        let all = ["請自我介紹", "你怎麼排班？", "你怎麼排班", "請說"].map(|t| line(Who::Them, t));
+        assert_eq!(going.see(|l| lines(l)), all, "{wrote}");
+        assert_eq!(going.stop(), Ok(()));
+    }
+}
+
+/// Each change goes by the last line there is by then, in whichever language.
+#[test]
+fn a_change_back_later_goes_by_the_new_last_line() {
+    let (stage, going) = staged(false);
+    stage.say(settled(THEM, "hao du yu", 1.0, 3.0));
+    until("the first", || going.see(|l| l.lines.len() == 1));
+    let changes: [(Lang, interview_audio::Lang, [(&str, f64, f64); 2]); 2] = [
+        (Lang::English, EN, [("How do you do it?", 1.0, 3.0), ("ni ne", 5.0, 6.0)]),
+        (Lang::Chinese, ZH, [("好讀語", 1.0, 3.0), ("你呢？", 5.0, 6.0)]),
+    ];
+    for (lang, to, said) in changes {
+        going.see(|l| l.want = lang);
+        until("it is told", || stage.see(|p| p.changes.last() == Some(&to)));
+        stage.say(Event::Lang { speaker: THEM, lang: to, from: 0.0 });
+        said.map(|(text, start, end)| settled(THEM, text, start, end)).into_iter().for_each(|e| stage.say(e));
+        until("the last", || going.see(|l| l.lines.last().is_some_and(|l| l.text == said[1].0)));
+    }
+    assert_eq!(going.see(|l| lines(l)), ["hao du yu", "How do you do it?", "ni ne", "你呢？"].map(|t| line(Who::Them, t)));
+    assert_eq!(going.stop(), Ok(()));
+}
+
+/// The person's: none twice, and none missing.
+#[test]
+fn what_the_person_said_is_there_once() {
+    let old = [settled(ME, "我做過三年門市", 1.0, 6.0), partial(ME, "zhe ge", 6.2, 8.0)];
+    let first = line(Who::Me, "我做過三年門市");
+    let me = |text: &str, start, end| settled(ME, text, start, end);
+    assert_eq!(changed(&old, &[me("I did three years", 1.0, 5.9), me("and a schedule", 6.2, 8.0)]), [first.clone(), line(Who::Me, "and a schedule")]);
+    assert_eq!(changed(&old, &[me("I did three years", 0.9, 6.3), me("Yes", 6.35, 6.45)]), [first.clone(), line(Who::Me, "Yes")]);
+    // The unsettled words were taken off the screen: nobody else has them.
+    let all = "I did three years and a schedule";
+    assert_eq!(changed(&old, &[me(all, 1.0, 8.0)]), [first, line(Who::Me, all)]);
+}
+
+/// Sentences told apart by how loud they are, as `sound` makes them: this writes
+/// each down as it hears it, `Final` once 0.2 s without it have gone by. One may
+/// be of several, and then goes on until the last. For Chinese, and for English.
+struct Reads(Vec<Sentence>, Vec<Sentence>);
+
+type Sentence = (Vec<f32>, &'static str);
+
+struct Reading {
+    all: Vec<Known>,
+    got: usize,
+    says: Vec<Heard>,
+}
+
+struct Known {
+    louds: Vec<f32>,
+    text: &'static str,
+    /// From when to when it was heard, in samples, and whether its last part was.
+    heard: Option<(usize, usize)>,
+    last: bool,
+    settled: bool,
+}
+
+impl Engine for Reads {
+    fn open(&self, lang: interview_audio::Lang) -> Result<Box<dyn Hearing>> {
+        let all = if lang == ZH { &self.0 } else { &self.1 };
+        let all = all.iter().map(|(louds, text)| Known { louds: louds.clone(), text, heard: None, last: false, settled: false }).collect();
+        Ok(Box::new(Reading { all, got: 0, says: vec![Heard::Ready] }))
+    }
+}
+
+impl Hearing for Reading {
+    fn push(&mut self, samples: &[f32]) -> Result<()> {
+        // In small steps, however much comes at once.
+        for s in samples.chunks(960) {
+            let (from, loud) = (self.got, s.iter().fold(0.0f32, |m, v| m.max(v.abs())));
+            self.got += s.len();
+            for k in self.all.iter_mut().filter(|k| !k.settled) {
+                if let Some(i) = k.louds.iter().position(|l| (l * 0.89..l * 1.01).contains(&loud)) {
+                    let start = k.heard.map_or(from, |h| h.0);
+                    (k.heard, k.last) = (Some((start, self.got)), i + 1 == k.louds.len());
+                    self.says.push(Heard::Partial(k.text.into(), span(secs(start), secs(self.got))));
+                } else if let Some((start, end)) = k.heard
+                    && k.last
+                    && self.got - end > 9600
+                {
+                    k.settled = true;
+                    self.says.push(Heard::Final(k.text.into(), span(secs(start), secs(end))));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn poll(&mut self) -> Vec<Heard> {
+        std::mem::take(&mut self.says)
+    }
+
+    fn finish(mut self: Box<Self>) -> Vec<Heard> {
+        self.poll()
+    }
+}
+
+/// The real session, which really hears all of it again: there and back.
+#[test]
+fn with_a_real_session_only_the_last_line_comes_again() {
+    let folder = Folder::new();
+    let wav = folder.0.join("a.wav");
+    write_wav(&wav, &sound(&[(0.0, 200), (0.1, 700), (0.0, 400), (0.2, 700), (0.0, 400), (0.4, 1000), (0.0, 14000)]).concat());
+    let all = |texts: [&'static str; 3]| vec![(vec![0.1], texts[0]), (vec![0.2], texts[1]), (vec![0.4], texts[2])];
+    let engine = Arc::new(Reads(all(["請自我介紹", "好", "你怎麼排班？"]), all(["Introduce yourself", "Good", "How do you plan?"])));
+    let going = begin(Muted(Stage::default()), engine, Source::File(wav), None);
+    until("all three", || going.see(|l| l.lines.len() == 3));
+    let mut now: Vec<_> = ["請自我介紹", "好", "你怎麼排班？"].map(|t| line(Who::Them, t)).to_vec();
+    for (lang, last) in [(Lang::English, "How do you plan?"), (Lang::Chinese, "你怎麼排班？")] {
+        going.see(|l| l.want = lang);
+        until("it has changed", || going.see(|l| l.lang == lang));
+        // It is the last that the new one writes.
+        until("the last line", || going.see(|l| l.lines.last().is_some_and(|l| l.text == last) && l.lines.len() > now.len()));
+        now.push(line(Who::Them, last));
+        assert_eq!(going.see(|l| lines(l)), now, "to {lang:?}");
+    }
+    // What Claude and the saved text get is made of these.
+    assert_eq!(going.see(|l| (l.text().matches("請自我介紹").count(), l.past("".into(), 0).lines.len())), (1, 5));
+    assert_eq!(going.stop(), Ok(()));
+}
+
+/// The same, while they are still in the middle of the question.
+#[test]
+fn with_a_real_session_a_question_under_way_comes_whole() {
+    let folder = Folder::new();
+    let wav = folder.0.join("a.wav");
+    write_wav(&wav, &sound(&[(0.0, 200), (0.1, 700), (0.0, 500), (0.4, 4000), (0.0, 14000)]).concat());
+    let engine = Arc::new(Reads(vec![(vec![0.1], "請自我介紹"), (vec![0.4], "hao du yu")], vec![(vec![0.1], "Introduce yourself"), (vec![0.4], "How do you do it?")]));
+    let going = begin(Muted(Stage::default()), engine, Source::File(wav), None);
+    until("the question begins", || going.see(|l| l.partial == "hao du yu"));
+    going.see(|l| l.want = Lang::English);
+    until("all of it", || going.see(|l| l.lines.last().is_some_and(|l| l.text == "How do you do it?")));
+    assert_eq!(going.see(|l| lines(l)), ["請自我介紹", "hao du yu", "How do you do it?"].map(|t| line(Who::Them, t)));
+    let l = going.see(|l| l.lines[2].clone());
+    assert!((l.start - 1.4).abs() < 0.1 && (l.end - 5.4).abs() < 0.1, "{l:?}");
+    assert_eq!(going.stop(), Ok(()));
+}
+
+/// The person is in the middle of an answer, and the new language makes one
+/// sentence of what the old one had settled and what it hadn't.
+#[test]
+fn with_a_real_session_no_word_of_the_persons_is_lost() {
+    let folder = Folder::new();
+    let (them, me) = (folder.0.join("a.wav"), folder.0.join("b.wav"));
+    write_wav(&them, &sound(&[(0.0, 20000)]).concat());
+    write_wav(&me, &sound(&[(0.0, 200), (0.2, 3000), (0.0, 400), (0.4, 2000), (0.0, 14000)]).concat());
+    let engine = Arc::new(Reads(vec![(vec![0.2], "我做過三年門市"), (vec![0.4], "zhe ge")], vec![(vec![0.2, 0.4], "I did three years and a schedule")]));
+    let going = begin(Muted(Stage::default()), engine, Source::Both(them, me), Some(None));
+    until("the rest begins", || going.see(|l| l.mine.partial == "zhe ge"));
+    going.see(|l| l.want = Lang::English);
+    // On a machine that is very slow the old one has settled it meanwhile.
+    let t = Instant::now();
+    let there = |l: &Log| l.lines.iter().any(|l| l.text == "zhe ge" || l.text == "I did three years and a schedule");
+    until("the rest of the answer", || {
+        assert!(t.elapsed() < Duration::from_secs(15), "nobody has it: {:?}", going.see(|l| lines(l)));
+        going.see(|l| there(l))
+    });
+    assert_eq!(going.see(|l| l.lines[0].text.clone()), "我做過三年門市");
+    assert_eq!(going.stop(), Ok(()));
+}
+
 // ---- the end
+
+/// The new language takes over just then: its `Lang` is among the last events, and
+/// means what it always does.
+#[test]
+fn a_change_among_the_last_words_counts() {
+    let (stage, going) = staged(true);
+    stage.say(settled(THEM, "請自我介紹", 1.0, 2.0));
+    stage.say(settled(ME, "我做過三年門市", 2.5, 5.0));
+    stage.say(partial(THEM, "hao du yu", 6.0, 7.0));
+    until("their words", || going.see(|l| l.partial == "hao du yu"));
+    going.see(|l| l.want = Lang::English);
+    until("it is told", || stage.see(|p| p.changes == [EN]));
+    stage.see(|p| {
+        p.last = [THEM, ME].map(|speaker| Event::Lang { speaker, lang: EN, from: 0.5 }).to_vec();
+        p.last.extend([
+            settled(THEM, "Introduce yourself", 1.0, 2.0),
+            settled(ME, "I did three years", 2.5, 5.0),
+            settled(THEM, "How do you do it?", 6.0, 8.0),
+            settled(ME, "First, a plan", 9.0, 10.0),
+        ]);
+    });
+    let log = going.log.clone();
+    assert_eq!(going.stop(), Ok(()));
+    let log = log.lock().unwrap();
+    let all = [line(Who::Them, "請自我介紹"), line(Who::Me, "我做過三年門市"), line(Who::Them, "hao du yu"), line(Who::Them, "How do you do it?"), line(Who::Me, "First, a plan")];
+    assert_eq!((lines(&log), &log.phase, log.lang), (all.to_vec(), &Phase::Stopping, Lang::English));
+}
+
+/// One that fails just then is no reason to show, and changes nothing.
+#[test]
+fn a_language_that_fails_at_the_end_is_nobodys_business() {
+    let (stage, going) = staged(true);
+    going.see(|l| l.want = Lang::English);
+    until("it is told", || stage.see(|p| p.changes == [EN]));
+    stage.see(|p| p.last = vec![Event::LangFailed { speaker: THEM, lang: EN }, Event::LangFailed { speaker: ME, lang: EN }, settled(THEM, "最後一句", 1.0, 2.0)]);
+    let log = going.log.clone();
+    assert_eq!(going.stop(), Ok(()));
+    let log = log.lock().unwrap();
+    assert_eq!((lines(&log), &log.lang_problem, &log.mine.problem, log.lang), (vec![line(Who::Them, "最後一句")], &None, &None, Lang::Chinese));
+}
 
 /// What was said last still counts, what goes wrong now is nobody's business, and
 /// nothing is left.

@@ -195,17 +195,6 @@ impl Ahead {
         let since = if t.go_on { at - t.theirs as f64 / RATE } else { 0.0 };
         t.real as f64 / RATE + since
     }
-
-    /// A line of the transcriber's, with the times of the sound.
-    pub fn line(&self, line: &str) -> String {
-        let Ok(mut e) = serde_json::from_str::<serde_json::Value>(line) else { return line.into() };
-        for k in ["start", "end"] {
-            if let Some(at) = e[k].as_f64() {
-                e[k] = self.real(at, k == "end").into();
-            }
-        }
-        e.to_string()
-    }
 }
 
 /// Tells a steady noise from a voice, which is never as loud for long.
@@ -217,10 +206,14 @@ pub(super) struct Level {
 
 impl Level {
     /// Whether it has been over `TALK` and about as loud for 0.4 s.
-    pub fn steady(&mut self, sound: &[f32]) -> bool {
-        for f in sound.chunks(FRAME) {
-            self.peaks.push_back((f.iter().fold(0.0f32, |m, v| m.max(v.abs())), f.len()));
-        }
+    #[cfg(test)]
+    fn steady(&mut self, sound: &[f32]) -> bool {
+        sound.chunks(FRAME).fold(false, |_, f| self.peak(f.iter().fold(0.0f32, |m, v| m.max(v.abs())), f.len()))
+    }
+
+    /// The same, with the next `samples` and how loud they were.
+    pub fn peak(&mut self, peak: f32, samples: usize) -> bool {
+        self.peaks.push_back((peak, samples));
         // The Mac's pieces may be shorter than a frame.
         const LONG: usize = 20 * FRAME;
         let mut all: usize = self.peaks.iter().map(|p| p.1).sum();
