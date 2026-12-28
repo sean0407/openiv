@@ -1865,7 +1865,7 @@ impl ApplicationHandler for App {
             push(Cmd::ToggleRecording)
         });
         if let Err(code) = ok {
-            eprintln!("rec: could not register ⇧⌘R (error {code}); use the menu or the window instead");
+            eprintln!("{}", crate::hotkey::failed(code, mb.has_icon()));
             mb.hotkey_unavailable();
             self.st.hotkey_ok = false;
         }
@@ -2411,8 +2411,8 @@ impl SelfTest {
             3 if t > 8.0 => {
                 println!("selftest: preview during recording frame_shown={}", app.st.frames_shown > 0);
                 println!(
-                    "selftest: status title={:?} recorded={:.2}s wall={:.2}s",
-                    app.menubar.as_ref().and_then(|m| m.title()),
+                    "selftest: {} recorded={:.2}s wall={:.2}s",
+                    app.menubar.as_ref().map_or_else(|| shot::title_says(None, true), |m| shot::title_says(m.title().as_deref(), m.has_icon())),
                     app.st.recording.as_ref().map_or(0.0, |s| s.recorded_secs()),
                     app.st.recording.as_ref().map_or(0.0, |s| s.started.elapsed().as_secs_f64())
                 );

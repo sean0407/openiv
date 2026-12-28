@@ -120,10 +120,18 @@
 //!   "1Password" on a line isn't about a password either. It is the same if speech broke it: "你們怎麼儲存" / "密碼" by one speaker.
 //!   Asking for the thing itself is no such question: "密碼是什麼", "是多少", "what is
 //!   the password".
+//! - A line that only ends like one that tells it, but is a story about secrets
+//!   ("大家最常外洩的是密碼，就是"), announces nothing either: below it goes what looks
+//!   like a value, here also one plain word or three without a sentence. It is one
+//!   if before the word there is something that many do or that is a problem (最, 通常,
+//!   大家, 外洩, 風險, most, usually, people …) and the word is what that sentence comes to
+//!   ("…是密碼"). With 我的, 用的, 告訴 or "my" in it, or in doubt, it isn't one.
 //! - **Telling it**: "密碼是", "密碼如下", "密碼：", "my password is", also as a question for
 //!   it. Then the first line after it that has more than "嗯" goes whatever it is
 //!   ("correct horse battery staple", "我家小狗的名字"), and so does the first of the
 //!   same speaker, but not after a question for it: their next question is no answer.
+//!   What is only said until it comes ("等一下喔", "我想一下", "hold on") isn't the first.
+//!   呃, 嗯, 喔, 那個, um, uh and the like count for nothing: "密碼就是呃" is "密碼就是".
 //!   And on the same line and the next five so does what is read out: single letters and digits with spaces or 、
 //!   between them, and words mixed with digits in figures, Chinese or English ("S u
 //!   n 2 0 2 4", "sun flower 二零二四", "zero nine one two", "twenty twenty four"). English
@@ -142,6 +150,13 @@
 //!   "密碼：" or "what's the password" that stands by itself.
 //! - This is for a talk. What is imported (`secrets::lines`) has headings and
 //!   paragraphs, and stays as it is.
+//! - The person can see that it happened: below the facts and below the review how
+//!   many lines it was ([`Found::private`]), at a question that is scored that a
+//!   part is missing (`score::Item::part`), and during an interview once, small and
+//!   below the answer (`coach::Shown::private`). What was said is still in the text.
+//!   Known limits: nobody can say "this is no password" to have a line sent after
+//!   all; plain words in Chinese below a story about passwords are taken for talk; and
+//!   some stories are taken for telling, and lose the line below.
 //! - It takes a while, though less than 20 ms for two hours of talk. Never in
 //!   every frame of the window (`review::most` is called in each), and in the live
 //!   interview only when something is sent, not at each look at the text.
@@ -340,6 +355,8 @@ pub struct Found {
     pub news: Vec<New>,
     pub dropped: usize,
     pub cut: bool,
+    /// Lines of theirs with something in them that didn't go.
+    pub private: usize,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -490,13 +507,17 @@ const RULES: &str = "\
 /// What they said, as it goes to Claude and as it is shown: a line each, from
 /// the first that has room; and whether some of it is missing.
 fn told(log: &Log) -> (Vec<String>, bool) {
-    let clean = secrets::told(&log.lines);
+    of_them(log, &secrets::told(&log.lines))
+}
+
+/// The same, when `clean` is what `secrets::told` made of the lines.
+fn of_them(log: &Log, clean: &[super::Line]) -> (Vec<String>, bool) {
     let them: String = log.lines.iter().filter(|l| l.who == Who::Them).map(|l| l.text.clone() + "\n").collect();
     let theirs: Vec<Vec<String>> = log.practice.iter().flat_map(|p| &p.questions).chain([&them]).map(|s| units(s)).collect();
     let theirs: HashSet<&[String]> = theirs.iter().flat_map(|u| u.windows(ECHO)).collect();
     // As it was heard: what is out of it may be theirs, too.
     let echoes = |heard: &str| units(heard).windows(ECHO).any(|w| theirs.contains(w));
-    let all: Vec<(&str, &str)> = log.lines.iter().zip(&clean).filter(|(l, c)| l.who == Who::Me && letters(&c.text) > 0).map(|(l, c)| (l.text.as_str(), c.text.trim())).collect();
+    let all: Vec<(&str, &str)> = log.lines.iter().zip(clean).filter(|(l, c)| l.who == Who::Me && letters(&c.text) > 0).map(|(l, c)| (l.text.as_str(), c.text.trim())).collect();
     let fits: Vec<&str> = all.iter().filter(|(heard, l)| l.chars().count() <= SAID && !echoes(heard)).map(|l| l.1).collect();
     let mut room = ROOM;
     let n = fits
@@ -590,7 +611,9 @@ pub fn find(setup: impl FnOnce() -> Setup, agreed: Agreed, log: &Log, known: &[F
     if !may(agreed, log) {
         return None;
     }
-    let (said, cut) = told(log);
+    let clean = secrets::told(&log.lines);
+    let (said, cut) = of_them(log, &clean);
+    let private = secrets::taken(log.lines.iter().zip(&clean).filter(|(l, _)| l.who == Who::Me));
     let body = request(&said);
     // What the other side said, all together: a sentence may be on two lines.
     let mut theirs = bare(&log.lines.iter().filter(|l| l.who == Who::Them).map(|l| l.text.as_str()).collect::<String>());
@@ -600,7 +623,7 @@ pub fn find(setup: impl FnOnce() -> Setup, agreed: Agreed, log: &Log, known: &[F
     }
     let known: Vec<String> = known.iter().map(|f| f.text.clone()).collect();
     let (at, practice) = (log.at, log.practice.is_some());
-    Some(Running::start(setup(), MODEL, body, wake, move |f: &mut Found, line| {
+    Some(Running::with(Found { private, ..Found::default() }, setup(), MODEL, body, wake, move |f: &mut Found, line| {
         f.cut = cut;
         let Some((n, text, quote)) = pointed(line) else { return };
         let from = n.checked_sub(1).and_then(|n| said.get(n));
@@ -631,7 +654,7 @@ pub fn check(text: &str) -> Result<(), Trouble> {
         Err(Trouble::Little)
     } else if text.chars().count() > LONG {
         Err(Trouble::Long)
-    } else if secrets::take_out(&text).1 + import::mask(&text).1 > 0 || secrets::read_out(&text) {
+    } else if secrets::take_out(&text).1 + import::mask(&text).1 > 0 || secrets::read_out(&text) || secrets::is_told_in(&text) {
         Err(Trouble::Private)
     } else {
         Ok(())
@@ -1177,7 +1200,7 @@ pub(crate) mod tests {
     use crate::interview::budget::Book;
     use crate::interview::coach::{self, Ai};
     use crate::interview::import::State;
-    use crate::interview::score::tests::{Cut, Never, No, Place, Says, claude};
+    use crate::interview::score::tests::{Cut, Fails, Never, No, Place, Says, claude};
     use crate::interview::{Consent, Interview, Line, Plan, Source, cards, past, practice};
     use serde_json::{Value, json};
     use std::os::fd::AsRawFd;
@@ -1671,6 +1694,17 @@ pub(crate) mod tests {
         (&[(M, "password is sunflower twenty twenty four")], &["twenty"], &[]),
         (&[(T, "你怎麼記密碼"), (M, "我都用 S U N 2 0 2 4")], &["U N 2"], &["你怎麼記密碼"]),
         (&[(M, "助記詞是"), (M, "apple river"), (M, "stone candle"), (M, "我抄在紙上")], &["river", "candle"], &["我抄在紙上"]),
+        (&[(M, "我的密碼就是呃"), (M, "S u n 2 0 2 4")], &["u n 2"], &[]),
+        (&[(M, "我的密碼就是呃"), (M, "sun flower 二零二四")], &["flower", "二零二四"], &[]),
+        (&[(M, "密碼是 S u n 呃 2 0 2 4")], &["u n", "2 0"], &[]),
+        (&[(M, "我的密碼是"), (M, "等一下喔"), (M, "海邊的房子")], &["海邊"], &["等一下喔"]),
+        (&[(M, "我的密碼是那個"), (M, "嗯我想一下"), (M, "我家小狗的名字")], &["小狗"], &[]),
+        (&[(T, "你的密碼是什麼"), (M, "喔那個等一下"), (M, "海邊的房子")], &["海邊"], &[]),
+        (&[(M, "my password is um"), (M, "hold on a second"), (M, "correct horse battery staple")], &["horse"], &[]),
+        (&[(M, "我們最常用的密碼就是"), (M, "海邊的房子")], &["海邊"], &[]),
+        (&[(M, "我們公司最常外洩的是密碼，就是"), (M, "員工會把它寫在便利貼上"), (M, "後來全部改成單一登入")], &[], &["我們公司最常外洩的是密碼，就是", "員工會把它寫在便利貼上", "後來全部改成單一登入"]),
+        (&[(M, "大家最常外洩的是密碼，就是"), (M, "maple9lake"), (M, "這種太短的")], &["maple9lake"], &["大家最常外洩的是密碼，就是", "這種太短的"]),
+        (&[(M, "大家最常外洩的是密碼，就是呃"), (M, "S u n 2 0 2 4")], &["u n 2"], &[]),
     ];
 
     #[test]
@@ -1759,6 +1793,53 @@ pub(crate) mod tests {
         // The Macs that GitHub lends are slower.
         let most = if std::env::var_os("CI").is_some() { 40 } else { 20 };
         assert!(once < Duration::from_millis(most), "{once:?}");
+    }
+
+    /// What is typed goes by the same rules as what is said.
+    #[test]
+    fn a_secret_that_is_typed_as_it_is_read_out_is_private() {
+        for text in ["我的密碼是 S u n 2 0 2 4", "WiFi 密碼是 sun flower 二零二四", "卡號末四碼是四八二一", "Sure, the code is nine three seven", "my password is correct horse battery staple"] {
+            assert_eq!(check(text), Err(Trouble::Private), "{text}");
+        }
+        for text in ["我改善了密碼重設的流程", "我只讓客服看到卡號末四碼", "我們的密碼每三個月強制換一次", "I rebuilt our login in 3 weeks"] {
+            assert_eq!(check(text), Ok(()), "{text}");
+        }
+    }
+
+    /// The memory has only their own lines, the review both.
+    #[test]
+    fn the_lines_that_didnt_go_are_counted() {
+        let log = talk(&[(M, "我的密碼是 sunflower2024"), (T, "WiFi 密碼是 maple9lake"), (M, "打 0912-345-678 找我")]);
+        // Also if Claude has nothing to say.
+        for says in ["", "Q: 帶過多大的團隊"] {
+            let p = claude(&[Says(says.into()), Says(says.into())]);
+            assert_eq!(searched(&p, Agreed::practice(), &log, &[]).0.private, 2);
+            assert_eq!(reviewed(&p, &log).0.private, 3);
+        }
+        let p = claude(&[Fails, Fails]);
+        let (f, s) = searched(&p, Agreed::practice(), &log, &[]);
+        assert!(matches!(s, State::Failed(_)) && f.private == 2);
+        let (r, s) = reviewed(&p, &log);
+        assert!(matches!(s, State::Failed(_)) && r.private == 3);
+        // The text itself stays as it was heard.
+        assert!(log.lines.iter().any(|l| l.text == "我的密碼是 sunflower2024"));
+        let p = claude(&[Says("".into()), Says("".into())]);
+        let log = practiced(&MINE);
+        assert_eq!((searched(&p, Agreed::practice(), &log, &[]).0.private, reviewed(&p, &log).0.private), (0, 0));
+        // It is kept with a saved interview, and an older one has none.
+        let r = crate::interview::review::Review { private: 3, ..Default::default() };
+        assert_eq!(serde_json::from_str::<crate::interview::review::Review>(&serde_json::to_string(&r).unwrap()).unwrap(), r);
+        assert_eq!(serde_json::from_str::<crate::interview::review::Review>(r#"{"items":[],"next":[],"dropped":0,"cut":false}"#).unwrap(), Default::default());
+    }
+
+    fn reviewed(p: &Place, log: &Log) -> (crate::interview::review::Review, State) {
+        let r = crate::interview::review::start(p.setup(), &log.lines, vec![], "", Arc::new(|| {}));
+        let t = Instant::now();
+        while r.now().1 == State::Working {
+            assert!(t.elapsed() < SOON, "it doesn't end");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        r.now()
     }
 
     #[test]
@@ -2635,6 +2716,35 @@ pub(crate) mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         iv.log().coach.clone()
+    }
+
+    /// They are reading then: once is enough.
+    #[test]
+    fn during_an_interview_it_is_said_once_that_something_didnt_go() {
+        let p = claude(&[Says("Q: 帶過多大的團隊\n- [1] 我帶領 8 位正職".into()), Says("Q: 怎麼排班\n- [1] 我帶領 8 位正職".into())]);
+        let iv = interview(&p, vec![card("門市", "帶領 8 位正職")], r#"echo '{"type":"ready"}'; exec sleep 60"#);
+        let ask = |said: &[(Who, &str)], at: f64, question: &str| {
+            {
+                let mut l = iv.log();
+                l.mine.on = true;
+                l.lines.extend(said.iter().enumerate().map(|(i, (who, text))| line(*who, text, at + i as f64 * 5.0)));
+            }
+            let t = Instant::now();
+            loop {
+                let c = iv.log().coach.clone();
+                if !c.thinking && c.answer.as_ref().is_some_and(|a| a.question == question) {
+                    return (c.private, p.sent.recv_timeout(SOON).unwrap()["messages"].to_string());
+                }
+                assert!(t.elapsed() < SOON, "{c:?}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let (private, sent) = ask(&[(M, "我的密碼是 sunflower2024"), (T, "你帶過多大的團隊？")], 1.0, "帶過多大的團隊");
+        assert!(private && !sent.contains("sunflower"), "{sent}");
+        // Another question, and it is still out of what goes.
+        let (private, sent) = ask(&[(M, "帶過八個人"), (T, "那你平常怎麼排班？")], 30.0, "怎麼排班");
+        assert!(!private && !sent.contains("sunflower") && sent.contains(secrets::GONE), "{sent}");
+        assert!(iv.log().lines[0].text.contains("sunflower2024"), "it stays as it was heard");
     }
 
     /// ME3, without the real Claude: what goes, and what of it shows.

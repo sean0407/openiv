@@ -19,6 +19,9 @@ pub(super) struct Says {
     pub part: bool,
     /// It has a secret that is read out.
     pub itself: bool,
+    /// "大家最常外洩的是密碼，就是": it ends like one that tells a secret, and is
+    /// about secrets. `how` as well.
+    pub tale: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -34,7 +37,7 @@ pub(super) enum Next {
 /// "密碼" as the rest of a question that broke off is no longer than this.
 const REST: usize = 12;
 
-/// `said`: who, and the line, as `without_tools` leaves it.
+/// `said`: who, and the line, as `without_fillers` and `without_tools` leave it.
 pub(super) fn says<W: PartialEq>(said: &[(W, String)]) -> Vec<Says> {
     let mut out: Vec<Says> = vec![];
     for (i, (who, line)) in said.iter().enumerate() {
@@ -47,15 +50,17 @@ pub(super) fn says<W: PartialEq>(said: &[(W, String)]) -> Vec<Says> {
             out.push(Says { how: said.get(i + 1).is_some_and(|n| n.0 == *who && n.1.chars().count() <= REST) && has_way(line), itself: code(line), ..Says::default() });
             continue;
         }
-        let next = next(&c, &hints);
+        let tale = next(&c, &hints) == Next::Told && is_tale(&c, &hints);
+        let next = if tale { Next::Anything } else { next(&c, &hints) };
         // "你們怎麼儲存" / "密碼"
         let broken = i > 0 && out[i - 1].how && !out[i - 1].hint && said[i - 1].0 == *who && c.len() <= REST;
         out.push(Says {
             hint,
-            how: next == Next::Anything && (broken || has_way(line)),
+            how: next == Next::Anything && (broken || tale || has_way(line)),
             next,
             part: parts.iter().any(|to| only(&line[*to..], &["是什麼", "是多少", "多少", "是", "呢", "are", "is"])),
             itself: code(line) || hints.iter().any(|h| reads(&c, h)) || parts.iter().any(|to| four(&line[*to..])),
+            tale,
         });
     }
     out
@@ -70,6 +75,65 @@ pub(super) fn without_tools(line: &str) -> String {
         out.replace_range(i..i + TOOL.len(), "Bitwarden");
     }
     out
+}
+
+/// Without what is only said while they think: "密碼就是呃", "S u n 呃 2 0 2 4",
+/// "my password is um". Only for a look at it, as it is shorter then.
+pub(super) fn without_fillers(line: &str) -> String {
+    const SIGHS: [char; 9] = ['呃', '嗯', '喔', '哦', '噢', '唔', '欸', '誒', '痾'];
+    const THAT: &str = "那個";
+    let sigh = |w: &str| ["um", "umm", "uh", "uhh", "uhm", "er", "erm", "hm", "hmm"].iter().any(|s| s.eq_ignore_ascii_case(w));
+    let mut out = line.to_string();
+    if out.contains(SIGHS) || out.contains(THAT) {
+        let c: Vec<char> = line.chars().collect();
+        let told = |c: Option<&char>| c.is_some_and(|c| c.is_ascii_alphanumeric() || DIGITS.contains(*c));
+        // "那個專案" is a word of the sentence.
+        let apart = |c: Option<&char>| c.is_none_or(|c| !c.is_alphanumeric() || SIGHS.contains(c)) || told(c);
+        let mut i = 0;
+        out.clear();
+        while i < c.len() {
+            let before = i.checked_sub(1).map(|i| &c[i]);
+            let n = if SIGHS.contains(&c[i]) { 1 } else if c[i..].starts_with(&['那', '個']) && apart(c.get(i + 2)) { 2 } else { 0 };
+            if n == 0 {
+                out.push(c[i]);
+            } else if told(before) || told(c.get(i + n)) {
+                out.push(' ');
+            }
+            i += n.max(1);
+        }
+    }
+    if out.split(|c: char| !c.is_ascii_alphanumeric()).any(sigh) {
+        out = out.split_inclusive(|c: char| !c.is_ascii_alphanumeric()).map(|p| {
+            let word = p.trim_end_matches(|c: char| !c.is_ascii_alphanumeric());
+            if sigh(word) { &p[word.len()..] } else { p }
+        }).collect();
+    }
+    out
+}
+
+/// Nothing but what is said until it comes: "等一下喔", "我想一下".
+pub(super) fn waits(line: &str) -> bool {
+    only(line, &[
+        "讓我想一下", "我想一下", "我想一想", "我想想", "想一下", "我看一下", "我查一下", "我找一下", "我慢慢唸", "我唸給你聽", "你先記一下", "你記一下", "等我一下", "你等一下", "稍等一下", "等一下", "等等", "稍等", "不好意思", "抱歉", "沒關係", "慢慢來", "那個", "這個", "就是", "然後", "我記得", "好了", "好的", "好", "對", "欸", "啊", "吧", "呢", "嗯", "喔",
+        "letmethink", "letmesee", "letmecheck", "holdon", "hangon", "givemeasecond", "givemeasec", "justasecond", "justamoment", "justasec", "onesecond", "onemoment", "onesec", "asecond", "amoment", "asec", "youknow", "sorry", "please", "okay", "wait", "well", "yeah", "yes", "ok", "so",
+    ])
+}
+
+/// Whether a line that ends like "密碼是" is a story about secrets: "大家最常外洩的
+/// 是密碼，就是". In doubt it isn't: what comes next goes then.
+fn is_tale(c: &[char], hints: &[(usize, usize, Hint)]) -> bool {
+    let Some((from, to, _)) = hints.last().copied() else { return false };
+    let before = text(&c[..from]).to_lowercase();
+    let before = before.trim_end_matches(|c: char| !c.is_alphanumeric());
+    let any = |words: &[&str]| words.iter().any(|w| before.contains(w));
+    let ends = |words: &[&str]| words.iter().any(|w| before.ends_with(w));
+    // "我最常用的是密碼，就是"
+    if any(&["我的", "你的", "用的", "給你", "跟你", "告訴", "唸", "念給", "記一下", "my ", "your ", "our "]) {
+        return false;
+    }
+    let of_many = any(&["最", "大部分", "多數", "通常", "常常", "經常", "往往", "很多", "大家", "一般", "外洩", "問題", "原因", "風險", "重點", "most", "often", "usually", "people", "problem", "risk", "weak"]);
+    let apart = c[to..].iter().find(|c| **c != ' ').is_some_and(|c| "，,".contains(*c));
+    of_many && (ends(&["是", "像", "例如", "比如", "包括", " is", " is the", " is a", " are"]) || apart && !ends(&["的"]))
 }
 
 /// Words of a question about how, with what or whether they have done it.
@@ -101,7 +165,7 @@ fn next(c: &[char], hints: &[(usize, usize, Hint)]) -> Next {
     let name = text(&c[from..to]);
     // "登入是" is about anything.
     let topic = hint == Hint::Key && about(&c[..to]).is_some();
-    if topic || !only(&rest, &["我想一下", "我記得", "是什麼", "是多少", "是哪個", "什麼", "多少", "號碼", "如下", "應該", "好像", "就是", "是", "呢", "嗎", "啊", "is", "are", "was"]) || ["重設", "重置", "忘記", "更換", "reset"].iter().any(|w| line.contains(w)) {
+    if topic || !only(&rest, &["我想一下", "我記得", "那個", "這個", "是什麼", "是多少", "是哪個", "什麼", "多少", "號碼", "如下", "應該", "好像", "就是", "是", "呢", "嗎", "啊", "is", "are", "was"]) || ["重設", "重置", "忘記", "更換", "reset"].iter().any(|w| line.contains(w)) {
         return Next::Anything;
     }
     let what = ["what is ", "what's ", "what was "].iter().any(|w| line.contains(w)) && name.is_ascii();

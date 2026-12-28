@@ -100,6 +100,8 @@ pub struct Shown {
     pub cost: f64,
     pub month: f64,
     pub warn: bool,
+    /// Something was taken out of what went for this answer. Only the first time.
+    pub private: bool,
 }
 
 /// Where it calls, and with what.
@@ -238,9 +240,19 @@ fn clean(heard: &str) -> String {
     names.iter().zip(super::secrets::talk(&said)).map(|(n, l)| format!("{n}{l}")).collect::<Vec<_>>().join("\n")
 }
 
+/// Whether something that was heard isn't in what goes.
+fn hides(body: &Value, heard: &str) -> bool {
+    let content = &body["messages"][0]["content"];
+    let text = content.as_str().or_else(|| content[1]["text"].as_str()).unwrap_or_default();
+    super::secrets::marks(text) > super::secrets::marks(heard)
+}
+
+/// What goes for a question. Whoever asks for it: nothing secret or private of
+/// `heard` is in it.
 fn request(model: Model, cards: &[Card], job: &str, heard: &str, picture: Option<&Picture>) -> Value {
     let mut system = format!("{RULES}\n\n{SKILL}\n");
     system += &about(cards, job);
+    let heard = clean(heard);
     let skip = heard.chars().count().saturating_sub(RECENT);
     let recent: String = heard.chars().skip(skip).collect();
     let mut body = json!({
@@ -1158,6 +1170,8 @@ struct Coach {
     log: Arc<Mutex<Log>>,
     wake: Wake,
     now: Option<Asking>,
+    /// It was said once that something didn't go.
+    said_private: bool,
 }
 
 impl Coach {
@@ -1170,15 +1184,25 @@ impl Coach {
     fn ask(&mut self, heard: &str, since: Instant, picture: Option<&Picture>, fresh: bool) -> Result<bool> {
         self.finish(None)?;
         let model = Book::load(&self.book)?.model;
-        let body = request(model, &self.cards, &self.job, &clean(heard), picture);
+        let body = request(model, &self.cards, &self.job, heard, picture);
+        let private = hides(&body, heard);
         let worst = worst(model, &body, picture);
         let Some(reserved) = budget::reserve(&self.book, worst)? else {
             self.show(|s| s.ai = Ai::Limit);
             return Ok(false);
         };
         self.now = Some(Asking { call: self.client.send(&body), reading: Reading { screen: picture.is_some(), ..Reading::default() }, reserved: Some(reserved), worst, model, since, looked: picture.is_some_and(|p| !p.auto), fresh });
+        self.say_private(private, fresh);
         self.show(|s| s.thinking = true);
         Ok(true)
+    }
+
+    /// Once in an interview, and only as long as the answer is about the same
+    /// question.
+    fn say_private(&mut self, private: bool, fresh: bool) {
+        let first = private && !self.said_private;
+        self.said_private |= private;
+        self.show(|s| s.private = first || s.private && !fresh);
     }
 
     /// The call is over, or cut short here: write down what it cost.
@@ -1301,7 +1325,7 @@ fn follow(setup: Setup, cards: Vec<Card>, job: String, log: &Arc<Mutex<Log>>, st
         (l.coach.ai, l.coach.month, l.coach.warn) = (Ai::Ready, book.spent(), book.spent() >= book.warn);
     }
     wake();
-    let mut coach = Coach { client: Client::new(&setup.url, key.trim().into(), Duration::from_secs(30))?, book: setup.book, cards, job, log: log.clone(), wake: wake.clone(), now: None };
+    let mut coach = Coach { client: Client::new(&setup.url, key.trim().into(), Duration::from_secs(30))?, book: setup.book, cards, job, log: log.clone(), wake: wake.clone(), now: None, said_private: false };
     let (mut last, mut changed) = (String::new(), Instant::now());
     // Letters that were asked about, and when.
     let (mut asked, mut asked_at, mut follow_ups) = (0, None::<Instant>, 0);

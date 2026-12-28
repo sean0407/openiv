@@ -96,3 +96,20 @@ impl Shot {
         Ok(())
     }
 }
+
+/// What the self-test says of the icon's title.
+pub fn title_says(title: Option<&str>, icon: bool) -> String {
+    if icon { format!("status title={title:?}") } else { "status title=no icon outside the app".into() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::title_says;
+
+    #[test]
+    fn the_icons_title_is_only_a_fault_where_there_is_an_icon() {
+        assert_eq!(title_says(Some("0:03"), true), "status title=Some(\"0:03\")");
+        assert_eq!(title_says(None, true), "status title=None");
+        assert_eq!(title_says(None, false), "status title=no icon outside the app");
+    }
+}

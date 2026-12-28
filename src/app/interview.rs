@@ -1590,6 +1590,7 @@ fn review_items(ui: &mut Ui, r: &Review) {
         });
         ui.add_space(8.0);
     }
+    facts_view::not_sent(ui, r.private);
     if r.cut {
         w::hint(ui, "The interview was very long, so its beginning isn't in the review.");
     }
@@ -3217,6 +3218,10 @@ fn suggested(ui: &mut Ui, c: &Shown, sent: &[Card]) {
         }
     }
     ui.add_space(4.0);
+    if c.private {
+        // Once, and below all there is to read.
+        ui.add(small(t("Something looked like a password and wasn't sent to the AI.").into(), p.secondary));
+    }
     ui.add(small(tf("US${} · month US${}", &[&format!("{:.3}", c.cost), &format!("{:.2}", c.month)]), if c.warn { ORANGE } else { p.secondary }));
     ui.add_space(14.0);
 }

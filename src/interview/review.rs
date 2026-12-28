@@ -4,7 +4,8 @@
 //!
 //! What is secret or private is out of the talk before it goes, looked for in all
 //! of it together and before its beginning is cut off (`facts`, "What never
-//! leaves"). [`most`] is called in every frame: it must not look for it.
+//! leaves"). How many lines it was in is said below the review
+//! ([`Review::private`]); the text itself has them still. [`most`] is called in every frame: it must not look for it.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -37,6 +38,9 @@ pub struct Review {
     pub dropped: usize,
     /// The beginning was too much to send.
     pub cut: bool,
+    /// Lines with something in them that didn't go. None in an older file.
+    #[serde(default)]
+    pub private: usize,
 }
 
 const RULES: &str = "\
@@ -83,13 +87,15 @@ pub fn most(lines: &[Line], cards: &[Card], job: &str) -> f64 {
 }
 
 pub fn start(setup: Setup, lines: &[Line], cards: Vec<Card>, job: &str, wake: Wake) -> Running<Review> {
-    let lines = &super::secrets::told(lines)[..];
+    let clean = super::secrets::told(lines);
+    let private = super::secrets::taken(lines.iter().zip(&clean));
+    let lines = &clean[..];
     let body = request(lines, &cards, job);
     let cut = !talk(lines).1;
     // Everything a number may come from.
     let said = lines.iter().map(|l| l.text.as_str()).chain(cards.iter().flat_map(|c| [c.title.as_str(), c.points.as_str()])).chain([job]).collect::<Vec<_>>().join("\n");
     let known = Card { points: said, ..Card::default() };
-    Running::start(setup, MODEL, body, wake, move |r: &mut Review, line| {
+    Running::with(Review { private, ..Review::default() }, setup, MODEL, body, wake, move |r: &mut Review, line| {
         r.cut = cut;
         take(r, line, &cards, &known);
     })

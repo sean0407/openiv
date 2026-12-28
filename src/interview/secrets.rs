@@ -133,15 +133,16 @@ pub fn talk(said: &[(Who, &str)]) -> Vec<String> {
     }
     // What a line says by itself is the same whoever's lines are around it.
     let mut own = Own::new();
-    let heard: Vec<(Who, String)> = said.iter().zip(&lines).map(|(l, line)| (l.0, heard::without_tools(line))).collect();
+    let spoken: Vec<String> = lines.iter().map(|l| heard::without_fillers(l)).collect();
+    let heard: Vec<(Who, String)> = said.iter().zip(&spoken).map(|(l, line)| (l.0, heard::without_tools(line))).collect();
     let says = heard::says(&heard);
     let labels: Vec<bool> = heard.iter().zip(&says).map(|((_, l), s)| s.hint && !s.how && ends_in_label(l) && about(&l.chars().collect::<Vec<_>>()).is_none()).collect();
-    let read: Vec<_> = lines.iter().map(|l| heard::figures(bare_value(l))).collect();
+    let read: Vec<_> = spoken.iter().map(|l| heard::figures(bare_value(l))).collect();
     let bare: Vec<&str> = read.iter().map(|l| l.as_ref()).collect();
     // A question about how it is done announces nothing: it is looked at by
     // itself, and is no word for a secret to the lines around it.
     let asked = |i: usize| says[i].hint && says[i].how;
-    let around: Vec<String> = heard.iter().enumerate().map(|(i, (_, l))| if asked(i) { "問".into() } else { l.clone() }).collect();
+    let around: Vec<String> = lines.iter().enumerate().map(|(i, l)| if asked(i) { "問".into() } else { heard::without_tools(l) }).collect();
     // Whole lines that go, and private places on the others.
     let mut gone: Vec<bool> = says.iter().enumerate().map(|(i, s)| s.itself || digits_out(bare[i]) || asked(i) && has_one(&heard[i].1)).collect();
     // A line may be below several questions, and looks the same below each.
@@ -161,11 +162,11 @@ pub fn talk(said: &[(Who, &str)]) -> Vec<String> {
             let next = says[*i].next;
             for m in below() {
                 let mut looks = || *looks[m].get_or_insert_with(|| heard::looks_like_one(&heard[m].1.chars().collect::<Vec<_>>(), false));
-                gone[m] = gone[m] || labels[*i] && is_told(bare[m]) || says[*i].part && heard::is_four(bare[m]) || next != Next::Anything && heard::dictated(bare[m]) || asked(*i) && looks();
+                gone[m] = gone[m] || labels[*i] && is_told(bare[m]) || says[*i].part && heard::is_four(bare[m]) || next != Next::Anything && heard::dictated(bare[m]) || asked(*i) && looks() || says[*i].tale && (is_told(bare[m]) || heard::plain_words(bare[m]) && bare[m].matches(' ').count() > 1);
             }
             // The next question of who asked for it is no answer.
             if next == Next::Told || next == Next::Wanted && turn == 0 {
-                let mut said = below().filter(|m| !bare[*m].is_empty());
+                let mut said = below().filter(|m| !bare[*m].is_empty() && !heard::waits(&spoken[*m]));
                 let first = said.next();
                 let more = said.take_while(|m| heard::plain_words(bare[*m]));
                 first.into_iter().chain(more).for_each(|m| gone[m] = true);
@@ -191,6 +192,22 @@ pub fn talk(said: &[(Who, &str)]) -> Vec<String> {
         }
     }
     lines
+}
+
+/// Whether something of a single line wouldn't go. `line` is a plain one.
+pub fn is_told_in(line: &str) -> bool {
+    talk(&[(Who::Me, line)]).concat() != line.trim()
+}
+
+/// How many places were taken out of a text.
+pub fn marks(text: &str) -> usize {
+    text.matches(GONE).count() + text.matches(super::import::MASK).count()
+}
+
+/// How many of these lines went without something: `sent` is what `told` made of
+/// them.
+pub fn taken<'a>(said: impl IntoIterator<Item = (&'a Line, &'a Line)>) -> usize {
+    said.into_iter().filter(|(heard, sent)| marks(&sent.text) > marks(&heard.text)).count()
 }
 
 /// The lines below a label that may have its value: a talk has no paragraphs.
@@ -240,7 +257,7 @@ fn told_below(lines: &[&str], own: &mut Own) -> Vec<usize> {
 /// Whether a secret is on this line itself, which asks how something is done.
 fn has_one(line: &str) -> bool {
     // "是什麼" is no value.
-    let v = View::new(line.trim_end_matches(|c: char| "是什麼多少嗎呢?？ ".contains(c)));
+    let v = View::new(line.trim_end_matches(|c: char| "是什麼多少嗎呢?？ 就，,".contains(c)));
     is_private(&v.c, false) || !random(&v.c).is_empty() || !labels(&v).is_empty()
 }
 
@@ -250,7 +267,7 @@ fn ends_in_label(line: &str) -> bool {
     let hints = hints(&c);
     let Some(last) = hints.last().filter(|h| h.2 != Hint::Key) else { return false };
     let mut rest: String = c[last.1..].iter().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase();
-    for w in ["我想一下", "我記得", "是什麼", "是多少", "什麼", "多少", "號碼", "如下", "應該", "好像", "就是", "是", "呢", "嗎", "啊", "is", "was"] {
+    for w in ["我想一下", "我記得", "那個", "這個", "是什麼", "是多少", "什麼", "多少", "號碼", "如下", "應該", "好像", "就是", "是", "呢", "嗎", "啊", "is", "was"] {
         rest = rest.replace(w, "");
     }
     rest.is_empty() && !["重設", "重置", "忘記", "更換", "reset"].iter().any(|w| (0..last.0).any(|i| at_any(&c, i, w)))

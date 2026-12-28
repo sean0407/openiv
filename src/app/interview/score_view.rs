@@ -28,7 +28,12 @@
 //! 這一題有內容像密碼或個資，沒有送去評分。
 //! Few questions were scored, so the score is only a rough guide.
 //! 評分的題數不多，分數僅供參考。
+//! Part of this answer looked like a password, so it wasn't sent to the AI.
+//! 這題有部分內容像密碼，沒有送給 AI。
 //! ```
+//!
+//!   The last one is at a question that was scored without a part of its answer
+//!   (`Item::part`), below its points. The gap costs none.
 //!
 //! - `Failed`: why, a button to try again, and what that costs at most.
 //!
@@ -161,6 +166,9 @@ fn question(ui: &mut Ui, n: usize, item: &Item) {
         small(ui, t("Not answered, not scored"));
     } else if item.points.is_none() {
         text(ui, t("It can't be scored"), SECONDARY + 1.0, ORANGE);
+    }
+    if item.part {
+        small(ui, t("Part of this answer looked like a password, so it wasn't sent to the AI."));
     }
     if !item.gist.is_empty() {
         text(ui, &item.gist, BODY, p.text);
@@ -416,6 +424,29 @@ pub(in crate::app::interview) mod tests {
             assert!(!text.contains("沒有聽到回答") && !text.contains("滿分") && !text.contains("0 分") && !text.contains("沒有評語對得上"), "{text}");
         }
         assert!(english(&held(3, 1)).contains("Something in this answer looked like a password or private details, so it wasn't sent to be scored."));
+    }
+
+    #[test]
+    fn an_answer_that_went_without_a_part_says_so_at_that_question() {
+        const PART: &str = "這題有部分內容像密碼，沒有送給 AI。";
+        let state = || {
+            let mut s = score(4);
+            s.items[1].part = true;
+            Now::Done(s)
+        };
+        for width in [360.0, 460.0] {
+            let seen = Window::new(width, 9000.0).settled(|ui| body(ui, "score", |ui| assert!(!show(ui, &state(), Some(0.03), MORE))));
+            neat_but(&seen, width, &["AI"]);
+            let text = all(&seen);
+            assert_eq!(text.matches(PART).count(), 1, "{text}");
+            let at = text.find(PART).unwrap();
+            // The summary before the list names one of them, too.
+            let own = &text[text[..at].rfind("第 2 題").unwrap()..at];
+            assert!(!own.contains("第 3 題") && text[at..].contains("第 3 題"), "{text}");
+            // It has its points all the same.
+            assert!(text.contains("64/100") && text.contains("答了 4／共 5 題"), "{text}");
+        }
+        assert!(english(&state()).contains("Part of this answer looked like a password, so it wasn't sent to the AI."));
     }
 
     /// The smallest window: with the wheel to the very end.

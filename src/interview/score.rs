@@ -23,7 +23,8 @@
 //!   in the total. "［已移除］" and "［已遮］" are no letters of an answer, however many
 //!   of them there are. If all are held there is no call, and the score says so. Of
 //!   an answer that still is one the rest goes, and the rules say that a gap with
-//!   such a mark costs no points. It is kept with the score in the file; one from
+//!   such a mark costs no points; the question is [`Item::part`], and the window
+//!   says at it that a part looked like a password and didn't go. Both are kept with the score in the file; one from
 //!   before has none.
 //! - At most [`TRIES`] calls, all of them within [`WITHIN`]. A second one only
 //!   after `Trouble::Later` or an answer that can't be read, and only with
@@ -129,6 +130,9 @@ pub struct Item {
     /// There was an answer, but nothing of it was left to send.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub held: bool,
+    /// Something was taken out of it, and the rest was sent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub part: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -368,6 +372,8 @@ struct Talk {
     cut: bool,
     /// Which had an answer, and nothing of it is left to send.
     held: Vec<bool>,
+    /// Which went without a part.
+    part: Vec<bool>,
 }
 
 impl Talk {
@@ -380,7 +386,7 @@ impl Talk {
     fn new(questions: Vec<String>, said: Vec<String>, job: &str) -> Talk {
         let whole: Vec<String> = said.iter().map(|a| plain(a.trim())).collect();
         let answers: Vec<String> = whole.iter().map(|a| upto(a, ROOM).to_string()).collect();
-        Talk { held: vec![false; questions.len()], questions, cut: answers != whole, answers, job: job.into() }
+        Talk { held: vec![false; questions.len()], part: vec![false; questions.len()], questions, cut: answers != whole, answers, job: job.into() }
     }
 
     /// As it is sent.
@@ -389,6 +395,8 @@ impl Talk {
         let clean = super::secrets::told(&over.log.lines);
         let mut talk = Talk::new(p.questions.clone(), answers(&p.questions, &p.asked, &clean), over.job);
         talk.held = (0..talk.held.len()).map(|i| self.answered(i) && !talk.answered(i)).collect();
+        let marks = |t: &Talk, i: usize| super::secrets::marks(&t.answers[i]);
+        talk.part = (0..talk.part.len()).map(|i| talk.answered(i) && marks(&talk, i) > marks(&self, i)).collect();
         talk
     }
 
@@ -402,7 +410,7 @@ impl Talk {
 
     /// Without any points yet.
     fn blank(&self) -> Score {
-        Score { items: self.questions.iter().zip(&self.held).map(|(q, held)| Item { question: q.clone(), held: *held, ..Item::default() }).collect(), cut: self.cut, ..Score::default() }
+        Score { items: self.questions.iter().zip(self.held.iter().zip(&self.part)).map(|(q, (held, part))| Item { question: q.clone(), held: *held, part: *part, ..Item::default() }).collect(), cut: self.cut, ..Score::default() }
     }
 
     fn request(&self) -> Value {
@@ -885,6 +893,13 @@ pub(crate) mod tests {
         let rule = rules.lines().find(|l| l.contains("［已移除］")).expect("a rule for it");
         assert!(rule.contains("不扣分") && rule.contains("［已遮］"), "{rule}");
         assert!(s.items.iter().all(|i| !i.held && i.points.is_some()));
+        // It says so at that question, also in the file.
+        assert_eq!(s.items.iter().map(|i| i.part).collect::<Vec<_>>(), [false, false, true]);
+        assert_eq!(serde_json::from_str::<Score>(&serde_json::to_string(&s).unwrap()).unwrap(), s);
+        // One of which nothing is left is held, and that is all.
+        let p = claude(&[Says(good())]);
+        let s = done(end(&mut Auto::default(), &practice_of(&[ANSWERS[0], "我的密碼是 sunflower2024", ANSWERS[2]]), &p));
+        assert_eq!(s.items.iter().map(|i| (i.held, i.part)).collect::<Vec<_>>(), [(false, false), (true, false), (false, false)]);
     }
 
     /// With the real thing: the end comes when it comes.

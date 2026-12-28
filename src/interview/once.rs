@@ -83,8 +83,13 @@ pub struct Running<T> {
 
 impl<T: Clone + Default + Send + 'static> Running<T> {
     /// `line` puts a line of the answer into what there is so far.
-    pub fn start(setup: Setup, model: Model, body: Value, wake: Wake, mut line: impl FnMut(&mut T, &str) + Send + 'static) -> Running<T> {
-        let r = Running { now: Arc::default(), stop: Arc::default() };
+    pub fn start(setup: Setup, model: Model, body: Value, wake: Wake, line: impl FnMut(&mut T, &str) + Send + 'static) -> Running<T> {
+        Running::with(T::default(), setup, model, body, wake, line)
+    }
+
+    /// The same, with what is known before Claude says anything.
+    pub fn with(first: T, setup: Setup, model: Model, body: Value, wake: Wake, mut line: impl FnMut(&mut T, &str) + Send + 'static) -> Running<T> {
+        let r = Running { now: Arc::new(Mutex::new((first, State::default()))), stop: Arc::default() };
         let (now, stop) = (r.now.clone(), r.stop.clone());
         std::thread::spawn(move || {
             let mut rest = String::new();

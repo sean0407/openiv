@@ -190,6 +190,11 @@ impl MenuBar {
         [&self.record, &self.pause, &self.hotkey].into_iter().chain(self.fixed.iter().map(|(it, _)| it)).map(|it| it.title().to_string()).collect()
     }
 
+    /// Whether it has an icon: only the app does.
+    pub fn has_icon(&self) -> bool {
+        self.status.is_some()
+    }
+
     pub fn title(&self) -> Option<String> {
         let mtm = MainThreadMarker::new()?;
         self.button(mtm).map(|b| b.title().to_string())
