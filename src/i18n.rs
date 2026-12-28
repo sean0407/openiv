@@ -67,6 +67,15 @@ pub fn set(l: Language) {
     CHINESE.store(l.is_chinese(), Ordering::Relaxed);
 }
 
+/// Whether the app is in Chinese now.
+pub fn chinese() -> bool {
+    #[cfg(test)]
+    if CHINESE_HERE.get() {
+        return true;
+    }
+    CHINESE.load(Ordering::Relaxed)
+}
+
 /// `key` in the current language; text without a translation (a device's
 /// name) comes back as it is.
 pub fn t(key: &str) -> &str {
@@ -114,7 +123,7 @@ const ZH: &[(&str, &str)] = &[
     // Interview window
     ("Interview…", "面試…"),
     ("Interview", "面試"),
-    ("OpenIV Interview", "OpenIV 面試"),
+    ("OpenWhy Interview", "OpenWhy 面試"),
     ("Text and your own notes during an online interview (⌘I)", "線上面試時顯示逐字稿和你自己的經歷卡 (⌘I)"),
     ("New Interview", "新的面試"),
     ("Clears this one's text. The next one needs its own consent.", "會清除這場的逐字稿；下一場需要重新確認同意範圍。"),
@@ -150,8 +159,8 @@ const ZH: &[(&str, &str)] = &[
     ("Faster, and a twentieth of the price", "速度較快，價格約二十分之一"),
     ("Limit a month", "每月上限"),
     ("Tell me from", "達到時提醒"),
-    ("OpenIV used this month", "OpenIV 本月已用"),
-    ("Only what OpenIV used. Set the limit for the whole account in Claude Console.", "只計算 OpenIV 的用量；整個帳號的上限請在 Claude Console 設定。"),
+    ("OpenWhy used this month", "OpenWhy 本月已用"),
+    ("Only what OpenWhy used. Set the limit for the whole account in Claude Console.", "只計算 OpenWhy 的用量；整個帳號的上限請在 Claude Console 設定。"),
     ("Suggested answer", "建議回答"),
     ("Their question", "面試官的問題"),
     ("What they want to know", "拆解問題"),
@@ -267,7 +276,7 @@ const ZH: &[(&str, &str)] = &[
     ("{} KB, too big", "{} KB，檔案太大"),
     ("Read What I Ticked ({})", "讀取勾選的檔案（{}）"),
     ("AI on the web", "網頁版的 AI"),
-    ("ChatGPT, Claude, Gemini and others keep what they remember on their own sites, where OpenIV can't read it. Copy this prompt, paste it into a new chat there, then copy the answer and paste it into the text below.", "ChatGPT、Claude、Gemini 等網頁版的記憶存在它們自己的網站，OpenIV 讀不到。請複製這段提示詞，貼到那邊的新對話，再把回答複製回來，貼到下面的「文字內容」。"),
+    ("ChatGPT, Claude, Gemini and others keep what they remember on their own sites, where OpenWhy can't read it. Copy this prompt, paste it into a new chat there, then copy the answer and paste it into the text below.", "ChatGPT、Claude、Gemini 等網頁版的記憶存在它們自己的網站，OpenWhy 讀不到。請複製這段提示詞，貼到那邊的新對話，再把回答複製回來，貼到下面的「文字內容」。"),
     ("Copy the Prompt", "複製提示詞"),
     ("Show the Prompt", "看提示詞"),
     ("Hide the Prompt", "收起提示詞"),
@@ -279,11 +288,11 @@ const ZH: &[(&str, &str)] = &[
     ("Only from here. The file itself stays as it is.", "只從這裡拿掉，原本的檔案不會變。"),
     ("Project (stays on this Mac): {}", "專案（只給你看，不會送出）：{}"),
     ("Read, see below", "已讀入，在下面"),
-    ("It is {} letters long, and {} fit. Shorten it or take a file away before you send it: OpenIV doesn't cut anything off.", "現在共 {} 字，最多只能送 {} 字。請先刪短或拿掉一些檔案才能送出；OpenIV 不會自己截掉。"),
+    ("It is {} letters long, and {} fit. Shorten it or take a file away before you send it: OpenWhy doesn't cut anything off.", "現在共 {} 字，最多只能送 {} 字。請先刪短或拿掉一些檔案才能送出；OpenWhy 不會自己截掉。"),
     ("There was no room for these, so they weren't read: {}", "這些檔案放不下，沒有讀進來：{}"),
     ("These couldn't be read or are empty: {}", "這些檔案讀不到，或裡面沒有文字：{}"),
     ("Taken out as secret or private", "可能是機密或個資，先拿掉的地方"),
-    ("{} places. OpenIV takes out whole lines that look like a password, a key or private details. It misses some, so please read the text yourself. What is no secret can be put back, except real keys by their form and addresses with a password.", "共 {} 處。看起來像密碼、金鑰或個資的行，OpenIV 會先整行拿掉。它會漏，請自己看過。不是機密的可以放回；格式確定是真金鑰的，還有含帳號密碼的網址，不能放回。"),
+    ("{} places. OpenWhy takes out whole lines that look like a password, a key or private details. It misses some, so please read the text yourself. What is no secret can be put back, except real keys by their form and addresses with a password.", "共 {} 處。看起來像密碼、金鑰或個資的行，OpenWhy 會先整行拿掉。它會漏，請自己看過。不是機密的可以放回；格式確定是真金鑰的，還有含帳號密碼的網址，不能放回。"),
     ("{} places can't be put back any more, as the text around them was changed. The file itself is as it was: you can read it again if you need them.", "有 {} 處因為附近的內容改過，不能再放回。原本的檔案沒有變，需要時可以重新讀取。"),
     ("{} places in what you pasted can't be put back any more, as the text around them was changed. There is no file of it: paste it again if you need them.", "貼上的內容有 {} 處因為附近的內容改過，不能再放回。貼上的內容沒有原檔，需要時請重新貼上。"),
     ("Stopped. Nothing was sent, and no file was added.", "已取消。內容沒有送出，也沒有加入檔案。"),
@@ -293,7 +302,7 @@ const ZH: &[(&str, &str)] = &[
     ("A real key by its form, or an address with a password: it can't be put back.", "格式確定是真金鑰，或是含帳號密碼的網址，不能放回。"),
     ("No Secret, Put It Back", "不是機密，放回"),
     ("Looking for what may be secret or private. You can send it once that is done.", "正在找可能是機密或個資的內容，處理完才能送出。"),
-    ("The text changed while OpenIV looked through it, so nothing was sent. Press again.", "處理的時候內容又改了，所以沒有送出。請再按一次。"),
+    ("The text changed while OpenWhy looked through it, so nothing was sent. Press again.", "處理的時候內容又改了，所以沒有送出。請再按一次。"),
     ("Looking through the text failed. Nothing was sent, and no file was added. Try again.", "處理失敗，內容沒有送出，也沒有加入檔案。請再試一次。"),
     ("{}, line {}", "{}，第 {} 行"),
     ("Only the first {} of {} letters are shown.", "只顯示前 {} 字，全部共 {} 字。"),
@@ -302,12 +311,12 @@ const ZH: &[(&str, &str)] = &[
     ("What you pasted is too long: only the first {} letters are here, the rest is missing.", "貼上的內容太長：只留下前 {} 字，後面的沒有放進來。"),
     ("There are too many files to list them all: at most {} files, from the first {} entries that were found. If one is missing, paste its text below.", "檔案太多，沒有全部列出：最多列 {} 份檔案，而且只看找到的前 {} 個項目。少了哪一份，可以把內容貼到下面。"),
     ("Something was taken out just now. Look over what it was, below the text, and press again.", "剛才又拿掉一些內容，還沒送出。請看文字下面列出的地方，再按一次。"),
-    ("OpenIV can't tell what is a company secret, and may miss a key. Read it through and delete what must not leave this Mac.", "OpenIV 分不出哪些是公司機密，也可能漏掉金鑰。請自己看過一遍，刪掉不能離開這台 Mac 的內容。"),
+    ("OpenWhy can't tell what is a company secret, and may miss a key. Read it through and delete what must not leave this Mac.", "OpenWhy 分不出哪些是公司機密，也可能漏掉金鑰。請自己看過一遍，刪掉不能離開這台 Mac 的內容。"),
     ("Nothing is sent yet: next you see the whole text as it would go.", "現在還不會送出：下一頁會先列出要送出的全文，給你看過。"),
     ("See All That Would Go", "看要送出的全文"),
     ("All that would go to Claude", "會送到 Claude 的全文"),
     ("{} letters in {} sections, nothing left out. Read down to the end. You can delete and change anything right here.", "全文共 {} 字，分成 {} 段，沒有省略。請往下看到最後，不想送出的可以直接在這裡刪改。"),
-    ("OpenIV's own check misses things, most of all names and illnesses in ordinary sentences, and details of family, colleagues, customers or patients. Please read it yourself.", "自動檢查會漏，尤其是一般句子裡的人名、病情，以及家人、同事、客戶或病人的資料，請自己看過。"),
+    ("OpenWhy's own check misses things, most of all names and illnesses in ordinary sentences, and details of family, colleagues, customers or patients. Please read it yourself.", "自動檢查會漏，尤其是一般句子裡的人名、病情，以及家人、同事、客戶或病人的資料，請自己看過。"),
     ("Section {} of {}, {} letters", "第 {} 段，共 {} 段，這段 {} 字"),
     ("This is the end of the text. It costs at most US${}.", "全文到這裡結束。這次最多花費 US${}。"),
     ("I've Looked It Over, Send", "我看過了，送出"),
@@ -445,8 +454,8 @@ const ZH: &[(&str, &str)] = &[
     ("Meijia", "美佳"),
     ("Tingting", "婷婷"),
     (
-        "This Mac only has a plain voice, which sounds like a machine. For a natural one, open System Settings > Accessibility > Spoken Content > System voice, choose Manage Voices and download one marked Premium or Enhanced. OpenIV can't download it for you, but uses it once it is there: open this window again.",
-        "這台 Mac 目前只有基本聲音，聽起來比較像機器。想要自然一點，請到「系統設定 > 輔助使用 > 語音內容 > 系統聲音」，選「管理聲音」，下載標示「高音質」或「增強音質」的聲音，例如美佳。OpenIV 不能代你下載；下載好後重新打開這個視窗就會自動用上。",
+        "This Mac only has a plain voice, which sounds like a machine. For a natural one, open System Settings > Accessibility > Spoken Content > System voice, choose Manage Voices and download one marked Premium or Enhanced. OpenWhy can't download it for you, but uses it once it is there: open this window again.",
+        "這台 Mac 目前只有基本聲音，聽起來比較像機器。想要自然一點，請到「系統設定 > 輔助使用 > 語音內容 > 系統聲音」，選「管理聲音」，下載標示「高音質」或「增強音質」的聲音，例如美佳。OpenWhy 不能代你下載；下載好後重新打開這個視窗就會自動用上。",
     ),
     ("Practice next", "下次先練"),
     ("Score", "評分"),
@@ -499,7 +508,7 @@ const ZH: &[(&str, &str)] = &[
     ("There is no connection to Claude. Check the network and try again.", "連不上 Claude，請檢查網路後再試。"),
     ("Claude couldn't do this. Try again later.", "Claude 沒辦法處理這一次，請稍後再試。"),
     ("Some of what you said wasn't sent: there was too much, or what they said was in the same line.", "有些你說的話沒有送出：內容太多，或同一句裡夾著對方說的話。"),
-    ("Please don't remember other people's private details or company secrets. OpenIV can't tell them.", "別人的個資和公司機密請不要記住，OpenIV 判斷不出來。"),
+    ("Please don't remember other people's private details or company secrets. OpenWhy can't tell them.", "別人的個資和公司機密請不要記住，OpenWhy 判斷不出來。"),
     ("Claude put this in its own words. Compare it with what you said.", "這句是 AI 改寫，請對照你說的話。"),
     ("Claude didn't finish, so some facts may be missing.", "Claude 沒有說完，可能少了一些。"),
     ("Once you have decided on the ones above, you can try again.", "上面的都處理完，就可以再試一次。"),
@@ -521,14 +530,14 @@ const ZH: &[(&str, &str)] = &[
     ("Change", "修改"),
     ("Also delete its {} facts", "一併刪除記住的 {} 條"),
     ("The memory file is damaged. It wasn't changed, and none of it is used. Delete All starts anew.", "記憶檔已損壞：沒有改動它，也不會拿來用。按「全部刪除」可以重新開始。"),
-    ("A newer OpenIV wrote the memory file. Update OpenIV to use it.", "記憶檔是較新版的 OpenIV 寫的，請先更新 OpenIV。"),
+    ("A newer OpenWhy wrote the memory file. Update OpenWhy to use it.", "記憶檔是較新版的 OpenWhy 寫的，請先更新 OpenWhy。"),
     ("There is too little to remember.", "內容太少，沒有記住。"),
     ("It is too long: at most {} characters.", "太長了，最多 {} 個字。"),
     ("There is a phone number, an address, an ID or a password in it. Take that out first.", "裡面有電話、Email、地址、證號或密碼，請先拿掉。"),
     ("That is remembered already.", "這件事已經記住了。"),
     ("{} facts are remembered, which is the most. Delete some first.", "已經記住 {} 條，到上限了，請先刪掉一些。"),
     ("That fact was deleted meanwhile.", "這一條已經被刪掉了。"),
-    ("Another OpenIV is using the memory. Try again in a moment.", "另一個 OpenIV 正在使用記憶，請稍後再試。"),
+    ("Another OpenWhy is using the memory. Try again in a moment.", "另一個 OpenWhy 正在使用記憶，請稍後再試。"),
     ("This Mac's disk is full. Nothing was changed. Make some room and try again.", "這台 Mac 的磁碟滿了，沒有改動任何內容。請清出空間再試。"),
     ("The memory can't be used. Nothing was changed: {}", "記憶無法使用，沒有改動任何內容：{}"),
     ("Part of this answer looked like a password or private details, so it wasn't sent to the AI.", "這題有部分內容像密碼或個資，沒有送給 AI。"),
@@ -564,7 +573,7 @@ const ZH: &[(&str, &str)] = &[
     ("My own words", "我說的話"),
     ("Turn my microphone into text too", "也把我的麥克風轉成文字"),
     ("Ticks off the points you've made. Works without headphones: what your loudspeakers play is left out.", "講過的重點會自動打勾。不戴耳機也能用，會濾掉喇叭播放的聲音。"),
-    ("OpenIV may not use the microphone. Allow it in System Settings > Privacy & Security > Microphone.", "OpenIV 沒有麥克風權限。請到「系統設定 > 隱私權與安全性 > 麥克風」開啟。"),
+    ("OpenWhy may not use the microphone. Allow it in System Settings > Privacy & Security > Microphone.", "OpenWhy 沒有麥克風權限。請到「系統設定 > 隱私權與安全性 > 麥克風」開啟。"),
     ("Your microphone isn't heard: {}", "聽不到你的麥克風：{}"),
     ("What do they speak?", "對方說哪種語言？"),
     ("Chinese", "中文"),
@@ -659,7 +668,7 @@ const ZH: &[(&str, &str)] = &[
     ("Camera Adjustments", "攝影機調整"),
     ("No camera connected.", "沒有連接攝影機。"),
     ("Picture", "畫面"),
-    ("Adjusted by OpenIV: in the preview and the recording", "由 OpenIV 調整，預覽和錄影都會套用"),
+    ("Adjusted by OpenWhy: in the preview and the recording", "由 OpenWhy 調整，預覽和錄影都會套用"),
     ("White bal.", "白平衡"),
     (
         "White balance in kelvin. 5600 K keeps the camera's color; lower is cooler, higher is warmer, as on a camera.",
@@ -668,7 +677,7 @@ const ZH: &[(&str, &str)] = &[
     ("Tint", "色調"),
     ("Green (left) to magenta (right)", "往左偏綠，往右偏洋紅"),
     ("Exposure", "曝光"),
-    ("In stops, applied by OpenIV", "單位為 EV (曝光級數)，由 OpenIV 套用"),
+    ("In stops, applied by OpenWhy", "單位為 EV (曝光級數)，由 OpenWhy 套用"),
     ("Brightness", "亮度"),
     ("Contrast", "對比"),
     ("Saturation", "飽和度"),
@@ -677,8 +686,8 @@ const ZH: &[(&str, &str)] = &[
     ("Denoise", "降噪"),
     ("Noise reduction on top of the camera's own", "在攝影機本身的降噪之外再加強"),
     (
-        "OpenIV can't set shutter speed or ISO over USB. Use Exposure instead.",
-        "OpenIV 無法透過 USB 設定快門或 ISO，請改用「曝光」。",
+        "OpenWhy can't set shutter speed or ISO over USB. Use Exposure instead.",
+        "OpenWhy 無法透過 USB 設定快門或 ISO，請改用「曝光」。",
     ),
     ("Lens", "鏡頭"),
     ("Set on the camera itself over USB", "透過 USB 直接設定攝影機"),
@@ -697,13 +706,13 @@ const ZH: &[(&str, &str)] = &[
     ("Thirds grid", "三分格線"),
     ("Osmo studio (5600K)", "Osmo 棚拍 (5600K)"),
     (
-        "White balance {} K, sharpness -1, autofocus, zebras and grid on; noise reduction off (OpenIV can't lower the camera's own). Zoom and roll stay.",
+        "White balance {} K, sharpness -1, autofocus, zebras and grid on; noise reduction off (OpenWhy can't lower the camera's own). Zoom and roll stay.",
         "白平衡 {} K、銳利度 -1，開啟自動對焦、斑馬紋與格線；關閉降噪 (無法降低攝影機本身的降噪)。變焦與旋轉不變。",
     ),
     ("Defaults", "預設值"),
     (
-        "Back to the camera's own picture: OpenIV's adjustments off, the camera's controls to their defaults, guides off",
-        "恢復攝影機原本的畫面：關閉 OpenIV 的調整與輔助線，攝影機控制項回到預設值",
+        "Back to the camera's own picture: OpenWhy's adjustments off, the camera's controls to their defaults, guides off",
+        "恢復攝影機原本的畫面：關閉 OpenWhy 的調整與輔助線，攝影機控制項回到預設值",
     ),
     ("Reset", "重設"),
     // Camera overlay
@@ -741,8 +750,8 @@ const ZH: &[(&str, &str)] = &[
     ("Disk full", "磁碟已滿"),
     ("{} of recording", "可錄 {}"),
     (
-        "At least this long at these settings. A quiet screen takes less room. OpenIV saves the file and stops before the disk is full.",
-        "以目前設定至少可錄這麼久；畫面變化少時更省空間。磁碟快滿時，OpenIV 會先存檔再停止。",
+        "At least this long at these settings. A quiet screen takes less room. OpenWhy saves the file and stops before the disk is full.",
+        "以目前設定至少可錄這麼久；畫面變化少時更省空間。磁碟快滿時，OpenWhy 會先存檔再停止。",
     ),
     ("{} h", "{} 小時"),
     ("{} h 30 min", "{} 小時 30 分鐘"),
@@ -762,7 +771,7 @@ const ZH: &[(&str, &str)] = &[
     ("Save Replay", "儲存重播"),
     ("{} s · {} in memory", "{} 秒 · 記憶體 {}"),
     // Settings window
-    ("OpenIV Settings", "OpenIV 設定"),
+    ("OpenWhy Settings", "OpenWhy 設定"),
     ("Settings", "設定"),
     ("Settings are locked while recording.", "錄影時無法變更設定。"),
     ("GENERAL", "一般"),
@@ -816,22 +825,22 @@ const ZH: &[(&str, &str)] = &[
     // Menus
     ("Start Recording", "開始錄影"),
     ("Stop Recording", "停止錄影"),
-    ("Show OpenIV Window", "顯示 OpenIV 視窗"),
+    ("Show OpenWhy Window", "顯示 OpenWhy 視窗"),
     ("Reveal Last Recording", "在 Finder 顯示上次錄影"),
     ("Open Recordings Folder", "打開錄影資料夾"),
     ("Global hotkey: ⇧⌘R", "全域快速鍵：⇧⌘R"),
     ("Global hotkey ⇧⌘R unavailable", "全域快速鍵 ⇧⌘R 無法使用"),
-    ("Quit OpenIV", "結束 OpenIV"),
+    ("Quit OpenWhy", "結束 OpenWhy"),
     ("Hide Others", "隱藏其他"),
-    ("About OpenIV", "關於 OpenIV"),
-    ("Hide OpenIV", "隱藏 OpenIV"),
+    ("About OpenWhy", "關於 OpenWhy"),
+    ("Hide OpenWhy", "隱藏 OpenWhy"),
     ("Show All", "顯示全部"),
     ("Minimize", "縮到最小"),
     ("Close", "關閉"),
     // Banners, notices and notifications
     (
-        "{}: OpenIV needs permission for {}. Click Request Permissions, then allow OpenIV when macOS asks or in System Settings > Privacy & Security.",
-        "{}：OpenIV 需要「{}」權限。請按「要求權限」，然後在 macOS 詢問時允許，或到「系統設定 > 隱私權與安全性」開啟。",
+        "{}: OpenWhy needs permission for {}. Click Request Permissions, then allow OpenWhy when macOS asks or in System Settings > Privacy & Security.",
+        "{}：OpenWhy 需要「{}」權限。請按「要求權限」，然後在 macOS 詢問時允許，或到「系統設定 > 隱私權與安全性」開啟。",
     ),
     (", ", "、"),
     ("Screen & System Audio Recording", "螢幕與系統錄音"),
@@ -842,7 +851,7 @@ const ZH: &[(&str, &str)] = &[
     ("another microphone", "另一個麥克風"),
     ("Using {} now", "現在使用 {}"),
     ("Your microphone was disconnected", "麥克風已中斷連接"),
-    ("OpenIV is using {} instead.", "OpenIV 改用 {}。"),
+    ("OpenWhy is using {} instead.", "OpenWhy 改用 {}。"),
     ("There is no other one, so the mic is silent until you connect it.", "沒有其他麥克風，重新連接前不會錄到麥克風聲音。"),
     ("{} was disconnected", "{} 已中斷連接"),
     ("The camera picture is frozen until you connect it again.", "重新連接前，攝影機畫面會停在最後一格。"),
@@ -851,15 +860,15 @@ const ZH: &[(&str, &str)] = &[
     ("There is room for about {} more of recording.", "大約還能再錄 {}。"),
     ("macOS stopped the screen capture", "macOS 停止了螢幕擷取"),
     (
-        "OpenIV keeps trying to start it again. The recording shows the last picture until then.",
-        "OpenIV 會持續嘗試重新啟動，在那之前錄影會停在最後的畫面。",
+        "OpenWhy keeps trying to start it again. The recording shows the last picture until then.",
+        "OpenWhy 會持續嘗試重新啟動，在那之前錄影會停在最後的畫面。",
     ),
     ("The screen capture is back", "螢幕擷取已恢復"),
     ("The recording carried on.", "錄影沒有中斷。"),
     ("Starting the camera…", "正在啟動攝影機…"),
     ("Could not start the camera: {}", "無法啟動攝影機：{}"),
     ("You're muted", "麥克風已靜音"),
-    ("OpenIV hears you talking, but your mic is muted in the recording.", "偵測到你在說話，但錄影中的麥克風是靜音。"),
+    ("OpenWhy hears you talking, but your mic is muted in the recording.", "偵測到你在說話，但錄影中的麥克風是靜音。"),
     ("Replay: {}", "即時重播：{}"),
     ("Replay saved: {}", "已儲存重播：{}"),
     ("Replay: the writer crashed", "即時重播：寫入程式異常結束"),
@@ -869,7 +878,7 @@ const ZH: &[(&str, &str)] = &[
     ("{}.", "{}。"),
     ("Preview stopped: {}", "預覽已停止：{}"),
     // Errors that say why
-    ("the disk is almost full ({} free), so OpenIV saved the file", "磁碟快滿了 (剩 {})，OpenIV 已先存檔"),
+    ("the disk is almost full ({} free), so OpenWhy saved the file", "磁碟快滿了 (剩 {})，OpenWhy 已先存檔"),
     ("UPDATES", "更新"),
     ("Automatic updates", "自動更新"),
     ("Install new versions in the background", "在背景安裝新版"),
@@ -878,27 +887,27 @@ const ZH: &[(&str, &str)] = &[
     ("en_US", "zh_TW"),
     ("Update Now", "立即更新"),
     ("Check Now", "立即檢查"),
-    ("Move OpenIV to the Applications folder to get updates.", "請把 OpenIV 移到「應用程式」資料夾，才能更新。"),
-    ("The update installs once the replay buffer is off or OpenIV quits.", "關閉即時重播或結束 OpenIV 後就會安裝更新。"),
-    ("Installing an update; OpenIV reopens in a moment.", "正在安裝更新，OpenIV 稍後會重新打開。"),
+    ("Move OpenWhy to the Applications folder to get updates.", "請把 OpenWhy 移到「應用程式」資料夾，才能更新。"),
+    ("The update installs once the replay buffer is off or OpenWhy quits.", "關閉即時重播或結束 OpenWhy 後就會安裝更新。"),
+    ("Installing an update; OpenWhy reopens in a moment.", "正在安裝更新，OpenWhy 稍後會重新打開。"),
     ("Check for Updates…", "檢查更新…"),
     ("Not checked yet", "尚未檢查"),
     ("Last checked: {}", "上次檢查：{}"),
     ("{} is available", "有新版 {}"),
-    ("{} is downloaded and installs when the Mac is idle or OpenIV quits.", "{} 已下載，會在 Mac 閒置或結束 OpenIV 時安裝。"),
+    ("{} is downloaded and installs when the Mac is idle or OpenWhy quits.", "{} 已下載，會在 Mac 閒置或結束 OpenWhy 時安裝。"),
     ("This build can't update itself. Get new versions from GitHub.", "這個版本無法自動更新，請到 GitHub 下載新版。"),
     ("Checked at launch and once a day, only by reading the list of versions on GitHub. Updates never interrupt a recording.",
         "開啟時和每天檢查一次，只會向 GitHub 讀取版本清單。更新不會中斷錄影。"),
-    ("OpenIV {} is available", "OpenIV {} 可以更新了"),
+    ("OpenWhy {} is available", "OpenWhy {} 可以更新了"),
     ("Click to see what's new and update.", "按一下查看更新內容並安裝。"),
-    ("OpenIV was updated to {}", "OpenIV 已更新到 {}"),
+    ("OpenWhy was updated to {}", "OpenWhy 已更新到 {}"),
     ("Your settings are as they were.", "你的設定都保留著。"),
-    ("OpenIV will update later", "OpenIV 稍後更新"),
+    ("OpenWhy will update later", "OpenWhy 稍後更新"),
     ("The update installs once the recording is saved.", "錄影存檔後就會安裝更新。"),
     ("the recorded window was closed", "錄製中的視窗已關閉"),
     ("the display is not connected or not awake", "螢幕沒有連接或已進入睡眠"),
     ("screen sharing was stopped from the menu bar", "已從選單列停止螢幕分享"),
-    ("no camera found (see `openiv devices`)", "找不到攝影機"),
+    ("no camera found (see `openwhy devices`)", "找不到攝影機"),
     ("no screen frames were captured, nothing written", "沒有擷取到螢幕畫面，因此沒有存檔"),
     ("not enough disk space: {} free leaves less than a minute of recording at these settings", "磁碟空間不足：剩下 {}，以目前設定錄不到一分鐘"),
     ("the replay buffer is off", "即時重播沒有開啟"),
@@ -949,11 +958,69 @@ const ZH: &[(&str, &str)] = &[
     ("Make Choices", "產生選項"),
     ("Make New Choices", "重新產生選項"),
     ("The text you looked over and sent goes to Claude once more. It costs at most US${}.", "你看過並送出的那份內容會再送給 Claude 一次，最多花費 US${}。"),
+    // A build for the service: see `interview::service`.
+    ("You are signed out, so there are no suggestions. Text and cards go on. Sign in again before the next interview.", "你已登出，這場不會有 AI 建議；逐字稿和經歷卡照常。下次面試前請重新登入。"),
+    ("There are no interviews left, so there are no suggestions. Text and cards go on.", "沒有剩餘場次，這場不會有 AI 建議；逐字稿和經歷卡照常。"),
+    ("Today's uses are used up. There are more tomorrow. Text and cards go on.", "今天的使用次數已用完，明天可以再用；逐字稿和經歷卡照常。"),
+    ("Today's limit for the AI is reached. It works again tomorrow. Text and cards go on.", "今天的 AI 用量已達上限，明天恢復；逐字稿和經歷卡照常。"),
+    ("Too many questions in a short time. It goes on in a moment.", "短時間內問了太多題，稍後會自動繼續。"),
+    ("This connection to the AI is over, or too many are open at once. Text and cards go on.", "和 AI 的這次連線已經結束，或同時開了太多個；逐字稿和經歷卡照常。"),
+    ("That was too much to send at once. Send less and try again.", "一次送出的內容太多，請減少後再試。"),
+    ("The AI didn't answer. Try again in a moment.", "AI 沒有回應，請稍後再試。"),
+    ("The service isn't available right now. Try again in a moment.", "服務暫時無法使用，請稍後再試。"),
+    ("The service can't be reached. Check the network and try again.", "連不上服務，請檢查網路後再試。"),
+    ("The service couldn't do this. Try again later.", "服務沒辦法處理這一次，請稍後再試。"),
+    ("The browser didn't come back in time. Sign in again.", "等不到瀏覽器完成登入，請再登入一次。"),
+    ("Signing in was cancelled.", "已取消登入。"),
+    ("Signing in didn't work. Sign in again.", "登入沒有成功，請再登入一次。"),
+    ("The sign-in can't be kept in this Mac's keychain, so you aren't signed in.", "登入資料存不進這台 Mac 的鑰匙圈，所以沒有登入。"),
+    ("An interview is running. End it before you delete the account.", "面試還在進行中，請先結束再刪除帳號。"),
+    ("That isn't the account's email address.", "輸入的 Email 和帳號不同。"),
+    ("Sign In", "登入"),
+    ("Sign in with Google in your browser. Without it, the text and your cards still work.", "用瀏覽器以 Google 帳號登入。沒登入時，逐字稿和經歷卡照常可用。"),
+    ("Waiting for the browser…", "等待瀏覽器完成登入…"),
+    ("{} interviews left", "還有 {} 場"),
+    ("An interview counts once its first suggestion appears. Practice and preparation don't count.", "第一個 AI 建議出現時才扣一場；練習和事前準備不扣場。"),
+    ("No interviews left", "沒有剩餘場次"),
+    ("Practice and preparation still work.", "練習和事前準備仍然可以使用。"),
+    ("Sign Out", "登出"),
+    ("Delete Account", "刪除帳號"),
+    ("This deletes the account and its data, and can't be undone. Records of payments and invoices are kept as the law requires.", "帳號和資料會刪除，無法復原；付款與發票紀錄依法保留。"),
+    ("The {} interviews you have left are lost, including those you paid for.", "剩下的 {} 場會一併作廢，包含已付款的場次。"),
+    ("Your cards and saved interviews stay on this Mac. Delete them here yourself if you don't need them.", "這台 Mac 上的經歷卡和面試紀錄不會刪除；不需要時請自己刪。"),
+    ("To confirm, type {}", "請輸入 {} 確認"),
+    ("Delete for Good", "永久刪除"),
+    ("To start, sign in above.", "請先在上方登入，才能開始。"),
+    ("Sign in first, or add the cards by hand.", "請先登入，或手動新增經歷卡。"),
+    ("Sign in for the full check. What is below was found on this Mac.", "登入後才能完整審查。下面是在這台 Mac 上先檢查到的。"),
+    ("You are signed out on this Mac, and nothing of it is kept here. The service couldn't be told.", "這台 Mac 已登出，登入資料也已清除；但沒能通知服務。"),
+    ("The account is deleted.", "帳號已刪除。"),
+    ("You are signed out. Sign in to go on.", "你已登出，請登入後再繼續。"),
+    ("There are no interviews left. Practice and preparation still work.", "沒有剩餘場次；練習和事前準備仍然可以使用。"),
+    ("Too many questions in a short time. Try again in a moment.", "短時間內問了太多題，請稍後再試。"),
+    ("The sign-in can't be read from this Mac's keychain. Allow OpenWhy to use it, then try again.", "讀不到這台 Mac 鑰匙圈裡的登入資料，請允許 OpenWhy 使用後再試。"),
+    ("The account may already be deleted. Try again in a moment, or sign in again to see.", "帳號可能已經刪除，目前還無法確認。請稍後再試，或重新登入查看。"),
+    ("Keep Going (Uses 1 More Interview)", "繼續建議（會再用 1 場）"),
+    ("Opening another one…", "正在重新連線…"),
+    ("It goes to OpenWhy's service first, then to Claude. The service doesn't keep your questions, answers or resume.", "內容會先經過 OpenWhy 的服務再送給 Claude；服務不保存題目、回答與履歷。"),
+    ("Faster, understands less", "速度較快，理解力較低"),
+    ("Sends your cards and this interview's job to Claude.", "會把經歷卡和這次的職缺送給 Claude。"),
+    ("Sends your cards, the resume you just read and this interview's job to Claude.", "會把經歷卡、剛讀取的履歷和這次的職缺送給 Claude。"),
+    ("This is the end of the text.", "全文到這裡結束。"),
+    ("Look it over first: the text above goes to Claude, which makes drafts of cards from it.", "請先檢查：上面的文字會送到 Claude 整理成經歷卡草稿。"),
+    ("Claude thinks of {} questions, this Mac says them aloud, and you answer.", "Claude 出 {} 題，由這台 Mac 唸出來，你用說的回答。"),
+    ("Sends the whole text and your cards to Claude.", "把整場文字和你的經歷卡送到 Claude。"),
+    ("It is only scored if you allow the microphone: the questions, your answers and the job go to Claude.", "允許麥克風後才會評分：題目、你的回答和職缺會送給 Claude。"),
+    ("When it ends it is scored by itself: the questions, your answers and the job go to Claude.", "結束後會自動評分：題目、你的回答和職缺會送給 Claude。"),
+    ("Only what you said goes to Claude, not what they said or asked. Nothing is remembered until you confirm it.", "只把你說的話送給 Claude，不送對方說的話和題目。你確認之前，什麼都不會記住。"),
+    ("The text you looked over and sent goes to Claude once more.", "你看過並送出的那份內容會再送給 Claude 一次。"),
+    ("If you leave now you won't see the score.", "離開就看不到分數。"),
+    ("If you leave now it stops, and nothing it found is kept.", "現在離開就會停止，找到的不會保留。"),
     ("Claude is making choices…", "Claude 正在整理選項…"),
     ("Next", "下一題"),
     ("There are no new choices: {}", "沒有新的選項：{}"),
     ("It found nothing in your text that answers these questions. You can put it into a list, one thing to a line, and paste it again, or write the answers yourself.", "在你的資料裡找不到能回答這些題目的句子。可以把內容整理成條列，一行一件事，再貼一次；也可以自己寫。"),
-    ("To pick from sentences of your own, use “From an AI's Memory…” below first. OpenIV forgets what you sent when it quits: after that, import it again.", "想從自己說過的話裡挑選，請先用下方的「導入 AI 記憶…」。你送出的內容不會存檔，重開 OpenIV 後要重新導入。"),
+    ("To pick from sentences of your own, use “From an AI's Memory…” below first. OpenWhy forgets what you sent when it quits: after that, import it again.", "想從自己說過的話裡挑選，請先用下方的「導入 AI 記憶…」。你送出的內容不會存檔，重開 OpenWhy 後要重新導入。"),
     ("All six are filled in", "6 題都填好了"),
     ("Open to Change", "展開修改"),
     ("There is another card with this title. What shows here is the first one under “My experience cards”.", "還有一張同標題的卡片。這裡顯示的是「我的經歷卡」裡的第一張。"),
@@ -1059,11 +1126,11 @@ mod tests {
     fn everything_in_the_windows_and_menus_is_translated() {
         // Names, units and what isn't shown.
         let same = [
-            "OpenIV", "HEVC", "H264", "Hevc", "Prores", "H.264", "ProRes 422", "ProRes 422 (.mov)", "HEVC (H.265)", "QuickTime (.mov)",
+            "OpenWhy", "HEVC", "H264", "Hevc", "Prores", "H.264", "ProRes 422", "ProRes 422 (.mov)", "HEVC (H.265)", "QuickTime (.mov)",
             "MPEG-4 (.mp4)", "HOME", "REC_DEBUG_PREVIEW", "RecMenuTarget", "4K", "Sonnet 5.6", "Haiku 5.5", "US$", "US${:.2}",
         ];
         let known: std::collections::HashSet<&str> = ZH.iter().map(|(en, _)| *en).collect();
-        let missing: Vec<String> = [include_str!("app/ui.rs"), include_str!("app/menubar.rs"), include_str!("app/interview.rs"), include_str!("app/interview/score_view.rs"), include_str!("app/interview/facts_view.rs")]
+        let missing: Vec<String> = [include_str!("app/ui.rs"), include_str!("app/menubar.rs"), include_str!("app/interview.rs"), include_str!("app/interview/score_view.rs"), include_str!("app/interview/facts_view.rs"), include_str!("app/interview/account_view.rs")]
             .iter()
             .flat_map(|src| literals(src))
             .filter(|l| l.chars().next().is_some_and(|c| c.is_uppercase()) || l.contains(' '))
@@ -1086,7 +1153,7 @@ mod tests {
                     let Some(rest) = src[i + call.len()..].trim_start().strip_prefix('"') else { continue };
                     if own_name {
                         let key = rest.split('"').next().unwrap();
-                        assert!(known.contains(key) || key == "OpenIV", "no Chinese for {key:?}");
+                        assert!(known.contains(key) || key == "OpenWhy", "no Chinese for {key:?}");
                         found += 1;
                     }
                 }
@@ -1113,12 +1180,12 @@ mod tests {
     /// egui's own widgets don't translate: their text must come through t.
     #[test]
     fn no_text_goes_to_egui_untranslated() {
-        let ui = [include_str!("app/mod.rs"), include_str!("app/ui.rs"), include_str!("app/widgets.rs"), include_str!("app/preview.rs"), include_str!("app/interview.rs"), include_str!("app/interview/score_view.rs"), include_str!("app/interview/facts_view.rs")].map(code).concat();
+        let ui = [include_str!("app/mod.rs"), include_str!("app/ui.rs"), include_str!("app/widgets.rs"), include_str!("app/preview.rs"), include_str!("app/interview.rs"), include_str!("app/interview/score_view.rs"), include_str!("app/interview/facts_view.rs"), include_str!("app/interview/account_view.rs")].map(code).concat();
         for call in ["ui.label(\"", ".button(\"", "Button::new(\"", "RichText::new(\"", "on_hover_text(\"", "hint_text(\""] {
             for (i, _) in ui.match_indices(call) {
                 let text = ui[i + call.len()..].split('"').next().unwrap();
                 let words = text.chars().filter(|c| c.is_alphabetic()).count() > 1;
-                assert!(!words || ["OpenIV", "5000K"].contains(&text), "{call}{text}: not through t");
+                assert!(!words || ["OpenWhy", "5000K"].contains(&text), "{call}{text}: not through t");
             }
         }
     }

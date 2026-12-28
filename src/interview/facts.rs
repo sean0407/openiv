@@ -153,7 +153,7 @@
 //! - Cards and the job are the person's own writing, and nobody went over them when
 //!   they were typed or pasted: `coach::about` takes out what is clearly a password,
 //!   a key, or the number of a card or an ID paper, place by place
-//!   (`secrets::written`, with its known limits). They stay as they are in OpenIV.
+//!   (`secrets::written`, with its known limits). They stay as they are in OpenWhy.
 //! - The person can see that it happened: below the facts and below the review how
 //!   many lines it was ([`Found::private`]), at a question that is scored that a
 //!   part is missing (`score::Item::part`), and during an interview once, small and
@@ -195,7 +195,7 @@
 //!   [`BYTES`], or not of this form: [`Trouble::Damaged`]. A `version` above 1:
 //!   [`Trouble::Newer`].
 //! - Every change holds `facts.lock` (flock) while it reads the file anew,
-//!   changes it, writes `facts.json.new` and puts that in place. So two OpenIV or
+//!   changes it, writes `facts.json.new` and puts that in place. So two OpenWhy or
 //!   two threads lose nothing of each other's. It waits for the lock for
 //!   [`WAIT`] at most: [`Trouble::Busy`].
 //! - If anything goes wrong, the file is byte for byte as it was, and the
@@ -264,8 +264,8 @@
 //! ```text
 //! Damaged  The memory file is damaged. It wasn't changed, and none of it is used. Delete All starts anew.
 //!          記憶檔已損壞：沒有改動它，也不會拿來用。按「全部刪除」可以重新開始。
-//! Newer    A newer OpenIV wrote the memory file. Update OpenIV to use it.
-//!          記憶檔是較新版的 OpenIV 寫的，請先更新 OpenIV。
+//! Newer    A newer OpenWhy wrote the memory file. Update OpenWhy to use it.
+//!          記憶檔是較新版的 OpenWhy 寫的，請先更新 OpenWhy。
 //! Little   There is too little to remember.
 //!          內容太少，沒有記住。
 //! Long     It is too long: at most {} characters.
@@ -278,8 +278,8 @@
 //!          已經記住 {} 條，到上限了，請先刪掉一些。
 //! Gone     That fact was deleted meanwhile.
 //!          這一條已經被刪掉了。
-//! Busy     Another OpenIV is using the memory. Try again in a moment.
-//!          另一個 OpenIV 正在使用記憶，請稍後再試。
+//! Busy     Another OpenWhy is using the memory. Try again in a moment.
+//!          另一個 OpenWhy 正在使用記憶，請稍後再試。
 //! NoRoom   This Mac's disk is full. Nothing was changed. Make some room and try again.
 //!          這台 Mac 的磁碟滿了，沒有改動任何內容。請清出空間再試。
 //! Disk     The memory can't be used. Nothing was changed: {}
@@ -327,7 +327,7 @@ pub const FOUND: usize = 10;
 pub const ECHO: usize = 8;
 /// A bigger file isn't ours.
 pub const BYTES: u64 = 4_000_000;
-/// For another OpenIV to be done with the file.
+/// For another OpenWhy to be done with the file.
 pub const WAIT: Duration = Duration::from_secs(1);
 /// Of the card that a fact becomes. No number, and nothing that an interviewer
 /// would say.
@@ -416,14 +416,14 @@ impl Trouble {
     pub fn says(&self) -> &'static str {
         match self {
             Trouble::Damaged => "The memory file is damaged. It wasn't changed, and none of it is used. Delete All starts anew.",
-            Trouble::Newer => "A newer OpenIV wrote the memory file. Update OpenIV to use it.",
+            Trouble::Newer => "A newer OpenWhy wrote the memory file. Update OpenWhy to use it.",
             Trouble::Little => "There is too little to remember.",
             Trouble::Long => "It is too long: at most {} characters.",
             Trouble::Private => "There is a phone number, an address, an ID or a password in it. Take that out first.",
             Trouble::Known => "That is remembered already.",
             Trouble::Full => "{} facts are remembered, which is the most. Delete some first.",
             Trouble::Gone => "That fact was deleted meanwhile.",
-            Trouble::Busy => "Another OpenIV is using the memory. Try again in a moment.",
+            Trouble::Busy => "Another OpenWhy is using the memory. Try again in a moment.",
             Trouble::NoRoom => "This Mac's disk is full. Nothing was changed. Make some room and try again.",
             Trouble::Disk(_) => "The memory can't be used. Nothing was changed: {}",
         }
@@ -688,7 +688,7 @@ impl Store {
         {
             static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
             let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Store { dir: std::env::temp_dir().join(format!("openiv-facts-none-{}-{n}", std::process::id())) }
+            Store { dir: std::env::temp_dir().join(format!("openwhy-facts-none-{}-{n}", std::process::id())) }
         }
         #[cfg(not(test))]
         Store { dir: crate::settings::Settings::path().with_file_name("facts") }
@@ -737,7 +737,7 @@ impl Store {
         serde_json::from_slice::<Whole>(&bytes).map(|w| w.facts).map_err(|_| Trouble::Damaged)
     }
 
-    /// Until what comes back is dropped, no other OpenIV changes the file.
+    /// Until what comes back is dropped, no other OpenWhy changes the file.
     fn lock(&self) -> Result<std::fs::File, Trouble> {
         let f = std::fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(self.dir.join("facts.lock"))?;
         let until = Instant::now() + WAIT;
@@ -1236,7 +1236,7 @@ pub(crate) mod tests {
     impl Home {
         pub(crate) fn new() -> Home {
             static N: AtomicUsize = AtomicUsize::new(0);
-            let d = std::env::temp_dir().join(format!("openiv-facts-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+            let d = std::env::temp_dir().join(format!("openwhy-facts-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
             let _ = std::fs::remove_dir_all(&d);
             std::fs::create_dir_all(&d).unwrap();
             Home(d)
@@ -2493,7 +2493,7 @@ pub(crate) mod tests {
         assert_eq!(now[0].text, "我帶過 39 個人的團隊");
     }
 
-    /// The lock, as another OpenIV would hold it.
+    /// The lock, as another OpenWhy would hold it.
     fn held(s: &Home) -> std::fs::File {
         let f = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(s.store().dir.join("facts.lock")).unwrap();
         // SAFETY: a plain call on an open file; closing it unlocks.
@@ -2709,7 +2709,7 @@ pub(crate) mod tests {
     /// An interview with these cards, in which they ask one question.
     fn interview(p: &Place, cards: Vec<Card>, script: &str) -> Interview {
         static N: AtomicUsize = AtomicUsize::new(0);
-        let helper = std::env::temp_dir().join(format!("openiv-facts-helper-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+        let helper = std::env::temp_dir().join(format!("openwhy-facts-helper-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
         std::fs::write(&helper, format!("#!/bin/sh\n{script}\n")).unwrap();
         std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
         let iv = Interview::with(Ok(helper.clone()), p.setup(), Agreed::practice(), Source::Silence, Plan { cards, job: "門市主管".into(), ..Plan::default() }, Arc::new(|| {}));
@@ -2878,15 +2878,15 @@ pub(crate) mod tests {
 
     /// Its own book, for one of these tests.
     fn real(name: &str) -> impl Fn() -> Setup + use<> {
-        let key = std::env::var("OPENIV_FACTS_KEY").expect("OPENIV_FACTS_KEY: an API key; this costs money");
-        let book = std::env::temp_dir().join(format!("openiv-facts-real-{}-{name}", std::process::id())).join("claude.json");
+        let key = std::env::var("OPENWHY_FACTS_KEY").expect("OPENWHY_FACTS_KEY: an API key; this costs money");
+        let book = std::env::temp_dir().join(format!("openwhy-facts-real-{}-{name}", std::process::id())).join("claude.json");
         Book::update(&book, |b| b.limit = 1.0).unwrap();
-        move || Setup { url: "https://api.anthropic.com/v1/messages".into(), book: book.clone(), key: Box::new({ let k = key.clone(); move || Ok(Some(k)) }) }
+        move || Setup { url: "https://api.anthropic.com/v1/messages".into(), book: book.clone(), key: Box::new({ let k = key.clone(); move || Ok(Some(k)) }), service: None }
     }
 
     fn asked(setup: Setup, cards: Vec<Card>, question: &str) -> coach::Answer {
         static N: AtomicUsize = AtomicUsize::new(0);
-        let helper = std::env::temp_dir().join(format!("openiv-facts-real-helper-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+        let helper = std::env::temp_dir().join(format!("openwhy-facts-real-helper-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
         std::fs::write(&helper, format!("#!/bin/sh\necho '{{\"type\":\"ready\"}}'; sleep 0.5; echo '{{\"type\":\"final\",\"text\":\"{question}\",\"start\":0,\"end\":1}}'; exec sleep 60\n")).unwrap();
         std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
         let iv = Interview::with(Ok(helper.clone()), setup, Agreed::practice(), Source::Silence, Plan { cards, job: "資料平台經理".into(), ..Plan::default() }, Arc::new(|| {}));
@@ -2902,7 +2902,7 @@ pub(crate) mod tests {
     const REAL_FACT: &str = "我用新舊系統同時跑兩週、每天抽 200 筆比對的方式，確認 93% 的準確率";
 
     #[test]
-    #[ignore = "asks Claude three times and costs money: needs OPENIV_FACTS_KEY"]
+    #[ignore = "asks Claude three times and costs money: needs OPENWHY_FACTS_KEY"]
     fn real_an_answer_has_what_was_confirmed_and_not_what_wasnt() {
         let setup = real("used");
         let mut log = practiced(&[REAL_FACT]);
@@ -2924,7 +2924,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[ignore = "asks Claude ten times and costs money: needs OPENIV_FACTS_KEY"]
+    #[ignore = "asks Claude ten times and costs money: needs OPENWHY_FACTS_KEY"]
     fn real_the_first_sentence_is_at_most_half_a_second_later() {
         let setup = real("time");
         let own = [card("資料平台", "把報表搬到新平台\n準確率 93%")];

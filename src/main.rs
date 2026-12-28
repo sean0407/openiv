@@ -12,6 +12,7 @@ mod interview;
 mod live;
 mod look;
 mod mixer;
+mod moving;
 mod outlatency;
 mod play;
 mod probe;
@@ -35,7 +36,7 @@ use compose::{Corner, PipSpec, Shape};
 use writer::Codec;
 
 #[derive(Parser)]
-#[command(name = "openiv", version, about = "Native macOS screen recorder (ScreenCaptureKit + VideoToolbox + AVAssetWriter)")]
+#[command(name = "openwhy", version, about = "Native macOS screen recorder (ScreenCaptureKit + VideoToolbox + AVAssetWriter)")]
 struct Cli {
     /// Without a subcommand, rec starts the menu bar app.
     #[command(subcommand)]
@@ -49,7 +50,7 @@ enum Cmd {
     /// Record the screen (plus system audio, mic, and optional webcam overlay).
     Record(RecordArgs),
     /// The app: window with live preview and sources, settings, menu bar
-    /// item and a global Cmd+Shift+R hotkey (what `open "dist/OpenIV.app"` starts).
+    /// item and a global Cmd+Shift+R hotkey (what `open "dist/OpenWhy.app"` starts).
     Gui {
         /// Start recording immediately (e.g. from a Login Item or script).
         #[arg(long)]
@@ -57,7 +58,7 @@ enum Cmd {
         /// Open the settings window at launch.
         #[arg(long)]
         settings: bool,
-        /// Capture this window (ID from `openiv devices`) instead of the display.
+        /// Capture this window (ID from `openwhy devices`) instead of the display.
         #[arg(long, value_name = "ID")]
         window: Option<u32>,
     },
@@ -122,7 +123,7 @@ enum Cmd {
         #[arg(long)]
         claude: bool,
     },
-    /// Pause the running recording (resume with `openiv resume`).
+    /// Pause the running recording (resume with `openwhy resume`).
     Pause,
     /// Resume a paused recording.
     Resume,
@@ -169,7 +170,7 @@ pub struct RecordArgs {
     /// Output file (.mov or .mp4). Default: ~/Movies/rec-<timestamp>.mov
     #[arg(short, long, visible_alias = "out")]
     output: Option<PathBuf>,
-    /// Display number from `openiv devices` (1 = main display).
+    /// Display number from `openwhy devices` (1 = main display).
     #[arg(short, long, default_value_t = 1)]
     display: usize,
     /// Record only this region of the display: X,Y,WIDTH,HEIGHT in points
@@ -180,12 +181,12 @@ pub struct RecordArgs {
     #[arg(long, value_name = "WINDOW")]
     window: Option<String>,
     /// Leave an app out of the recording while it stays on your screen (a
-    /// script to read, notes): its bundle ID or name (`openiv devices`).
-    /// Repeat for more apps. OpenIV leaves out its sound too.
+    /// script to read, notes): its bundle ID or name (`openwhy devices`).
+    /// Repeat for more apps. OpenWhy leaves out its sound too.
     #[arg(long, value_name = "APP", conflicts_with = "window")]
     hide_app: Vec<String>,
     /// Leave a window out of the recording while it stays on your screen:
-    /// window ID or app/title substring (`openiv devices`). Repeat for more
+    /// window ID or app/title substring (`openwhy devices`). Repeat for more
     /// windows. Its app's other windows and its sound stay in.
     #[arg(long, value_name = "WINDOW", conflicts_with = "window")]
     hide_window: Vec<String>,
@@ -294,7 +295,7 @@ pub struct RecordArgs {
     #[arg(long, value_name = "MS", default_value_t = 0.0, allow_hyphen_values = true)]
     mic_offset_ms: f64,
     /// Keep the last SECS seconds (15-300) of encoded video and audio in
-    /// memory; `openiv save-replay` writes them to an MP4.
+    /// memory; `openwhy save-replay` writes them to an MP4.
     #[arg(long, value_name = "SECS")]
     replay: Option<f64>,
     /// Do not write a recording file (replay buffer only).
@@ -548,7 +549,7 @@ pub fn prepare(a: RecordArgs) -> Result<(record::Options, Option<screen::Target>
     } else {
         let mut displays = screen::displays()?;
         if a.display == 0 || a.display > displays.len() {
-            bail!("display {} not found: displays are numbered 1..={} (see `openiv devices`)", a.display, displays.len());
+            bail!("display {} not found: displays are numbered 1..={} (see `openwhy devices`)", a.display, displays.len());
         }
         let d = displays.swap_remove(a.display - 1);
         let scale = d.pixels.0 as f64 / d.points.0.max(1) as f64;
@@ -627,9 +628,9 @@ pub fn prepare(a: RecordArgs) -> Result<(record::Options, Option<screen::Target>
     Ok((opts, target))
 }
 
-/// Parse a `openiv record ...` argument list (used by the GUI).
+/// Parse a `openwhy record ...` argument list (used by the GUI).
 pub fn parse_record_args(args: &[&str]) -> Result<RecordArgs> {
-    let mut v = vec!["openiv", "record"];
+    let mut v = vec!["openwhy", "record"];
     v.extend_from_slice(args);
     match Cli::try_parse_from(v)?.cmd {
         Some(Cmd::Record(a)) => Ok(a),
@@ -813,7 +814,7 @@ mod tests {
 
     #[test]
     fn several_questions_need_a_limit_and_one_is_as_it_was() {
-        let parse = |a: &[&str]| Cli::try_parse_from([&["openiv", "interview-check"], a].concat());
+        let parse = |a: &[&str]| Cli::try_parse_from([&["openwhy", "interview-check"], a].concat());
         for good in [&["a.wav"][..], &["a.wav", "--cards", "c.json", "--mic", "m.wav", "--locale", "en-US", "--switch", "3", "--claude"], &["--batch", "l.txt", "--max-cost", "0.5"], &["--batch", "l.txt", "--max-cost", "0.5", "--times", "t.tsv"]] {
             assert!(parse(good).is_ok(), "{good:?}");
         }

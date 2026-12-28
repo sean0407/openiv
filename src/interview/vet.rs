@@ -414,14 +414,14 @@ pub fn save(path: &Path, v: &Vet) -> Result<()> {
     Ok(())
 }
 
-/// `openiv material-check`: print what is found (self-test).
+/// `openwhy material-check`: print what is found (self-test).
 pub fn check(cards: &[Card], resume: &str, job: &str, cloud: bool) -> Result<()> {
     for b in basics(cards) {
         println!("basic {} [{}] {}", if b.first { "!" } else { "-" }, cards[b.card].title, b.text);
     }
     if cloud {
         println!("at most ${:.3}", sent(cards, resume, job).1);
-        let r = start(Setup::real(), cards, resume, job, &Vet::default(), std::sync::Arc::new(|| {}));
+        let r = start(Setup::of(super::service::Kind::Prep), cards, resume, job, &Vet::default(), std::sync::Arc::new(|| {}));
         while r.now().1 == super::import::State::Working {
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
@@ -599,7 +599,7 @@ mod tests {
     #[test]
     fn it_is_private_and_gone_when_deleted() {
         use std::os::unix::fs::PermissionsExt;
-        let p = std::env::temp_dir().join(format!("openiv-material-{}.json", std::process::id()));
+        let p = std::env::temp_dir().join(format!("openwhy-material-{}.json", std::process::id()));
         assert_eq!(load(&p).unwrap(), Vet::default());
         let v = read("- [角色] 協助導入新系統 || 看不出你做什麼 || 你負責哪一段", &[], RESUME, "", &[]);
         save(&p, &v).unwrap();

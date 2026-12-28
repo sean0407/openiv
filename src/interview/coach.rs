@@ -18,7 +18,8 @@ use serde_json::{Value, json};
 
 use super::budget::{self, Book, Model, Purse, Reserved, Usage};
 use super::cards::{Card, POINTS};
-use super::claude::{Call, Client, KEY, Out, Trouble};
+use super::claude::{Call, Client, DIRECT, KEY, Out, Trouble};
+use super::service::{self, Backend, Seat};
 use super::look::Picture;
 use super::pace::{Clock, Real, SOON};
 use super::yours::NO_MERITS;
@@ -92,6 +93,18 @@ pub struct Answer {
     pub from: Option<f64>,
 }
 
+/// The session at the service is over in the middle of the interview (see
+/// `service`). Another one takes another interview, so that is up to them.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Offer {
+    #[default]
+    No,
+    /// They may have another one.
+    Open,
+    /// They want it, and it is on its way. Pressing it again changes nothing.
+    Taken,
+}
+
 /// What the coach shows, in the interview's log.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Shown {
@@ -104,6 +117,9 @@ pub struct Shown {
     pub warn: bool,
     /// Something was taken out of what went for this answer. Only the first time.
     pub private: bool,
+    /// It goes through the service: there is nothing to say about money.
+    pub free: bool,
+    pub offer: Offer,
 }
 
 /// Where it calls, and with what.
@@ -111,6 +127,9 @@ pub struct Setup {
     pub url: String,
     pub book: PathBuf,
     pub key: Box<dyn FnOnce() -> Result<Option<String>> + Send>,
+    /// Through the service instead, with neither of `url` and `key`: see
+    /// `service`.
+    pub service: Option<(super::service::Backend, super::service::Kind)>,
 }
 
 /// REC_CLAUDE_URL: a stand-in on this Mac for self-tests. It never gets the
@@ -140,17 +159,21 @@ impl Setup {
     pub fn real() -> Setup {
         if let Some(url) = stand_in() {
             // Its costs aren't real: not in the person's own book.
-            let book = if std::env::var_os("REC_SETTINGS").is_some() { Book::path() } else { std::env::temp_dir().join("openiv-claude-test.json") };
+            let book = if std::env::var_os("REC_SETTINGS").is_some() { Book::path() } else { std::env::temp_dir().join("openwhy-claude-test.json") };
             return match url {
-                Ok(url) => Setup { url, book, key: Box::new(|| Ok(Some("test".into()))) },
-                Err(e) => Setup { url: String::new(), book, key: Box::new(|| Err(e)) },
+                Ok(url) => Setup { url, book, key: Box::new(|| Ok(Some("test".into()))), service: None },
+                Err(e) => Setup { url: String::new(), book, key: Box::new(|| Err(e)), service: None },
             };
         }
         // A test never reads the person's key, asks Claude or costs anything.
         if cfg!(test) {
-            return Setup { url: "http://127.0.0.1:9/".into(), book: std::env::temp_dir().join("openiv-claude-test.json"), key: Box::new(|| Ok(None)) };
+            return Setup { url: "http://127.0.0.1:9/".into(), book: std::env::temp_dir().join("openwhy-claude-test.json"), key: Box::new(|| Ok(None)), service: None };
         }
-        Setup { url: "https://api.anthropic.com/v1/messages".into(), book: Book::path(), key: Box::new(|| KEY.read()) }
+        // Only `Setup::of` is any good in a build for the service.
+        if !DIRECT {
+            return Setup { url: String::new(), book: Book::path(), key: Box::new(|| Ok(None)), service: None };
+        }
+        Setup { url: "https://api.anthropic.com/v1/messages".into(), book: Book::path(), key: Box::new(|| KEY.read()), service: None }
     }
 }
 
@@ -172,6 +195,9 @@ const MORE: u64 = 1000;
 /// After this long without a call, one without words keeps Anthropic's cache,
 /// which lasts for five minutes.
 const WARM: Duration = Duration::from_secs(240);
+/// Through the service: how often to look whether the credentials run out. They
+/// are renewed in their last minute.
+const FRESH: Duration = Duration::from_secs(15);
 /// And so many of them without any new words.
 const ALONE: usize = 5;
 
@@ -332,6 +358,19 @@ fn warming(model: Model, cards: &[Card], job: &str) -> Value {
     body["max_tokens"] = 0.into();
     body["stream"] = false.into();
     body
+}
+
+/// The same for the service, which only takes streamed ones of a token or more:
+/// see `service::warm`.
+pub(super) fn one_word(model: Model, cards: &[Card], job: &str) -> Value {
+    let mut body = request(model, cards, job, "", None);
+    body["max_tokens"] = 1.into();
+    body
+}
+
+/// The cards that help. What is still missing on one is of no help now.
+pub(super) fn useful(cards: Vec<Card>) -> Vec<Card> {
+    cards.into_iter().filter(|c| !c.points.trim().is_empty()).map(|c| Card { missing: vec![], ..c }).collect()
 }
 
 /// The most it can cost: no text has more tokens than bytes, and a picture's
@@ -1287,9 +1326,17 @@ struct Asking {
     private: bool,
 }
 
+/// Whom it asks.
+enum Way {
+    Claude(Client),
+    /// The service. The session is there, or is asked for with the next question.
+    Service(Backend, service::Kind, Option<Seat>),
+}
+
 /// The coach's own state, apart from what it shows.
 struct Coach {
-    client: Client,
+    way: Way,
+    stop: Arc<AtomicBool>,
     book: PathBuf,
     cards: Vec<Card>,
     job: String,
@@ -1307,6 +1354,8 @@ struct Coach {
     /// What it may cost together with others.
     purse: Option<Arc<Purse>>,
     clock: Arc<dyn Clock>,
+    /// The session is over: nothing is asked until they want another.
+    shut: bool,
 }
 
 impl Coach {
@@ -1321,7 +1370,7 @@ impl Coach {
         let model = Book::load(&self.book)?.model;
         let body = request(model, &self.cards, &self.job, heard, picture);
         let private = hides(&body, heard);
-        let worst = worst(model, &body, picture);
+        let worst = self.worst(model, &body, picture);
         let Some(sent) = self.send(model, &body, worst, None)? else {
             self.show(|s| s.ai = Ai::Limit);
             return Ok(false);
@@ -1346,10 +1395,10 @@ impl Coach {
         let model = Book::load(&self.book)?.model;
         let body = request(model, &self.cards, &self.job, heard, picture);
         let private = hides(&body, heard);
-        let worst = worst(model, &body, picture);
+        let worst = self.worst(model, &body, picture);
         // It may get longer until it is over.
         let more = model.cost(Usage { cache_write: MORE * 3, ..Default::default() });
-        let after = longest(model, &self.cards, &self.job, picture).min(worst + more);
+        let after = if self.free() { 0.0 } else { longest(model, &self.cards, &self.job, picture).min(worst + more) };
         if let Some(sent) = self.send(model, &body, worst, Some(after))? {
             self.now = Some(Asking { sent, reading: Reading { screen: picture.is_some(), ..Reading::default() }, since, looked: picture.is_some_and(|p| !p.auto), fresh: true, early: Some(spoken), whole: false, private });
         }
@@ -1375,9 +1424,68 @@ impl Coach {
         Ok(())
     }
 
+    /// It isn't their money.
+    fn free(&self) -> bool {
+        matches!(self.way, Way::Service(..))
+    }
+
+    fn worst(&self, model: Model, body: &Value, picture: Option<&Picture>) -> f64 {
+        if self.free() { 0.0 } else { worst(model, body, picture) }
+    }
+
+    /// The session, which may have to be opened first.
+    fn sit(&mut self) -> Result<&Seat, service::Trouble> {
+        let Way::Service(backend, kind, seat) = &mut self.way else { return Err(service::Trouble::Other) };
+        if seat.is_none() {
+            *seat = Some(backend.seat(*kind, &self.stop)?);
+        }
+        seat.as_ref().ok_or(service::Trouble::Other)
+    }
+
+    /// The service says that the session is over. Returns whether there may be another.
+    fn shut(&mut self) -> bool {
+        let Way::Service(_, kind, seat) = &mut self.way else { return false };
+        if let Some(seat) = seat.take() {
+            seat.gone();
+        }
+        let (more, why) = (*kind == service::Kind::Interview, service::Trouble::Conflict.text());
+        self.shut = more;
+        self.show(|s| (s.ai, s.offer) = (Ai::Stopped(why.into()), if more { Offer::Open } else { Offer::No }));
+        more
+    }
+
+    /// They want another session. Returns false once there is no point in going on.
+    fn reopen(&mut self) -> bool {
+        let trouble = match self.sit() {
+            Ok(_) => {
+                self.shut = false;
+                self.show(|s| (s.ai, s.offer) = (Ai::Ready, Offer::No));
+                return true;
+            }
+            Err(t) => t,
+        };
+        // What passes doesn't take the button away; it has the same id next time.
+        let again = trouble == service::Trouble::Conflict || matches!(trouble.in_a_call(), Trouble::Later(..));
+        let why = if again { trouble.elsewhere() } else { trouble.text() };
+        self.show(|s| (s.ai, s.offer) = (Ai::Stopped(why.into()), if again { Offer::Open } else { Offer::No }));
+        again
+    }
+
+    /// Through the service. What was in the way comes as from any other call.
+    fn through(&mut self, body: &Value) -> Call {
+        match self.sit().and_then(|s| s.send(body)) {
+            Ok(call) => call,
+            Err(service::Trouble::Cancelled) => Call::failed(None),
+            Err(t) => Call::failed(Some(t.in_a_call())),
+        }
+    }
+
     /// `after`: nobody would miss it, so there has to be room for a call of so
     /// many dollars after it. None if there is no room.
     fn send(&mut self, model: Model, body: &Value, worst: f64, after: Option<f64>) -> Result<Option<Sent>> {
+        if self.free() {
+            return Ok(Some(Sent { call: self.through(body), model, output: 0, worst, reserved: None }));
+        }
         let reserved = match after {
             None => budget::reserve(&self.book, worst)?,
             Some(after) => budget::reserve_extra(&self.book, worst, after)?,
@@ -1388,8 +1496,9 @@ impl Coach {
             budget::settle(&self.book, reserved, 0.0)?;
             return Ok(None);
         }
+        let Way::Claude(client) = &self.way else { return Ok(None) };
         self.called = Some(self.clock.now());
-        Ok(Some(Sent { call: self.client.send(body), model, output: output(body), worst, reserved: Some(reserved) }))
+        Ok(Some(Sent { call: client.send(body), model, output: output(body), worst, reserved: Some(reserved) }))
     }
 
     /// The question's call is over, or cut short here.
@@ -1437,6 +1546,15 @@ impl Coach {
     /// The call without words: send it when it is time, and take in what came
     /// back. Whether it worked is nobody's business.
     fn keep_warm(&mut self) -> Result<()> {
+        if let Way::Service(backend, ..) = &self.way {
+            // There it is the credentials that are kept ready.
+            let now = self.clock.now();
+            if self.called.is_none_or(|t| now.saturating_duration_since(t) >= FRESH) {
+                self.called = Some(now);
+                backend.account().keep_fresh();
+            }
+            return Ok(());
+        }
         if let Some(w) = &mut self.warm {
             let whole = w.call.poll().into_iter().find_map(|o| match o {
                 Out::Text(_) => None,
@@ -1489,6 +1607,10 @@ impl Coach {
                 }
                 Out::Failed(t) => end = Some(Some(t)),
             }
+        }
+        if a.sent.call.over {
+            self.finish(Some(()))?;
+            return Ok(self.shut().then_some(Duration::ZERO));
         }
         // To the end, so that it is known what it cost; or never sent.
         let whole = (a.sent.call.usage.is_some() && end == Some(None)) || !a.sent.call.reached;
@@ -1577,45 +1699,73 @@ pub(super) fn run_by(clock: Arc<dyn Clock>, setup: Setup, cards: Vec<Card>, job:
     if let Err(e) = follow(clock, setup, cards, job, &log, &stop, &wake, purse) {
         say(Ai::Stopped(format!("{e:#}")));
     }
-    log.lock().unwrap().coach.thinking = false;
+    let mut l = log.lock().unwrap();
+    (l.coach.thinking, l.coach.offer) = (false, Offer::No);
 }
 
 #[allow(clippy::too_many_arguments)]
-fn follow(clock: Arc<dyn Clock>, setup: Setup, cards: Vec<Card>, job: String, log: &Arc<Mutex<Log>>, stop: &AtomicBool, wake: &Wake, purse: Option<Arc<Purse>>) -> Result<()> {
+fn follow(clock: Arc<dyn Clock>, setup: Setup, cards: Vec<Card>, job: String, log: &Arc<Mutex<Log>>, stop: &Arc<AtomicBool>, wake: &Wake, purse: Option<Arc<Purse>>) -> Result<()> {
     let say = |ai: Ai| {
         log.lock().unwrap().coach.ai = ai;
         wake();
     };
-    // What is still missing on a card is of no help now.
-    let cards: Vec<Card> = cards.into_iter().filter(|c| !c.points.trim().is_empty()).map(|c| Card { missing: vec![], ..c }).collect();
+    log.lock().unwrap().coach.free = setup.service.is_some();
+    let cards = useful(cards);
     if cards.is_empty() {
         say(Ai::NoCards);
         return Ok(());
     }
     let book = Book::load(&setup.book)?;
-    let Some(key) = (setup.key)()?.filter(|k| !k.trim().is_empty()) else {
-        say(Ai::NoKey);
-        return Ok(());
+    let key = if setup.service.is_some() { None } else { (setup.key)()?.filter(|k| !k.trim().is_empty()) };
+    let way = match (setup.service, key) {
+        (Some((backend, kind)), _) => Way::Service(backend, kind, None),
+        (None, Some(key)) => Way::Claude(Client::new(&setup.url, key.trim().into(), Duration::from_secs(30))?),
+        (None, None) => {
+            say(Ai::NoKey);
+            return Ok(());
+        }
     };
     {
         let mut l = log.lock().unwrap();
-        (l.coach.ai, l.coach.month, l.coach.warn) = (Ai::Ready, book.spent(), book.spent() >= book.warn);
+        l.coach.ai = Ai::Ready;
+        if matches!(way, Way::Claude(_)) {
+            (l.coach.month, l.coach.warn) = (book.spent(), book.spent() >= book.warn);
+        }
     }
     wake();
-    let mut coach = Coach { client: Client::new(&setup.url, key.trim().into(), Duration::from_secs(30))?, book: setup.book, cards, job, log: log.clone(), wake: wake.clone(), now: None, warm: None, called: None, alone: 0, purse, clock: clock.clone(), said_private: false };
+    let mut coach = Coach { way, stop: stop.clone(), book: setup.book, cards, job, log: log.clone(), wake: wake.clone(), now: None, warm: None, called: None, alone: 0, purse, clock: clock.clone(), said_private: false, shut: false };
+    let mut wait_until = clock.now();
+    if coach.free()
+        && let Err(t) = coach.sit()
+    {
+        if t == service::Trouble::Cancelled {
+            return Ok(());
+        }
+        match t.in_a_call() {
+            Trouble::Never(why) => {
+                say(Ai::Stopped(why));
+                return Ok(());
+            }
+            Trouble::Later(wait, why) => {
+                say(Ai::Failed(why));
+                wait_until += wait;
+            }
+        }
+    }
     let ago = |t: Instant| clock.now().saturating_duration_since(t);
     let (mut last, mut changed) = (String::new(), clock.now());
     // What both had said.
     let mut said = String::new();
     // Letters that were asked about, and when.
     let (mut asked, mut asked_at, mut follow_ups) = (0, None::<Instant>, 0);
-    let mut wait_until = clock.now();
     // Whether these words were asked about early, and how often in vain.
     let (mut tried, mut in_vain) = (false, 0);
     // Before the last question, to ask it once more if that failed.
     let (mut before, mut again) = (None::<usize>, false);
     // What was on the screen last, and since when; and whether to try it again.
     let (mut seen, mut retry) = (None::<(Arc<Picture>, Instant, (usize, usize))>, false);
+    // Letters before the question that found the session over, and its picture.
+    let mut unanswered = None::<(usize, Option<Arc<Picture>>)>;
     let r = loop {
         if stop.load(Ordering::SeqCst) {
             break Ok(());
@@ -1627,6 +1777,21 @@ fn follow(clock: Arc<dyn Clock>, setup: Setup, cards: Vec<Card>, job: String, lo
             }
             (l.text(), l.talk(), l.loud, l.steady, l.covered())
         };
+        if coach.shut && log.lock().unwrap().coach.offer == Offer::Taken {
+            if !coach.reopen() {
+                break Ok(());
+            }
+            if !coach.shut {
+                // What went unanswered is asked once more.
+                wait_until = clock.now();
+                if let Some((b, picture)) = unanswered.take() {
+                    (asked, again) = (b, true);
+                    if let Some(p) = picture {
+                        log.lock().unwrap().look.waiting.get_or_insert(p);
+                    }
+                }
+            }
+        }
         // Only words are somebody: a door or a keyboard is loud, too.
         let both = spoken(&talk);
         if both != said {
@@ -1657,7 +1822,7 @@ fn follow(clock: Arc<dyn Clock>, setup: Setup, cards: Vec<Card>, job: String, lo
         // for the answer before it.
         let (picture, waits, turn) = {
             let mut l = log.lock().unwrap();
-            let go = clock.now() >= wait_until && l.look.waiting.as_ref().is_some_and(|p| !p.auto || (coach.now.is_none() && !question));
+            let go = !coach.shut && clock.now() >= wait_until && l.look.waiting.as_ref().is_some_and(|p| !p.auto || (coach.now.is_none() && !question));
             (if go { l.look.waiting.take() } else { None }, l.look.waiting.is_some(), l.look.turn)
         };
         seen = seen.filter(|s| ago(s.1) < STAYS && s.2.1 == turn.1 && (!s.0.auto || s.2.0 == turn.0));
@@ -1677,7 +1842,7 @@ fn follow(clock: Arc<dyn Clock>, setup: Setup, cards: Vec<Card>, job: String, lo
                 Ok(false) => break Ok(()),
                 Err(e) => break Err(e),
             }
-        } else if letters(new) >= 4 && done && clock.now() >= wait_until && (more || question) {
+        } else if !coach.shut && letters(new) >= 4 && done && clock.now() >= wait_until && (more || question) {
             let all = letters(&last);
             // The same words again: that is the second try.
             again &= before == Some(asked);
@@ -1695,7 +1860,7 @@ fn follow(clock: Arc<dyn Clock>, setup: Setup, cards: Vec<Card>, job: String, lo
                 Ok(false) => break Ok(()),
                 Err(e) => break Err(e),
             }
-        } else if question && covered && loud.is_some_and(|t| ago(t) >= SOON) && !tried && !waits && in_vain < IN_VAIN && coach.now.is_none() && clock.now() >= wait_until {
+        } else if !coach.shut && question && covered && loud.is_some_and(|t| ago(t) >= SOON) && !tried && !waits && in_vain < IN_VAIN && coach.now.is_none() && clock.now() >= wait_until {
             if let Err(e) = coach.ask_early(&talk, spoken(&last), since, seen.as_ref().map(|s| &*s.0)) {
                 break Err(e);
             }
@@ -1705,8 +1870,12 @@ fn follow(clock: Arc<dyn Clock>, setup: Setup, cards: Vec<Card>, job: String, lo
         if let Err(e) = objc2::rc::autoreleasepool(|_| coach.keep_warm()) {
             break Err(e);
         }
-        let early = coach.early().is_some();
-        match objc2::rc::autoreleasepool(|_| coach.poll()) {
+        let (early, open) = (coach.early().is_some(), !coach.shut);
+        let r = objc2::rc::autoreleasepool(|_| coach.poll());
+        if open && coach.shut && !early {
+            unanswered = Some((before.unwrap_or(asked), seen.as_ref().filter(|_| retry).map(|s| s.0.clone())));
+        }
+        match r {
             // As if it had never been asked.
             Ok(Some(wait)) if early => wait_until = wait_until.max(clock.now() + wait),
             Ok(Some(wait)) if wait > Duration::ZERO => {

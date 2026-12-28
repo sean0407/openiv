@@ -41,7 +41,7 @@
 
 use egui::{Align, Color32, CornerRadius, Label, Layout, RichText, Sense, Ui, vec2};
 
-use super::{GREEN, ORANGE, bullet, label};
+use super::{GREEN, ORANGE, bullet, label, priced, silent};
 use crate::app::theme::{self, BODY, SECONDARY};
 use crate::app::widgets as w;
 use crate::i18n::{t, tf};
@@ -61,8 +61,10 @@ fn small(ui: &mut Ui, s: impl Into<String>) {
     text(ui, s, SECONDARY + 1.0, theme::pal(ui).secondary);
 }
 
-/// Returns whether they want it to try again, which costs up to `more`.
-pub(super) fn show(ui: &mut Ui, state: &State, cost: Option<f64>, more: f64) -> bool {
+/// Returns whether they want it to try again, which costs up to `more`: None if it
+/// isn't their money (see `service`), and then nothing is said about any.
+pub(super) fn show(ui: &mut Ui, state: &State, cost: Option<f64>, more: impl Into<Option<f64>>) -> bool {
+    let more = more.into();
     let mut again = false;
     if *state != State::Idle {
         label(ui, "Score");
@@ -71,7 +73,7 @@ pub(super) fn show(ui: &mut Ui, state: &State, cost: Option<f64>, more: f64) -> 
         State::Idle => return false,
         State::Working => {
             text(ui, t("Scoring your answers…"), SECONDARY + 1.0, theme::accent());
-            small(ui, t("If you leave now you won't see the score, and it may still cost something."));
+            small(ui, t(if more.is_some() { "If you leave now you won't see the score, and it may still cost something." } else { "If you leave now you won't see the score." }));
         }
         State::Done(s) => done(ui, s),
         State::Failed(why) => {
@@ -80,16 +82,18 @@ pub(super) fn show(ui: &mut Ui, state: &State, cost: Option<f64>, more: f64) -> 
                 Why::Limit => t("The month's limit for Claude is in the way, so it wasn't scored.").into(),
                 Why::Late => t("Scoring took too long and was stopped.").into(),
                 Why::Unreadable => t("Claude's answer couldn't be read, so there is no score.").into(),
-                Why::Refused(e) => tf("Claude didn't answer: {}", &[&t(e)]),
+                Why::Refused(e) => silent(e),
             };
             text(ui, why, SECONDARY + 1.0, ORANGE);
             again = ui.button(t("Try Again")).clicked();
-            small(ui, tf("Another try costs at most US${}.", &[&format!("{:.2}", more + 0.005)]));
+            if let Some(more) = more {
+                small(ui, tf("Another try costs at most US${}.", &[&format!("{:.2}", more + 0.005)]));
+            }
         }
     }
     // One that failed may have cost something too.
     if *state != State::Working
-        && let Some(c) = cost.filter(|c| *c > 0.0)
+        && let Some(c) = cost.filter(|c| *c > 0.0 && more.is_some())
     {
         small(ui, tf("The score cost US${}.", &[&format!("{c:.2}")]));
     }
@@ -196,12 +200,20 @@ fn question(ui: &mut Ui, n: usize, item: &Item) {
 /// Before a practice: that it will be scored and what that costs at most; or,
 /// without the microphone (`mic`), that it can't be. Not asked yet, it is up to
 /// them. It holds nothing up.
+#[cfg(test)]
 pub(super) fn before(ui: &mut Ui, mic: Status, job: &str) {
-    let most = || format!("{:.2}", score::ahead(job) + 0.005);
+    ahead(ui, mic, job, false);
+}
+
+/// The same. `free`: it isn't their money.
+pub(super) fn ahead(ui: &mut Ui, mic: Status, job: &str, free: bool) {
+    let most = || score::ahead(job);
     if mic == Status::NotDetermined {
-        text(ui, tf("It is only scored if you allow the microphone: the questions, your answers and the job go to Claude. That costs at most US${}.", &[&most()]), SECONDARY + 1.0, ORANGE);
+        let says = ["It is only scored if you allow the microphone: the questions, your answers and the job go to Claude. That costs at most US${}.", "It is only scored if you allow the microphone: the questions, your answers and the job go to Claude."];
+        text(ui, priced(free, says, &[], most), SECONDARY + 1.0, ORANGE);
     } else if mic == Status::Granted {
-        text(ui, tf("When it ends it is scored by itself: the questions, your answers and the job go to Claude. That costs at most US${}.", &[&most()]), SECONDARY, theme::pal(ui).secondary);
+        let says = ["When it ends it is scored by itself: the questions, your answers and the job go to Claude. That costs at most US${}.", "When it ends it is scored by itself: the questions, your answers and the job go to Claude."];
+        text(ui, priced(free, says, &[], most), SECONDARY, theme::pal(ui).secondary);
     } else {
         text(ui, t("The microphone is off, so it can't be scored when it ends."), SECONDARY + 1.0, ORANGE);
     }
@@ -247,6 +259,43 @@ pub(in crate::app::interview) mod tests {
             let w = Window::new(width, height);
             crate::i18n::CHINESE_HERE.set(false);
             w
+        }
+
+        pub(in crate::app::interview) fn in_theme(self, dark: bool) -> Window {
+            self.ctx.set_theme(if dark { egui::Theme::Dark } else { egui::Theme::Light });
+            self
+        }
+
+        /// How much each text stands out from what is behind it: 1 is not at
+        /// all, 21 is black on white.
+        pub(in crate::app::interview) fn contrasts(&mut self, mut add: impl FnMut(&mut Ui)) -> Vec<(String, f32)> {
+            fn go(s: &egui::Shape, behind: &mut Vec<(egui::Rect, Color32)>, out: &mut Vec<(String, f32)>) {
+                let light = |c: Color32| {
+                    let c = egui::Rgba::from(c);
+                    0.2126 * c.r() + 0.7152 * c.g() + 0.0722 * c.b() + 0.05
+                };
+                match s {
+                    egui::Shape::Rect(r) if r.fill.a() > 0 => {
+                        let below = behind.iter().rev().find(|b| b.0.contains(r.rect.center())).map_or(Color32::BLACK, |b| b.1);
+                        behind.push((r.rect, theme::blend(below, r.fill)));
+                    }
+                    egui::Shape::Text(t) if !t.galley.text().trim().is_empty() => {
+                        let own = t.galley.job.sections[0].format.color;
+                        let color = t.override_text_color.unwrap_or(if own == Color32::PLACEHOLDER { t.fallback_color } else { own });
+                        let back = behind.iter().rev().find(|b| b.0.contains(t.visual_bounding_rect().center())).map_or(Color32::BLACK, |b| b.1);
+                        let (a, b) = (light(theme::blend(back, color)), light(back));
+                        out.push((t.galley.text().to_string(), a.max(b) / a.min(b)));
+                    }
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| go(s, behind, out)),
+                    _ => {}
+                }
+            }
+            self.settled(&mut add);
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.size)), time: Some(self.time + 0.3), ..Default::default() };
+            let shapes = self.ctx.run_ui(input, add).shapes;
+            let (mut behind, mut out) = (vec![], vec![]);
+            shapes.iter().for_each(|s| go(&s.shape, &mut behind, &mut out));
+            out
         }
 
         pub(in crate::app::interview) fn click(&mut self, pos: egui::Pos2, mut add: impl FnMut(&mut Ui)) {
@@ -589,6 +638,11 @@ pub(in crate::app::interview) mod tests {
         Line { who, text: text.into(), start, end: start + 2.0 }
     }
 
+    /// Why nothing is scored in a test: there is no key, or nobody is signed in.
+    fn unscored() -> &'static str {
+        t(if cfg!(service) { "You are signed out. Sign in to go on." } else { "There is no Claude API key, so it wasn't scored." })
+    }
+
     /// The window after a practice of one question.
     fn after(lines: Vec<Line>) -> State {
         let mut st = State::new();
@@ -614,6 +668,7 @@ pub(in crate::app::interview) mod tests {
 
     /// Paid twice for nothing; then another go, for which there is no key.
     #[test]
+    #[cfg_attr(service, ignore = "only of a build with one's own key")]
     fn what_was_paid_stays_when_it_is_tried_again() {
         use crate::interview::score::tests::{Says, claude};
         let p = claude(&[Says("好的".into())]);
@@ -641,7 +696,7 @@ pub(in crate::app::interview) mod tests {
         for english in [false, true] {
             let mut st = after(said());
             let mut w = if english { Window::english(360.0, 9000.0) } else { Window::new(360.0, 9000.0) };
-            let (_, text) = once(&mut w, &mut st, |t| t.contains("沒有評分") || t.contains("wasn't scored"));
+            let (_, text) = once(&mut w, &mut st, |t| t.contains(unscored()));
             for gone in ["Claude 未啟用", "Claude 已停用", "建議回答", "符合問題的經歷卡會出現在這裡", "Claude is off", "Suggested answer", "The card that fits the question"] {
                 assert!(!text.contains(gone), "{gone}: {text}");
             }
@@ -655,7 +710,7 @@ pub(in crate::app::interview) mod tests {
             for english in [false, true] {
                 let mut st = after([vec![words(Who::Them, "你怎麼排班？", 1.0)], mine.clone()].concat());
                 let mut w = if english { Window::english(360.0, 9000.0) } else { Window::new(360.0, 9000.0) };
-                let (_, text) = once(&mut w, &mut st, |t| ["沒有評分", "wasn't scored", "無法評分", "nothing to score"].iter().any(|s| t.contains(s)));
+                let (_, text) = once(&mut w, &mut st, |t| [unscored(), "無法評分", "nothing to score"].iter().any(|s| t.contains(s)));
                 assert_eq!(text.contains("檢討") || text.contains("每一題答得如何") || text.contains("Review") || text.contains("How did each answer go"), offered, "{mine:?}: {text}");
             }
         }
@@ -665,15 +720,15 @@ pub(in crate::app::interview) mod tests {
     /// what a score comes to.
     #[test]
     fn the_window_scores_a_practice_and_nothing_of_it_is_left_for_a_real_one() {
-        const NO_KEY: &str = "沒有 Claude API 金鑰，沒有評分。";
         let lines = || vec![words(Who::Them, "你怎麼排班？", 1.0), words(Who::Me, "我先看前四週的來客數再排人", 4.0)];
         let mut st = State::new();
         st.for_test(vec![]);
         st.prefs = Prefs::default();
         st.live = Some(Interview::practiced_for_test(vec!["你怎麼排班？".into()], vec![0.0], lines()));
         let mut w = Window::new(360.0, 420.0);
+        let why = unscored();
         let t0 = Instant::now();
-        while !all(&page(&mut w, &mut st, vec![])).contains(NO_KEY) {
+        while !all(&page(&mut w, &mut st, vec![])).contains(why) {
             assert!(t0.elapsed() < Duration::from_secs(20), "it wasn't scored: {}", all(&page(&mut w, &mut st, vec![])));
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -692,10 +747,10 @@ pub(in crate::app::interview) mod tests {
             page(&mut w, &mut st, vec![]);
         }
         let text = all(&page(&mut w, &mut st, vec![]));
-        assert!(text.contains("沒有聽到回答，無法評分。") && !text.contains(NO_KEY), "{text}");
+        assert!(text.contains("沒有聽到回答，無法評分。") && !text.contains(why), "{text}");
         // A real one after it, with all consents and its text saved.
         st.again();
-        let dir = std::env::temp_dir().join(format!("openiv-score-view-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("openwhy-score-view-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let real = Interview::slow_for_test(dir.clone());
         while real.log().phase != Phase::Listening {
@@ -729,7 +784,7 @@ pub(in crate::app::interview) mod tests {
 
     #[test]
     fn a_saved_practice_shows_its_score_and_an_old_one_none() {
-        let dir = std::env::temp_dir().join(format!("openiv-score-saved-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("openwhy-score-saved-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let mut v = serde_json::json!({"at": 1_700_000_000, "secs": 60, "title": "門市", "practice": true, "lines": [{"who": "Me", "text": "我先說結果", "start": 1.0, "end": 2.0}], "review": null});

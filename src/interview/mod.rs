@@ -4,6 +4,8 @@
 //! Nothing listens until an [`Interview`] starts, and it only starts with an
 //! [`Agreed`], which only [`Consent::agreed`] makes.
 
+pub mod account;
+mod address;
 pub mod batch;
 pub mod budget;
 pub mod cards;
@@ -11,6 +13,8 @@ pub mod claude;
 pub mod coach;
 pub mod ear;
 pub mod facts;
+#[cfg(test)]
+pub(crate) mod fake;
 pub mod import;
 pub mod listen;
 pub mod look;
@@ -24,6 +28,7 @@ pub mod prefs;
 pub mod review;
 pub mod score;
 pub mod secrets;
+pub mod service;
 pub mod terms;
 pub mod vet;
 pub mod voice;
@@ -82,6 +87,7 @@ use anyhow::{Context, Result, bail};
 use cards::Card;
 use listen::{RATE, Sound, SystemSound};
 use own::Own;
+use service::Kind;
 use terms::Terms;
 
 /// What the other side agreed to for this one interview, as the person says.
@@ -588,14 +594,18 @@ impl Interview {
     /// Start listening; `wake` is called whenever the log changes. It returns
     /// at once: `Phase` tells how it goes.
     pub fn start(agreed: Agreed, source: Source, plan: Plan, wake: Wake) -> Interview {
-        Interview::saving(transcriber(), coach::Setup::real(), agreed, source, plan, wake, past::dir())
+        let setup = coach::Setup::of(Kind::of(&source));
+        if agreed.cloud() {
+            service::warm(&setup, &plan.cards, &plan.job);
+        }
+        Interview::saving(transcriber(), setup, agreed, source, plan, wake, past::dir())
     }
 
     /// One whose last words come a second after it was told to stop.
     #[cfg(test)]
     pub fn slow_for_test(keep_in: PathBuf) -> Interview {
         use std::os::unix::fs::PermissionsExt;
-        let helper = std::env::temp_dir().join(format!("openiv-slow-helper-{}", std::process::id()));
+        let helper = std::env::temp_dir().join(format!("openwhy-slow-helper-{}", std::process::id()));
         std::fs::write(&helper, "#!/bin/sh\necho '{\"type\":\"ready\"}'; cat >/dev/null; sleep 1; echo '{\"type\":\"final\",\"text\":\"最後一句\",\"start\":0,\"end\":1}'\n").unwrap();
         std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
         let agreed = Consent { told: true, transcript: true, keep: true, ..Consent::default() }.agreed().unwrap();
@@ -607,7 +617,7 @@ impl Interview {
     #[cfg(test)]
     pub fn practiced_for_test(questions: Vec<String>, asked: Vec<f64>, lines: Vec<Line>) -> Interview {
         use std::os::unix::fs::PermissionsExt;
-        let helper = std::env::temp_dir().join(format!("openiv-practiced-{}", past::new_path(std::path::Path::new("")).display()));
+        let helper = std::env::temp_dir().join(format!("openwhy-practiced-{}", past::new_path(std::path::Path::new("")).display()));
         std::fs::write(&helper, "#!/bin/sh\necho '{\"type\":\"ready\"}'; cat >/dev/null\n").unwrap();
         std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
         let iv = Interview::with(Ok(helper.clone()), coach::Setup::real(), Agreed::practice(), Source::Silence, Plan::default(), Arc::new(|| {}));
@@ -631,7 +641,7 @@ impl Interview {
 
     #[cfg(test)]
     fn with(helper: Result<PathBuf>, setup: coach::Setup, agreed: Agreed, source: Source, plan: Plan, wake: Wake) -> Interview {
-        Interview::saving(helper, setup, agreed, source, plan, wake, std::env::temp_dir().join("openiv-none"))
+        Interview::saving(helper, setup, agreed, source, plan, wake, std::env::temp_dir().join("openwhy-none"))
     }
 
     /// `keep_in`: the folder for its text, if that was agreed to.
@@ -718,6 +728,14 @@ impl Interview {
         }
     }
 
+    /// They want suggestions again, for one more interview: see `coach::Offer`. Once.
+    pub fn go_on(&self) {
+        let mut l = self.log();
+        if l.coach.offer == coach::Offer::Open {
+            l.coach.offer = coach::Offer::Taken;
+        }
+    }
+
     /// Have Claude read what is on the screen there.
     pub fn look(&self, way: look::Way, wake: Wake) {
         look::take(&self.log, way, wake);
@@ -795,12 +813,12 @@ impl Drop for Interview {
 
 /// The transcriber: next to the app's program, or where the build put it.
 fn transcriber() -> Result<PathBuf> {
-    let beside = std::env::current_exe().ok().and_then(|p| p.canonicalize().ok()).map(|p| p.with_file_name("openiv-transcriber"));
-    [beside, Some(PathBuf::from(env!("OPENIV_TRANSCRIBER")))]
+    let beside = std::env::current_exe().ok().and_then(|p| p.canonicalize().ok()).map(|p| p.with_file_name("openwhy-transcriber"));
+    [beside, Some(PathBuf::from(env!("OPENWHY_TRANSCRIBER")))]
         .into_iter()
         .flatten()
         .find(|p| p.exists())
-        .context("openiv-transcriber is missing")
+        .context("openwhy-transcriber is missing")
 }
 
 /// The app leaves SIGPIPE at its default (see main): without this, a helper
@@ -1171,7 +1189,7 @@ fn play(samples: Vec<f32>, mine: Vec<f32>, to: SyncSender<Sound>, stop: &AtomicB
 /// An audio file as mono samples at `RATE`, by macOS's own converter.
 fn read_file(path: &std::path::Path) -> Result<Vec<f32>> {
     static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    let wav = std::env::temp_dir().join(format!("openiv-{}-{}.wav", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+    let wav = std::env::temp_dir().join(format!("openwhy-{}-{}.wav", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
     let r = Command::new("/usr/bin/afconvert")
         .args(["-f", "WAVE", "-d", "LEF32@48000", "-c", "1"])
         .arg(path)
@@ -1194,7 +1212,7 @@ fn read_file(path: &std::path::Path) -> Result<Vec<f32>> {
     bail!("no sound in {}", path.display())
 }
 
-/// `openiv interview-check FILE`: run a file through the whole path and print
+/// `openwhy interview-check FILE`: run a file through the whole path and print
 /// what comes out, and when.
 pub fn check(file: PathBuf, mic: Option<PathBuf>, cards: Vec<Card>, lang: Lang, switch: Option<f64>, cloud: bool) -> Result<()> {
     let agreed = Consent { told: true, transcript: true, suggestions: true, cloud, screen: false, keep: false }.agreed().unwrap();
@@ -1528,7 +1546,7 @@ mod tests {
     fn with_coach(script: &str, consent: Consent, setup: coach::Setup) -> Interview {
         use std::os::unix::fs::PermissionsExt;
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        let path = std::env::temp_dir().join(format!("openiv-helper-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+        let path = std::env::temp_dir().join(format!("openwhy-helper-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
         std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
         let agreed = consent.agreed().unwrap();
@@ -1626,9 +1644,9 @@ mod tests {
         let url = format!("http://{}/v1/messages", server.local_addr().unwrap());
         let (tx, rx) = std::sync::mpsc::channel();
         serve(server, reply, tx);
-        let book = std::env::temp_dir().join(format!("openiv-api-{}-{}.json", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+        let book = std::env::temp_dir().join(format!("openwhy-api-{}-{}.json", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
         budget::Book::update(&book, |b| b.limit = limit).unwrap();
-        (rx, coach::Setup { url, book, key: Box::new(|| Ok(Some("sk-test".into()))) })
+        (rx, coach::Setup { url, book, key: Box::new(|| Ok(Some("sk-test".into()))), service: None })
     }
 
     fn stream(text: &str) -> String {
@@ -1664,7 +1682,9 @@ mod tests {
         assert!((s.cost - 0.0008).abs() < 1e-9, "{}", s.cost);
         assert!((budget::Book::load(&book).unwrap().spent() - 0.0008).abs() < 1e-9);
         let sent_first = sent.recv_timeout(Duration::from_secs(1)).unwrap();
-        assert!(sent_first.contains("sk-test") && sent_first.contains("你怎麼處理幻覺"));
+        assert!(sent_first.contains("你怎麼處理幻覺"));
+        // A build for the service never sends a key to Claude.
+        assert_eq!(sent_first.contains("sk-test"), !cfg!(service));
         std::thread::sleep(Duration::from_secs(2));
         assert!(sent.try_recv().is_err(), "asked once");
         assert!(!std::fs::read_to_string(&book).unwrap().contains("sk-test"));
@@ -1720,10 +1740,10 @@ mod tests {
         let script = r#"echo '{"type":"ready"}'; echo '{"type":"final","text":"請自我介紹","start":0,"end":1}'; cat >/dev/null"#;
         use std::os::unix::fs::PermissionsExt;
         for keep in [true, false] {
-            let helper = std::env::temp_dir().join(format!("openiv-keep-helper-{keep}-{}", std::process::id()));
+            let helper = std::env::temp_dir().join(format!("openwhy-keep-helper-{keep}-{}", std::process::id()));
             std::fs::write(&helper, format!("#!/bin/sh\n{script}\n")).unwrap();
             std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
-            let d = std::env::temp_dir().join(format!("openiv-keep-{keep}-{}", std::process::id()));
+            let d = std::env::temp_dir().join(format!("openwhy-keep-{keep}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&d);
             let agreed = Consent { cloud: false, keep, ..ALL }.agreed().unwrap();
             let plan = Plan { cards: vec![card()], job: "護理師\n輪班".into(), ..Plan::default() };

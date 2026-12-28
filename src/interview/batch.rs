@@ -1,4 +1,4 @@
-//! `openiv interview-check --batch FILE --max-cost DOLLARS`: several questions
+//! `openwhy interview-check --batch FILE --max-cost DOLLARS`: several questions
 //! one after the other in one process, so that the key is read only once. Each
 //! is an interview of its own, as `interview-check --claude` makes it.
 //!
@@ -207,7 +207,7 @@ fn one(line: &Line, url: &str, key: &Arc<str>, helper: &dyn Fn() -> Result<PathB
     let setup = Setup { url: url.into(), book: line.settings.with_file_name("claude.json"), key: Box::new({
         let key = key.to_string();
         move || Ok(Some(key))
-    }) };
+    }), service: None };
     let agreed = Consent { told: true, transcript: true, suggestions: true, cloud: true, screen: false, keep: false }.agreed().unwrap();
     let iv = Interview::paid(helper(), setup, agreed, Source::File(line.sound.clone()), plan, Arc::new(|| {}), PathBuf::new(), Some(purse.clone()));
     let r = tell(iv, line.lang, None, true, &mut out, &|| purse.refused().is_some(), marks);
@@ -251,7 +251,7 @@ mod tests {
         fn new(heard: &[&str]) -> Folder {
             use std::os::unix::fs::PermissionsExt;
             static N: AtomicU32 = AtomicU32::new(0);
-            let d = std::env::temp_dir().join(format!("openiv batch {} {}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+            let d = std::env::temp_dir().join(format!("openwhy batch {} {}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
             std::fs::create_dir_all(&d).unwrap();
             for (n, h) in heard.iter().enumerate() {
                 std::fs::write(d.join(format!("heard{}", n + 1)), format!("{{\"type\":\"ready\"}}\n{{\"type\":\"final\",\"text\":\"{h}\",\"start\":0,\"end\":1}}\n")).unwrap();
@@ -307,7 +307,7 @@ mod tests {
                 assert!(!d.join("started").exists(), "nothing plays before the key is there");
                 r.fetch_add(1, Ordering::SeqCst);
                 key
-            }) };
+            }), service: None };
             let mut said = vec![];
             let end = all(&list, most, times, setup, || Ok(self.0.join("helper")), &mut said);
             assert!(!self.0.join("nobodys.json").exists());

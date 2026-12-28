@@ -488,7 +488,7 @@ impl Notes {
 
     /// The text as it goes, and for each gap in it which places it stands for.
     /// Lines in a row that were taken out are one: nobody reads thirty lines
-    /// that are the same, nor what is between them. Only OpenIV's own count;
+    /// that are the same, nor what is between them. Only OpenWhy's own count;
     /// what looks like one and was typed stays as it is.
     fn sent(&self, p: &Piece) -> (String, Vec<Vec<usize>>) {
         fn end(row: &mut Vec<(usize, usize)>, out: &mut Vec<String>, of: &mut Vec<Vec<usize>>) {
@@ -643,7 +643,7 @@ mod tests {
 
     impl Home {
         fn new(name: &str) -> Home {
-            let p = std::env::temp_dir().join(format!("openiv-home-{}-{name}", std::process::id()));
+            let p = std::env::temp_dir().join(format!("openwhy-home-{}-{name}", std::process::id()));
             let _ = std::fs::remove_dir_all(&p);
             std::fs::create_dir_all(&p).unwrap();
             Home(p.canonicalize().unwrap())

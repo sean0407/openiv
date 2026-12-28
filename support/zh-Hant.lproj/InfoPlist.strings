@@ -1,3 +1,3 @@
-"NSCameraUsageDescription" = "OpenIV 會把攝影機畫面錄進影片。";
-"NSMicrophoneUsageDescription" = "OpenIV 會把麥克風聲音錄進影片。";
-"NSScreenCaptureUsageDescription" = "OpenIV 會錄製螢幕畫面與系統聲音。";
+"NSCameraUsageDescription" = "OpenWhy 會把攝影機畫面錄進影片。";
+"NSMicrophoneUsageDescription" = "OpenWhy 會把麥克風聲音錄進影片。";
+"NSScreenCaptureUsageDescription" = "OpenWhy 會錄製螢幕畫面與系統聲音。";

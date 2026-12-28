@@ -8,6 +8,7 @@
 //! window is closed.
 
 mod alerts;
+mod arrival;
 mod dock;
 mod interview;
 mod macos;
@@ -57,6 +58,8 @@ pub enum Cmd {
     CheckForUpdates,
     /// Install new versions without asking, or not.
     AutoUpdate(bool),
+    /// Bring the previous version's data over now.
+    BringOver,
     Quit,
 }
 
@@ -83,7 +86,28 @@ static DEVICES_CHANGED: AtomicBool = AtomicBool::new(false);
 /// REC_GUI_BACKGROUND: open windows without taking focus from the app in
 /// use (scripted runs and screenshots while someone works).
 fn background() -> bool {
-    std::env::var_os("REC_GUI_BACKGROUND").is_some() || QUIET.load(Ordering::SeqCst)
+    scripted() || QUIET.load(Ordering::SeqCst)
+}
+
+/// Only REC_GUI_BACKGROUND. Then nothing may make macOS ask the person for a
+/// permission: they didn't open this window, and every build is a new app to macOS.
+pub fn scripted() -> bool {
+    std::env::var_os("REC_GUI_BACKGROUND").is_some()
+}
+
+/// macOS's list of displays or windows. Asking for it without Screen Recording
+/// `allowed` finds nothing, and makes macOS ask the person.
+fn listed<T>(allowed: bool, list: impl FnOnce() -> Result<Vec<T>>) -> Vec<T> {
+    if allowed { list().unwrap_or_default() } else { vec![] }
+}
+
+fn screen_allowed() -> bool {
+    crate::tcc::screen_status() == crate::tcc::Status::Granted
+}
+
+/// May the lists be filled in when a window opens?
+fn may_list(allowed: bool, scripted: bool) -> bool {
+    allowed && !scripted
 }
 
 /// An update reopened the app while nobody was there: don't take the focus
@@ -102,8 +126,8 @@ pub fn push(c: Cmd) {
     wake();
 }
 
-/// SIGINT (`openiv stop`) stops the recording; SIGTERM/SIGHUP quit after
-/// saving it. SIGUSR1/2 (`openiv pause`/`resume`) use record's flags.
+/// SIGINT (`openwhy stop`) stops the recording; SIGTERM/SIGHUP quit after
+/// saving it. SIGUSR1/2 (`openwhy pause`/`resume`) use record's flags.
 static SIG_STOP: AtomicBool = AtomicBool::new(false);
 static SIG_QUIT: AtomicBool = AtomicBool::new(false);
 extern "C" fn on_sigint(_: libc::c_int) {
@@ -177,7 +201,7 @@ pub struct State {
     pub displays: Vec<String>,
     pub windows: Vec<(u32, String)>,
     /// Other apps' titled windows and the apps with windows on screen, to
-    /// pick from for "Hide from recording" (OpenIV's own are never recorded).
+    /// pick from for "Hide from recording" (OpenWhy's own are never recorded).
     pub hideable_windows: Vec<(u32, String)>,
     pub hideable_apps: Vec<crate::settings::HiddenApp>,
     pub cameras: Vec<Device>,
@@ -248,6 +272,8 @@ pub struct State {
     pub disk_left: Option<f64>,
     pub update: updater::Status,
     pub interview: interview::State,
+    /// The previous version's data.
+    pub arrival: arrival::Arrival,
 }
 
 impl State {
@@ -449,7 +475,7 @@ fn new_number(ids: &[u32], old: usize, picked: Option<(usize, u32)>) -> Option<u
     Some(ids.iter().position(|d| *d == id).map_or(0, |i| i + 1))
 }
 
-/// The number of the display that OpenIV up to 0.1.3 called `old`, its place in
+/// The number of the display that the app up to 0.1.3 called `old`, its place in
 /// macOS's list. An update must not switch anyone to another screen. `listed`
 /// has those places in today's order. The number stays if it isn't connected.
 fn number_from_listed(listed: &[usize], old: usize) -> usize {
@@ -488,7 +514,7 @@ fn capitalized(text: &str) -> String {
 /// A finalized recording: (file, outcome).
 type Finished = (PathBuf, Result<Stats, String>);
 
-/// OpenIV's windows.
+/// OpenWhy's windows.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Which {
     Main,
@@ -502,7 +528,7 @@ struct App {
     settings_win: Option<Win>,
     interview_win: Option<Win>,
     interview_above: bool,
-    /// ⌃⌥S is OpenIV's: only while the screen may be read.
+    /// ⌃⌥S is OpenWhy's: only while the screen may be read.
     interview_key: bool,
     main_visible: bool,
     /// Everything is saved and closed: nothing may start again while macOS
@@ -560,7 +586,7 @@ struct App {
 /// Longest wait between attempts to start a capture that failed.
 const RETRY_MAX: Duration = Duration::from_secs(15);
 
-/// The screen capture may be down this long before OpenIV says so.
+/// The screen capture may be down this long before OpenWhy says so.
 const OUTAGE_GRACE: Duration = Duration::from_secs(5);
 
 /// Fill the display picker, and keep the setting on the display it was on.
@@ -577,8 +603,9 @@ fn list_displays(st: &mut State, displays: &[crate::screen::DisplayInfo]) {
 }
 
 fn load_devices(st: &mut State) {
-    list_displays(st, &crate::screen::displays().unwrap_or_default());
-    let windows = crate::screen::windows().unwrap_or_default();
+    let may = may_list(screen_allowed(), scripted());
+    list_displays(st, &listed(may, crate::screen::displays));
+    let windows = listed(may, crate::screen::windows);
     let label = |w: &crate::screen::WindowInfo| crate::screen::window_label(&w.app, &w.title);
     let me = std::process::id() as i32;
     let others = || windows.iter().filter(|w| w.pid != me);
@@ -611,7 +638,7 @@ fn start_error(what: &str, e: &anyhow::Error) -> (String, bool) {
     match e.downcast_ref::<record::MissingPermissions>() {
         Some(m) => (
             tf(
-                "{}: OpenIV needs permission for {}. Click Request Permissions, then allow OpenIV when macOS asks or in System Settings > Privacy & Security.",
+                "{}: OpenWhy needs permission for {}. Click Request Permissions, then allow OpenWhy when macOS asks or in System Settings > Privacy & Security.",
                 &[&t(what), &m.0.iter().map(|p| t(p)).collect::<Vec<_>>().join(t(", "))],
             ),
             true,
@@ -621,7 +648,7 @@ fn start_error(what: &str, e: &anyhow::Error) -> (String, bool) {
 }
 
 impl App {
-    fn new(start_recording: bool) -> App {
+    fn new(_: crate::moving::Ready, arrival: arrival::Arrival, start_recording: bool) -> App {
         let mut st = State {
             settings: {
                 let s = Settings::load();
@@ -679,8 +706,13 @@ impl App {
             disk_left: None,
             update: Default::default(),
             interview: interview::State::new(),
+            arrival,
         };
         std::thread::spawn(|| crate::interview::voice::tidy(&std::env::temp_dir()));
+        // Interviews that the service doesn't know are over.
+        if let Some(b) = crate::interview::service::Backend::real().filter(|_| !scripted()) {
+            std::thread::spawn(move || objc2::rc::autoreleasepool(|_| b.catch_up()));
+        }
         st.live.set_config(st.settings.live_config());
         load_devices(&mut st);
         let changed = || {
@@ -731,94 +763,8 @@ impl App {
         }
     }
 
-    fn gpu(&mut self, surface: &wgpu::Surface<'static>) -> &Gpu {
-        if self.gpu.is_none() {
-            let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-            let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                compatible_surface: Some(surface),
-                ..Default::default()
-            }))
-            .expect("no compatible GPU adapter");
-            let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-                label: Some("openiv"),
-                required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
-                ..Default::default()
-            }))
-            .expect("create device");
-            self.gpu = Some(Gpu { instance, adapter, device, queue });
-        }
-        self.gpu.as_ref().unwrap()
-    }
-
     fn open_window(&mut self, el: &ActiveEventLoop, title: &str, size: (f64, f64), min: (f64, f64)) -> Win {
-        use winit::platform::macos::WindowAttributesExtMacOS;
-        let attrs = Window::default_attributes()
-            .with_title(title)
-            .with_inner_size(winit::dpi::LogicalSize::new(size.0, size.1))
-            .with_min_inner_size(winit::dpi::LogicalSize::new(min.0, min.1))
-            .with_titlebar_transparent(true)
-            .with_fullsize_content_view(true)
-            .with_title_hidden(true)
-            // REC_GUI_UNSEEN: for REC_GUI_SHOT while someone uses this Mac.
-            .with_visible(std::env::var_os("REC_GUI_UNSEEN").is_none())
-            .with_active(!background());
-        let window = Arc::new(el.create_window(attrs).expect("create window"));
-        // A throwaway instance creates the first surface; the shared one
-        // after that (surfaces must come from the adapter's instance).
-        let surface = match &self.gpu {
-            Some(g) => g.instance.create_surface(window.clone()).expect("surface"),
-            None => {
-                let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-                let s = instance.create_surface(window.clone()).expect("surface");
-                let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                    compatible_surface: Some(&s),
-                    ..Default::default()
-                }))
-                .expect("no compatible GPU adapter");
-                let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-                    label: Some("openiv"),
-                    required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
-                    ..Default::default()
-                }))
-                .expect("create device");
-                self.gpu = Some(Gpu { instance, adapter, device, queue });
-                s
-            }
-        };
-        let g = self.gpu(&surface);
-        let caps = surface.get_capabilities(&g.adapter);
-        let format = caps.formats.iter().copied().find(|f| !f.is_srgb()).unwrap_or(caps.formats[0]);
-        let px = window.inner_size();
-        let config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            format,
-            width: px.width.max(1),
-            height: px.height.max(1),
-            present_mode: wgpu::PresentMode::AutoVsync,
-            desired_maximum_frame_latency: 2,
-            alpha_mode: caps.alpha_modes[0],
-            view_formats: vec![],
-            color_space: Default::default(),
-        };
-        surface.configure(&g.device, &config);
-        let renderer = egui_wgpu::Renderer::new(&g.device, format, egui_wgpu::RendererOptions::default());
-        let ctx = egui::Context::default();
-        theme::apply(&ctx);
-        let egui = egui_winit::State::new(
-            ctx.clone(),
-            egui::ViewportId::ROOT,
-            &window,
-            Some(window.scale_factor() as f32),
-            window.theme(),
-            Some(g.device.limits().max_texture_dimension_2d as usize),
-        );
-        let (x, y) = theme::TRAFFIC_LIGHTS;
-        macos::inset_traffic_lights(&window, x, y);
-        // egui and the preview are sRGB: let macOS convert them for the
-        // display (wide-gamut panels otherwise show them oversaturated).
-        macos::tag_layers_srgb(&window);
-        window.request_redraw();
-        Win { window, surface, config, egui, ctx, renderer, repaint_at: None, occluded: false }
+        open_window(&mut self.gpu, el, title, size, min)
     }
 
     fn show_main(&mut self, el: &ActiveEventLoop) {
@@ -828,7 +774,7 @@ impl App {
                 .ok()
                 .and_then(|v| v.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?))))
                 .unwrap_or((1040.0, 660.0));
-            let w = self.open_window(el, "OpenIV", size, (860.0, 560.0));
+            let w = self.open_window(el, "OpenWhy", size, (860.0, 560.0));
             if std::env::var("REC_MAIN_SIZE").as_deref() == Ok("full") {
                 w.window.set_fullscreen(Some(winit::window::Fullscreen::Borderless(None)));
             }
@@ -860,7 +806,8 @@ impl App {
 
     fn show_settings(&mut self, el: &ActiveEventLoop) {
         if self.settings_win.is_none() {
-            let w = self.open_window(el, t("OpenIV Settings"), (520.0, 820.0), (460.0, 480.0));
+            self.st.arrival.look();
+            let w = self.open_window(el, t("OpenWhy Settings"), (520.0, 820.0), (460.0, 480.0));
             self.settings_win = Some(w);
         }
         if let Some(w) = &self.settings_win {
@@ -882,7 +829,7 @@ impl App {
                 .ok()
                 .and_then(|v| v.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?))))
                 .unwrap_or((460.0, 680.0));
-            self.interview_win = Some(self.open_window(el, t("OpenIV Interview"), size, (360.0, 420.0)));
+            self.interview_win = Some(self.open_window(el, t("OpenWhy Interview"), size, (360.0, 420.0)));
         }
         if let Some(w) = &self.interview_win {
             if !background() {
@@ -925,10 +872,13 @@ impl App {
     }
 
     fn options(&mut self, output: Option<&std::path::Path>) -> Result<(record::Options, Option<crate::screen::Target>)> {
-        let displays = crate::screen::displays().unwrap_or_default();
-        // Nothing could be listed before Screen Recording was allowed.
-        if self.st.display_ids.is_empty() {
+        // The preview gets here as soon as the window opens, too.
+        let displays = listed(screen_allowed(), crate::screen::displays);
+        // Nothing could be listed before Screen Recording was allowed: now the
+        // windows and the apps to hide can be, too.
+        if self.st.display_ids.is_empty() && !displays.is_empty() {
             list_displays(&mut self.st, &displays);
+            self.st.refresh_devices |= !scripted();
         }
         // A display that was unplugged falls back to the main one.
         let mut settings = self.st.settings.clone();
@@ -1022,7 +972,7 @@ impl App {
                         self.st.mic_device = want;
                         self.st.notice = Some((tf("Using {} now", &[&name]), Instant::now()));
                         if lost {
-                            tell(t("Your microphone was disconnected"), &tf("OpenIV is using {} instead.", &[&name]));
+                            tell(t("Your microphone was disconnected"), &tf("OpenWhy is using {} instead.", &[&name]));
                         }
                     }
                     Err(e) => eprintln!("rec: {e:#}"),
@@ -1073,7 +1023,7 @@ impl App {
             let what = "screen";
             match self.outages.update(what, self.st.interrupted.is_none(), OUTAGE_GRACE, now) {
                 Some(alerts::News::Down) => {
-                    alerts::send(t("macOS stopped the screen capture"), t("OpenIV keeps trying to start it again. The recording shows the last picture until then."));
+                    alerts::send(t("macOS stopped the screen capture"), t("OpenWhy keeps trying to start it again. The recording shows the last picture until then."));
                 }
                 Some(alerts::News::Back) => alerts::send(t("The screen capture is back"), t("The recording carried on.")),
                 None => {}
@@ -1223,10 +1173,10 @@ impl App {
             self._main_menu = Some(menubar::install_main_menu(mtm));
         }
         if let Some(w) = &self.settings_win {
-            w.window.set_title(t("OpenIV Settings"));
+            w.window.set_title(t("OpenWhy Settings"));
         }
         if let Some(w) = &self.interview_win {
-            w.window.set_title(t("OpenIV Interview"));
+            w.window.set_title(t("OpenWhy Interview"));
         }
         // The preview tries again and words its error anew.
         if self.start_failed {
@@ -1275,7 +1225,7 @@ impl App {
         let (talk, tell) = muted_talk(self.st.muted_talk, self.st.meters[1].db, dt);
         self.st.muted_talk = talk;
         if tell {
-            alerts::send(t("You're muted"), t("OpenIV hears you talking, but your mic is muted in the recording."));
+            alerts::send(t("You're muted"), t("OpenWhy hears you talking, but your mic is muted in the recording."));
         }
     }
 
@@ -1498,7 +1448,7 @@ impl App {
         });
     }
 
-    /// `openiv stop` prints the files it finds in the pidfile: keep it up to
+    /// `openwhy stop` prints the files it finds in the pidfile: keep it up to
     /// date when the recording starts another part.
     fn sync_pidfile(&mut self) {
         let Some(s) = self.st.recording.as_mut().filter(|_| self.st.settings.split_minutes > 0) else { return };
@@ -1541,6 +1491,9 @@ impl App {
                 for e in ending {
                     let _ = e.join();
                 }
+                if let Some(b) = crate::interview::service::Backend::real() {
+                    b.close();
+                }
             });
             wake();
         }));
@@ -1562,7 +1515,7 @@ impl App {
             Cmd::ToggleRecording | Cmd::SaveReplay | Cmd::Source(_) if self.leaving => {}
             // It would be cut off in a moment.
             Cmd::ToggleRecording if self.st.recording.is_none() && updater::installing() => {
-                self.st.notice = Some((t("Installing an update; OpenIV reopens in a moment.").into(), Instant::now()));
+                self.st.notice = Some((t("Installing an update; OpenWhy reopens in a moment.").into(), Instant::now()));
             }
             Cmd::ToggleRecording => self.toggle_recording(),
             Cmd::TogglePause => self.toggle_pause(),
@@ -1581,6 +1534,7 @@ impl App {
             Cmd::Source(p) => self.pick_source(p),
             Cmd::CheckForUpdates => updater::check(),
             Cmd::AutoUpdate(on) => updater::set_auto(on),
+            Cmd::BringOver => self.bring_over(),
             Cmd::Quit => self.quit(),
         }
     }
@@ -1590,6 +1544,9 @@ impl App {
     fn tick(&mut self, el: &ActiveEventLoop) {
         if self.quitting {
             return;
+        }
+        if self.st.arrival.holds() || crate::moving::must_quit() {
+            return self.tick_shut();
         }
         // REC_SHOW_MENU: open the menu bar menu once, 3 s after launch
         // (for screenshots). It tracks modally until dismissed.
@@ -1631,7 +1588,7 @@ impl App {
                 self.st.recording.as_ref().unwrap().resume();
             }
         }
-        // `openiv save-replay` (SIGINFO).
+        // `openwhy save-replay` (SIGINFO).
         if record::REPLAY_REQ.swap(false, Ordering::SeqCst) {
             push(Cmd::SaveReplay);
         }
@@ -1639,8 +1596,14 @@ impl App {
         self.sync_live();
         let cmds: Vec<Cmd> = std::mem::take(&mut *QUEUE.lock().unwrap());
         let ui_cmds = std::mem::take(&mut self.st.cmds);
-        for c in cmds.into_iter().chain(ui_cmds) {
+        let mut cmds = cmds.into_iter().chain(ui_cmds);
+        while let Some(c) = cmds.next() {
             self.handle(el, c);
+            if self.st.arrival.holds() || crate::moving::must_quit() {
+                // One of them may be to quit.
+                self.st.cmds.extend(cmds);
+                return;
+            }
         }
         self.sync_update();
         let (finished, running): (Vec<_>, Vec<_>) = self.st.replay_saves.drain(..).partition(|h| h.is_finished());
@@ -1761,44 +1724,119 @@ impl App {
         let Some((kind, win)) = windows.into_iter().find_map(|(k, w)| w.as_mut().filter(|w| w.window.id() == which).map(|w| (k, w))) else {
             return;
         };
-        let input = win.egui.take_egui_input(&win.window);
         let st = &mut self.st;
-        let out = win.ctx.run_ui(input, |ui| {
-            match kind {
-                Which::Main => ui::main_window(ui, st),
-                Which::Settings => ui::settings_window(ui, st),
-                Which::Interview => interview::window(ui, &mut st.interview),
-            }
+        paint(gpu, win, |ui| match kind {
+            Which::Main => ui::main_window(ui, st),
+            Which::Settings => ui::settings_window(ui, st),
+            Which::Interview => interview::window(ui, &mut st.interview),
         });
-        // Taken here: they are this window's, even if it isn't drawn below.
-        let (drag, zoom) = (ui::take_drag_request(), ui::take_zoom_request());
-        win.egui.handle_platform_output(&win.window, out.platform_output);
-        let delay = out.viewport_output.get(&egui::ViewportId::ROOT).map_or(Duration::MAX, |v| v.repaint_delay);
-        win.repaint_at = if delay < Duration::from_secs(60) { Some(Instant::now() + delay) } else { None };
-        let ppp = out.pixels_per_point;
-        let prims = win.ctx.tessellate(out.shapes, ppp);
-        let frame = match win.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
-            _ => {
-                win.surface.configure(&gpu.device, &win.config);
-                update_textures(gpu, win, &out.textures_delta);
-                return;
-            }
-        };
-        let (x, y) = theme::TRAFFIC_LIGHTS;
-        macos::inset_traffic_lights(&win.window, x, y);
-        let view = frame.texture.create_view(&Default::default());
-        let px = [win.config.width, win.config.height];
-        draw(gpu, win, &view, px, ppp, &prims, &out.textures_delta);
-        win.window.pre_present_notify();
-        gpu.queue.present(frame);
-        // Drag the window by the toolbar (the titlebar is transparent).
-        if drag {
-            let _ = win.window.drag_window();
+    }
+}
+
+/// One more window; the first one brings `gpu` with it.
+fn open_window(gpu: &mut Option<Gpu>, el: &ActiveEventLoop, title: &str, size: (f64, f64), min: (f64, f64)) -> Win {
+    use winit::platform::macos::WindowAttributesExtMacOS;
+    let attrs = Window::default_attributes()
+        .with_title(title)
+        .with_inner_size(winit::dpi::LogicalSize::new(size.0, size.1))
+        .with_min_inner_size(winit::dpi::LogicalSize::new(min.0, min.1))
+        .with_titlebar_transparent(true)
+        .with_fullsize_content_view(true)
+        .with_title_hidden(true)
+        // REC_GUI_UNSEEN: for REC_GUI_SHOT while someone uses this Mac.
+        .with_visible(std::env::var_os("REC_GUI_UNSEEN").is_none())
+        .with_active(!background());
+    let window = Arc::new(el.create_window(attrs).expect("create window"));
+    // A throwaway instance creates the first surface; the shared one
+    // after that (surfaces must come from the adapter's instance).
+    let surface = match gpu.as_ref() {
+        Some(g) => g.instance.create_surface(window.clone()).expect("surface"),
+        None => {
+            let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+            let s = instance.create_surface(window.clone()).expect("surface");
+            let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                compatible_surface: Some(&s),
+                ..Default::default()
+            }))
+            .expect("no compatible GPU adapter");
+            let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some("openwhy"),
+                required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
+                ..Default::default()
+            }))
+            .expect("create device");
+            *gpu = Some(Gpu { instance, adapter, device, queue });
+            s
         }
-        if zoom {
-            macos::title_double_clicked(&win.window);
+    };
+    let g = gpu.as_ref().expect("made just now");
+    let caps = surface.get_capabilities(&g.adapter);
+    let format = caps.formats.iter().copied().find(|f| !f.is_srgb()).unwrap_or(caps.formats[0]);
+    let px = window.inner_size();
+    let config = wgpu::SurfaceConfiguration {
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        format,
+        width: px.width.max(1),
+        height: px.height.max(1),
+        present_mode: wgpu::PresentMode::AutoVsync,
+        desired_maximum_frame_latency: 2,
+        alpha_mode: caps.alpha_modes[0],
+        view_formats: vec![],
+        color_space: Default::default(),
+    };
+    surface.configure(&g.device, &config);
+    let renderer = egui_wgpu::Renderer::new(&g.device, format, egui_wgpu::RendererOptions::default());
+    let ctx = egui::Context::default();
+    theme::apply(&ctx);
+    let egui = egui_winit::State::new(
+        ctx.clone(),
+        egui::ViewportId::ROOT,
+        &window,
+        Some(window.scale_factor() as f32),
+        window.theme(),
+        Some(g.device.limits().max_texture_dimension_2d as usize),
+    );
+    let (x, y) = theme::TRAFFIC_LIGHTS;
+    macos::inset_traffic_lights(&window, x, y);
+    // egui and the preview are sRGB: let macOS convert them for the
+    // display (wide-gamut panels otherwise show them oversaturated).
+    macos::tag_layers_srgb(&window);
+    window.request_redraw();
+    Win { window, surface, config, egui, ctx, renderer, repaint_at: None, occluded: false }
+}
+
+/// Draw what `ui` shows into the window.
+fn paint(gpu: &Gpu, win: &mut Win, ui: impl FnMut(&mut egui::Ui)) {
+    let input = win.egui.take_egui_input(&win.window);
+    let out = win.ctx.run_ui(input, ui);
+    // Taken here: they are this window's, even if it isn't drawn below.
+    let (drag, zoom) = (ui::take_drag_request(), ui::take_zoom_request());
+    win.egui.handle_platform_output(&win.window, out.platform_output);
+    let delay = out.viewport_output.get(&egui::ViewportId::ROOT).map_or(Duration::MAX, |v| v.repaint_delay);
+    win.repaint_at = if delay < Duration::from_secs(60) { Some(Instant::now() + delay) } else { None };
+    let ppp = out.pixels_per_point;
+    let prims = win.ctx.tessellate(out.shapes, ppp);
+    let frame = match win.surface.get_current_texture() {
+        wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
+        _ => {
+            win.surface.configure(&gpu.device, &win.config);
+            update_textures(gpu, win, &out.textures_delta);
+            return;
         }
+    };
+    let (x, y) = theme::TRAFFIC_LIGHTS;
+    macos::inset_traffic_lights(&win.window, x, y);
+    let view = frame.texture.create_view(&Default::default());
+    let px = [win.config.width, win.config.height];
+    draw(gpu, win, &view, px, ppp, &prims, &out.textures_delta);
+    win.window.pre_present_notify();
+    gpu.queue.present(frame);
+    // Drag the window by the toolbar (the titlebar is transparent).
+    if drag {
+        let _ = win.window.drag_window();
+    }
+    if zoom {
+        macos::title_double_clicked(&win.window);
     }
 }
 
@@ -1901,13 +1939,21 @@ impl ApplicationHandler for App {
     }
 
     fn window_event(&mut self, el: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        if self.st.arrival.holds() && arrival::stopped(&event) {
+            return;
+        }
         let Some((which, win)) = self.win(id) else { return };
         let resp = win.egui.on_window_event(&win.window, &event);
         match event {
             WindowEvent::CloseRequested => {
                 match which {
                     Which::Main => self.hide_main(),
-                    Which::Settings => self.settings_win = None,
+                    // The app has nothing else to show any more.
+                    Which::Settings if crate::moving::must_quit() => arrival::end(),
+                    Which::Settings => {
+                        self.st.arrival.failed = None;
+                        self.settings_win = None;
+                    }
                     Which::Interview => {
                         self.st.interview.closed();
                         self.interview_win = None;
@@ -1964,7 +2010,8 @@ impl ApplicationHandler for App {
         }
         // Animate while capturing (preview, meters, timer); otherwise idle
         // with a slow tick for signals.
-        let live = self.st.recording.is_some() || self.st.preview.is_some() || self.st.finishing;
+        let holds = self.st.arrival.holds();
+        let live = self.st.recording.is_some() || self.st.preview.is_some() || self.st.finishing || holds;
         let now = Instant::now();
         let mut next = now + Duration::from_millis(if live { 100 } else { 250 });
         // The occlusion event only reports changes (not a window created
@@ -2040,11 +2087,20 @@ impl SelfTest {
             if std::env::var("REC_INTERVIEW_REVIEW").is_ok_and(|v| v == "end") {
                 iv.review_at_end();
             }
+            // With REC_INTERVIEW_FILE: "over", "taken" or "scored".
+            if let Ok(how) = std::env::var("REC_INTERVIEW_SHOWS") {
+                iv.shows_for_test(&how);
+            }
             match self.step {
                 0 if t > 0.5 => {
                     push(Cmd::ShowInterview);
                     if let Some(p) = std::env::var_os("REC_INTERVIEW_CARDS") {
                         iv.for_test(crate::interview::cards::load(std::path::Path::new(&p)).expect("cards"));
+                    }
+                    // As if it were built for a service, with nobody there: the account
+                    // is "out", "in", "delete" and so on (`account_view::Desk::for_test`).
+                    if let Ok(how) = std::env::var("REC_INTERVIEW_ACCOUNT") {
+                        iv.account_for_test(&how);
                     }
                     if std::env::var("REC_INTERVIEW_LANG").as_deref() == Ok("en") {
                         iv.lang = crate::interview::Lang::English;
@@ -2489,13 +2545,17 @@ pub fn run(start_recording: bool, settings: bool, window: Option<u32>) -> Result
         .build()?;
     let _ = PROXY.set(Mutex::new(el.create_proxy()));
     dock::install();
-    let mut app = App::new(start_recording);
-    app.st.settings.window = window;
-    app.reopened = reopened;
-    if settings {
-        push(Cmd::ShowSettings);
-    }
-    el.run_app(&mut app)?;
+    // Before anything is read or saved.
+    let mut shell = arrival::Shell::new(arrival::Arrival::real(), Box::new(move |ready, arrival| {
+        let mut app = App::new(ready, arrival, start_recording);
+        app.st.settings.window = window;
+        app.reopened = reopened;
+        if settings {
+            push(Cmd::ShowSettings);
+        }
+        app
+    }))?;
+    el.run_app(&mut shell)?;
     let _ = std::fs::remove_file(record::pidfile_path());
     Ok(())
 }
@@ -2503,6 +2563,59 @@ pub fn run(start_recording: bool, settings: bool, window: Option<u32>) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// macOS asks the person as soon as its lists are asked for without the
+    /// permission, and a build that is new each time never has it.
+    #[test]
+    fn nothing_is_listed_without_permission_or_for_a_script() {
+        use std::cell::Cell;
+        for (allowed, scripted, times) in [(false, false, 0), (false, true, 0), (true, true, 0), (true, false, 1)] {
+            let asked = Cell::new(0);
+            let found = listed(may_list(allowed, scripted), || {
+                asked.set(asked.get() + 1);
+                Ok(vec![1])
+            });
+            assert_eq!((asked.get(), found.len()), (times, times), "allowed {allowed}, scripted {scripted}");
+        }
+        // And there is no way around it.
+        let code = include_str!("mod.rs").split("#[cfg(test)]\nmod tests").next().unwrap();
+        let calls: Vec<&str> = code.lines().filter(|l| ["screen::displays", "screen::windows"].iter().any(|w| l.contains(w))).collect();
+        assert!(calls.len() == 3 && calls.iter().all(|l| l.contains("listed(")), "{calls:#?}");
+        // Nor is the microphone asked for but by `ask_for_mic`.
+        assert_eq!(include_str!("interview.rs").matches("tcc::request_all(").count(), 1);
+    }
+
+    /// The preview and a recording look for the screen as they always did.
+    #[test]
+    fn with_permission_the_screen_is_looked_for_as_before() {
+        let asked = std::cell::Cell::new(0);
+        let list = |r: Result<Vec<i32>>| {
+            asked.set(asked.get() + 1);
+            r
+        };
+        assert_eq!(listed(true, || list(Ok(vec![2, 1]))), [2, 1], "in the same order");
+        assert!(listed(true, || list(Err(anyhow::anyhow!("no answer")))).is_empty());
+        assert_eq!(asked.get(), 2);
+        // Also in a script's window, which may record a real screen.
+        let code = include_str!("mod.rs").split("#[cfg(test)]\nmod tests").next().unwrap();
+        let options = code.split("fn options(&mut self").nth(1).unwrap().split("\n    }\n").next().unwrap();
+        assert!(options.contains("listed(screen_allowed(), crate::screen::displays)"));
+    }
+
+    /// Pressing Record says what is missing, and has the button for it.
+    #[test]
+    fn without_permission_a_recording_says_so_and_offers_to_ask() {
+        // Before it looks for a screen, which would only say that there is none.
+        let prepare = include_str!("../main.rs").split("pub fn prepare(").nth(1).unwrap();
+        assert!(prepare.find("check_permissions(").unwrap() < prepare.find("screen::displays()").unwrap());
+        let e = record::MissingPermissions(vec!["Screen & System Audio Recording"]).into();
+        let (says, button) = start_error("Could not start recording", &e);
+        assert!(button && says.contains(t("Request Permissions")) && says.contains(t("Screen & System Audio Recording")), "{says}");
+        let code = include_str!("mod.rs").split("#[cfg(test)]\nmod tests").next().unwrap();
+        let start = code.split("fn start_recording(&mut self)").nth(1).unwrap().split("\n    }\n").next().unwrap();
+        assert!(start.contains("self.options(Some(&file))") && start.contains("permissions_missing = missing"));
+        assert!(include_str!("ui.rs").contains("st.permissions_missing && ui.button(t(\"Request Permissions\"))"));
+    }
 
     /// Another source, or turning off a microphone without permission, takes
     /// back the error of a capture that failed; nothing else does.
@@ -2579,13 +2692,13 @@ mod tests {
     #[test]
     fn missing_permissions_banner_points_at_its_button() {
         let e = anyhow::Error::from(record::MissingPermissions(vec!["Screen & System Audio Recording", "Microphone"]));
-        // The CLI keeps telling people to run `openiv permissions --request`.
-        assert!(format!("{e:#}").contains("run `openiv permissions --request`"));
+        // The CLI keeps telling people to run `openwhy permissions --request`.
+        assert!(format!("{e:#}").contains("run `openwhy permissions --request`"));
         let (msg, missing) = start_error("Preview unavailable", &e);
         assert!(missing);
         assert_eq!(
             msg,
-            "Preview unavailable: OpenIV needs permission for Screen & System Audio Recording, Microphone. Click Request Permissions, then allow OpenIV when macOS asks or in System Settings > Privacy & Security."
+            "Preview unavailable: OpenWhy needs permission for Screen & System Audio Recording, Microphone. Click Request Permissions, then allow OpenWhy when macOS asks or in System Settings > Privacy & Security."
         );
         let (msg, missing) = start_error("Preview unavailable", &anyhow::anyhow!("no displays"));
         assert!(!missing);

@@ -1,10 +1,8 @@
-# OpenIV
+# OpenWhy
 
-線上面試輔助程式（開發中）。目前功能與 OpenREC 0.4.1 相同，AI 面試建議尚未加入；下方下載連結在第一次發佈前無效，自動更新檢查預設關閉。
+線上面試輔助與錄影程式（開發中），macOS 專用，介面有繁體中文與英文。
 
-macOS 螢幕與攝影機錄影程式，介面有繁體中文與英文。
-
-**[下載 Mac 安裝檔 OpenIV.dmg](https://github.com/sean0407/openiv/releases/latest/download/OpenIV.dmg)**（Apple 晶片、macOS 26 以上）
+**還沒有公開下載。** 第一次發佈時，安裝檔的名稱是 OpenWhy.dmg（Apple 晶片、macOS 26 以上）；在那之前可以自己從原始碼編譯（見下方）。
 
 ![主視窗](docs/screenshot.png)
 
@@ -18,7 +16,7 @@ macOS 螢幕與攝影機錄影程式，介面有繁體中文與英文。
 
 需要 Apple 晶片的 Mac 與 macOS 26 以上。
 
-1. 下載 [OpenIV.dmg](https://github.com/sean0407/openiv/releases/latest/download/OpenIV.dmg)，打開後把 OpenIV 拖到旁邊的「Applications」。舊版本在 [Releases](https://github.com/sean0407/openiv/releases)。
+1. 打開 OpenWhy.dmg，把 OpenWhy 拖到旁邊的「Applications」。
 2. 第一次打開時 macOS 會擋下，因為這個 App 還沒有經過 Apple 公證。請到「系統設定 > 隱私權與安全性」，按「強制打開」。
 3. 依提示允許螢幕錄製、麥克風與攝影機。
 
@@ -29,15 +27,21 @@ macOS 螢幕與攝影機錄影程式，介面有繁體中文與英文。
 - ⇧⌘R：開始／停止錄影
 - ⇧⌘S：儲存即時重播（開啟即時重播時才有）
 - 錄影預設存到 `~/Movies`，可在「設定」更改
-- 命令列：`/Applications/OpenIV.app/Contents/MacOS/openiv --help`
+- 命令列：`/Applications/OpenWhy.app/Contents/MacOS/openwhy --help`
+
+## 從 OpenIV 換過來
+
+OpenWhy 是 OpenIV 的新名稱。兩個可以同時安裝，資料各自獨立，不會同步。
+
+- 第一次打開 OpenWhy 時，會把 `~/Library/Application Support/OpenIV` 的設定、經歷卡、職缺說明、面試紀錄與確認過的事，複製到 `~/Library/Application Support/OpenWhy`。請先結束 OpenIV。
+- 舊資料不會刪也不會改；要不要刪，由你決定。
+- 如果帶不過來，會說明原因。你可以再試一次，或先用空的開始，之後到「設定」裡再帶；那時只補上還沒有的檔案，不會蓋掉新的內容。
+- 存在鑰匙圈裡的 Claude API 金鑰不會帶過來，請在面試視窗再存一次。
+- macOS 會重新詢問螢幕、麥克風、攝影機與通知的權限。
 
 ## 更新
 
-OpenIV 開啟時和之後每 24 小時，會向 GitHub 讀取一次版本清單；不會送出你的資料，但 GitHub 看得到連線的 IP 位址。
-
-- 有新版時會跳通知，由你決定要不要更新。
-- 在「設定 > 更新」開啟自動更新後，會在背景下載，等 Mac 閒置 10 分鐘或結束 OpenIV 時安裝。錄影、存檔中或開著即時重播時不會安裝。
-- 每個更新都有簽章，內容被改過就不會安裝。
+目前沒有自動更新，也不會連線檢查新版。
 
 ## 從原始碼編譯
 
@@ -47,7 +51,7 @@ OpenIV 開啟時和之後每 24 小時，會向 GitHub 讀取一次版本清單�
 scripts/build-app.sh
 ```
 
-成品在 `dist/OpenIV.app`。預設使用 ad-hoc 簽章，每次重新編譯後 macOS 會要求重新允許權限；用自己的簽章憑證（`REC_SIGN_IDENTITY`）就不會。
+成品在 `dist/OpenWhy.app`。預設使用 ad-hoc 簽章，每次重新編譯後 macOS 會要求重新允許權限；用自己的簽章憑證（`REC_SIGN_IDENTITY`）就不會。
 
 測試（需要 ffmpeg）：
 
@@ -56,6 +60,8 @@ cargo test --release --locked
 ```
 
 ## 發佈新版（維護者）
+
+發佈用的專案建立以前，更新功能是關閉的。建立後，把 `support/Info.plist` 的 `SUFeedURL` 填成 `https://github.com/帳號/專案/releases/latest/download/appcast.xml`，更新功能、設定裡的選項與打包腳本就會一起打開；同時把上面「更新」一節改寫。
 
 1. 改 `Cargo.toml`、`Cargo.lock` 與 `support/Info.plist` 的版本號，並寫 `release-notes/版本.txt`。
 2. 推上 `main`，再推標籤，例如 `v0.4.1`。
@@ -70,4 +76,4 @@ GitHub 會測試、編譯、簽章並發佈；測試沒過或版本號不符就�
 
 更新功能使用 [Sparkle](https://sparkle-project.org)（MIT），介面字體使用 Inter（OFL）。
 
-OpenIV 是個人專案，與 GTA 模組工具 OpenIV、OPENREC.tv 及 rec-rs 的作者無關，也未獲其背書。
+OpenWhy（原名 OpenIV）是個人專案，與 GTA 模組工具 OpenIV、OPENREC.tv 及 rec-rs 的作者無關，也未獲其背書。

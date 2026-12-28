@@ -80,10 +80,29 @@ pub fn divider(ui: &mut Ui) {
     ui.painter().hline(rect.x_range(), rect.center().y, Stroke::new(1.0, p.separator.gamma_multiply(0.7)));
 }
 
-/// A label on the left and right-aligned controls.
+/// Room for a switch and the gap before it.
+const SWITCH_W: f32 = 44.0;
+
+/// A label on the left and right-aligned controls. A label that doesn't fit next
+/// to a switch goes on below, and never under it.
 pub fn row<R>(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
     let p = theme::pal(ui);
     let w = ui.available_width();
+    let line = ui.painter().layout_no_wrap(t(label).to_string(), egui::TextStyle::Body.resolve(ui.style()), p.text).size();
+    if line.x + SWITCH_W > w {
+        return ui.allocate_ui_with_layout(vec2(w, ROW_H), Layout::right_to_left(Align::Min), |ui| {
+            let r = ui.allocate_ui_with_layout(vec2(0.0, ROW_H), Layout::right_to_left(Align::Center), |ui| {
+                ui.set_min_height(ROW_H);
+                add(ui)
+            });
+            ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                ui.add_space((ROW_H - line.y) / 2.0);
+                ui.add(egui::Label::new(egui::RichText::new(t(label)).color(p.text)).wrap());
+            });
+            r.inner
+        })
+        .inner;
+    }
     ui.allocate_ui_with_layout(vec2(w, ROW_H), Layout::left_to_right(Align::Center), |ui| {
         ui.set_min_size(vec2(w, ROW_H));
         ui.label(egui::RichText::new(t(label)).color(p.text));
@@ -115,7 +134,7 @@ pub fn slot(ui: &mut Ui, width: f32, align: Align, text: egui::RichText) {
 }
 
 /// A small rounded label after a heading: who applies a group of
-/// settings ("OpenIV" or "Camera"). Hover for `tip`.
+/// settings ("OpenWhy" or "Camera"). Hover for `tip`.
 pub fn tag(ui: &mut Ui, text: &str, accent: bool, tip: &str) -> Response {
     let p = theme::pal(ui);
     let (fg, fill) = if accent { (theme::accent(), theme::accent().gamma_multiply(0.16)) } else { (p.secondary, p.control) };
@@ -332,10 +351,13 @@ pub fn segmented<T: Copy + PartialEq>(ui: &mut Ui, value: &mut T, options: &[(T,
     let track = if dark { Color32::from_black_alpha(70) } else { Color32::from_black_alpha(14) };
     ui.painter().rect_filled(track_rect, CornerRadius::same(8), track);
     let inner = track_rect.shrink(2.0);
-    let w = inner.width() / options.len() as f32;
+    let texts: Vec<f32> = options.iter().map(|o| ui.painter().layout_no_wrap(t(o.1).to_string(), theme::semibold(SECONDARY + 1.0), p.text).size().x).collect();
+    let widths = shares(&texts, inner.width());
     let mut changed = false;
+    let mut left = inner.left();
     for (i, (v, label, ok, why)) in options.iter().enumerate() {
-        let r = Rect::from_min_size(pos2(inner.left() + w * i as f32, inner.top()), vec2(w, inner.height()));
+        let r = Rect::from_min_size(pos2(left, inner.top()), vec2(widths[i], inner.height()));
+        left = r.right();
         let resp = ui.interact(r, ui.id().with(("seg", i)), if *ok { Sense::click() } else { Sense::hover() });
         let sel = *value == *v;
         if sel {
@@ -356,6 +378,17 @@ pub fn segmented<T: Copy + PartialEq>(ui: &mut Ui, value: &mut T, options: &[(T,
         }
     }
     changed
+}
+
+/// How wide the segments are: all the same, unless a text would come closer than 6
+/// points to the edge of its own. Then all have the same room around their texts.
+fn shares(texts: &[f32], all: f32) -> Vec<f32> {
+    let same = all / texts.len() as f32;
+    if texts.iter().all(|t| t + 12.0 <= same) {
+        return vec![same; texts.len()];
+    }
+    let around = (all - texts.iter().sum::<f32>()) / texts.len() as f32;
+    texts.iter().map(|t| t + around).collect()
 }
 
 /// Up/down chevrons, as on a macOS pop-up button (for combo boxes).
@@ -431,6 +464,52 @@ pub fn paint_icon(ui: &Ui, rect: Rect, icon: Icon, color: Color32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Where `show` puts its texts, in this width.
+    fn texts(width: f32, mut show: impl FnMut(&mut Ui)) -> Vec<(String, Rect)> {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 300.0));
+        let mut out = None;
+        for _ in 0..2 {
+            out = Some(ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, &mut show));
+        }
+        let shapes = out.unwrap().shapes;
+        shapes.iter().filter_map(|s| if let egui::Shape::Text(t) = &s.shape { Some((t.galley.text().to_string(), t.visual_bounding_rect())) } else { None }).collect()
+    }
+
+    #[test]
+    fn a_long_label_never_goes_under_the_switch() {
+        let long = "AI-assisted notes and transcript (they were told)";
+        for (label, width) in [(long, 300.0), (long, 330.0), (long, 460.0), ("Short", 300.0), ("線上面試的重點筆記與逐字稿由人工智慧協助整理，對方已經被告知", 300.0)] {
+            let (mut switched, mut below) = (Rect::NOTHING, 0.0);
+            let seen = texts(width, |ui| {
+                row(ui, label, |ui| switched = switch(ui, &mut true, true).rect);
+                below = ui.cursor().top();
+            });
+            let text = seen.iter().find(|(t, _)| t == label).unwrap().1;
+            assert!(text.right() + 4.0 <= switched.left() && switched.right() <= width, "{width}: {label}: {text:?} {switched:?}");
+            assert!(text.top() >= 0.0 && text.bottom() <= below, "{width}: {label}: {text:?} {below}");
+        }
+    }
+
+    #[test]
+    fn a_long_segment_has_room_around_it() {
+        let tones: [(u8, &str, bool, &str); 3] = [(0, "Normal", true, ""), (1, "Calm and slow", true, ""), (2, "Low", true, "")];
+        for picked in 0..3 {
+            for width in [215.0, 230.0, 330.0] {
+                let seen = texts(width, |ui| {
+                    segmented(ui, &mut picked.clone(), &tones);
+                });
+                let at: Vec<Rect> = tones.iter().map(|o| seen.iter().find(|(t, _)| t == o.1).unwrap().1).collect();
+                assert!(at[0].left() >= 6.0 && at[2].right() <= width - 6.0, "{width}: {at:?}");
+                assert!(at.windows(2).all(|w| w[1].left() - w[0].right() >= 12.0), "{width}: {at:?}");
+            }
+        }
+        // Where all fit, they stay the same.
+        assert_eq!(shares(&[40.0, 60.0, 30.0], 300.0), [100.0; 3]);
+        assert_eq!(shares(&[40.0, 100.0, 10.0], 300.0), [90.0, 150.0, 60.0]);
+    }
 
     #[test]
     fn fader_scale() {

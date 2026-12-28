@@ -1,5 +1,6 @@
 # Pushing a tag like v0.4.1 tests, builds, signs and publishes that version.
-# Installed copies find it through appcast.xml of the latest release.
+# Installed copies find it through appcast.xml of the latest release, once
+# Info.plist says where that is (SUFeedURL); until then there is none.
 #
 # Run by hand, it publishes a tag that is there but whose release failed.
 name: Release
@@ -77,7 +78,13 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           shopt -s nullglob
+          files=(dist/*.dmg dist/OpenWhy-*.zip)
+          [ ! -e dist/appcast.xml ] || files+=(dist/appcast.xml)
           # A draft until every file is there: the latest release must have the feed.
-          gh release create "$TAG" --draft --verify-tag --title "OpenIV ${TAG#v}" \
-            --notes-file "release-notes/${TAG#v}.txt" dist/*.dmg dist/OpenIV-*.zip dist/appcast.xml
-          gh release edit "$TAG" --draft=false --latest
+          gh release create "$TAG" --draft --verify-tag --title "OpenWhy ${TAG#v}" \
+            --notes-file "release-notes/${TAG#v}.txt" "${files[@]}"
+          # Without a feed it isn't the latest one: copies of the version before
+          # look for theirs at the latest release of this project.
+          latest=true
+          [ -e dist/appcast.xml ] || latest=false
+          gh release edit "$TAG" --draft=false --latest="$latest"

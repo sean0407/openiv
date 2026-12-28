@@ -32,6 +32,7 @@ use crate::interview::prefs::Prefs;
 use crate::interview::review::{self, Review};
 use crate::interview::score;
 use crate::interview::secrets;
+use crate::interview::service::{Backend, Kind, Trouble};
 use crate::interview::vet::{self, Basic, Done, Finding, Vet};
 use crate::interview::voice::{self, Pace, Tone, Trial, Voice};
 use crate::interview::yours::{self, Ask, Choice, Desk, Offer, Pick, Place};
@@ -39,6 +40,7 @@ use crate::interview::{Agreed, Consent, Interview, Lang, Line, Log, Phase, Plan,
 use crate::settings::Settings;
 use crate::tcc::{self, Status};
 
+mod account_view;
 mod facts_view;
 mod score_view;
 
@@ -48,7 +50,7 @@ const LANGS: [(Lang, &str, bool, &str); 2] = [(Lang::Chinese, "Chinese", true, "
 const PACES: [(Pace, &str, bool, &str); 3] = [(Pace::Slower, "Slower", true, ""), (Pace::Normal, "Normal", true, ""), (Pace::Faster, "Faster", true, "")];
 const TONES: [(Tone, &str, bool, &str); 3] = [(Tone::Normal, "Normal", true, ""), (Tone::Calm, "Calm and slow", true, ""), (Tone::Low, "Low", true, "")];
 const WATCHING: &str = "● Watching: a picture goes to Claude whenever it changes.";
-const NO_MIC: &str = "OpenIV may not use the microphone. Allow it in System Settings > Privacy & Security > Microphone.";
+const NO_MIC: &str = "OpenWhy may not use the microphone. Allow it in System Settings > Privacy & Security > Microphone.";
 /// Quiet for this long after the start: something may be set up wrong.
 const QUIET: Duration = Duration::from_secs(12);
 
@@ -86,6 +88,15 @@ pub struct State {
     /// anew; None if the file is broken.
     book: Option<Book>,
     has_key: bool,
+    /// That a key saved in the previous version has to be saved here again, in
+    /// English and in Chinese.
+    key_again: [Option<String>; 2],
+    /// The window is open.
+    shown: bool,
+    /// The service that this App was built for: see `account_view`.
+    #[allow(dead_code)]
+    backend: Option<Backend>,
+    account: account_view::Desk,
     /// The key being typed in; gone once it is in the keychain.
     key: String,
     key_problem: Option<String>,
@@ -578,7 +589,7 @@ impl Importing {
             // They went on typing: files are added to what is there now, but
             // only they say that it goes.
             Ok(_) if scan.read.is_some() => m.scan = Some(Scan::start(m, scan.read)),
-            Ok(_) => self.problem = Some("The text changed while OpenIV looked through it, so nothing was sent. Press again.".into()),
+            Ok(_) => self.problem = Some("The text changed while OpenWhy looked through it, so nothing was sent. Press again.".into()),
             Err(_) => self.problem = Some("Looking through the text failed. Nothing was sent, and no file was added. Try again.".into()),
         }
     }
@@ -746,6 +757,10 @@ impl State {
             removing: None,
             book: None,
             has_key: false,
+            key_again: [None, None],
+            shown: false,
+            backend: Backend::real(),
+            account: account_view::Desk::default(),
             key: String::new(),
             key_problem: None,
             removing_key: false,
@@ -835,6 +850,18 @@ impl State {
         }
     }
 
+    /// The window is open, or something is still there that is saved nowhere:
+    /// drafts, or a check that isn't finished.
+    pub fn holds(&self) -> bool {
+        self.shown || self.open() || self.import.is_some() || self.checking.is_some()
+    }
+
+    /// Everything that can be saved is.
+    pub fn saved(&mut self) -> bool {
+        self.save();
+        self.locked || !(self.unsaved || self.job_unsaved)
+    }
+
     fn save(&mut self) {
         if self.unsaved && !self.locked {
             match cards::save(&self.cards_file, &self.cards) {
@@ -890,7 +917,7 @@ impl State {
             self.live = Some(Interview::start(agreed, source, Plan { cards: self.facts.material(&self.cards, &self.job), job: self.job.clone(), lang: self.lang, mic, say: self.prefs.say.clone() }, Arc::new(super::wake)));
             if denied && let Some(l) = &self.live {
                 l.log().mine.problem = Some(NO_MIC.into());
-                tcc::request_all(false, true, false, Duration::ZERO);
+                ask_for_mic();
             }
         }
     }
@@ -908,7 +935,7 @@ impl State {
         self.live = Some(Interview::start(Agreed::practice(), source, Plan { cards: self.facts.material(&self.cards, &self.job), job: self.job.clone(), lang: self.lang, mic, say: self.prefs.say.clone() }, Arc::new(super::wake)));
         if denied && let Some(l) = &self.live {
             l.log().mine.problem = Some(NO_MIC.into());
-            tcc::request_all(false, true, false, Duration::ZERO);
+            ask_for_mic();
         }
     }
 
@@ -936,13 +963,13 @@ impl State {
     /// The review button, pressed as soon as it is over (self-test).
     pub fn review_at_end(&mut self) {
         let Some(lines) = self.live.as_ref().filter(|l| l.is_over() && self.review.is_none()).map(|l| l.log().lines.clone()) else { return };
-        self.review = Some(review::start(Setup::real(), &lines, self.facts.anew(&self.cards, &self.job), &self.job, Arc::new(super::wake)));
+        self.review = Some(review::start(prep(&self.backend), &lines, self.facts.anew(&self.cards, &self.job), &self.job, Arc::new(super::wake)));
     }
 
     /// For the window's self-test.
     pub fn review_for_test(&mut self) {
         let lines = [Line { text: "你怎麼處理幻覺".into(), ..Line::default() }];
-        self.review = Some(review::start(Setup::real(), &lines, self.facts.anew(&self.cards, &self.job), &self.job, Arc::new(super::wake)));
+        self.review = Some(review::start(prep(&self.backend), &lines, self.facts.anew(&self.cards, &self.job), &self.job, Arc::new(super::wake)));
     }
 
     /// The window closes: nothing goes on listening unseen, and the text and
@@ -960,6 +987,7 @@ impl State {
         self.import = self.import.take().filter(|i| i.drafts.is_some());
         self.checking = self.checking.take().filter(|c| c.running.is_some() || c.typing(&self.cards));
         self.again();
+        self.shown = false;
     }
 
     /// The app quits: what must end first (it may take a moment).
@@ -972,8 +1000,14 @@ impl State {
 
     /// The window opens, or shows the time before an interview again.
     pub fn refresh(&mut self) {
+        self.shown = true;
         self.book = Book::load(&Book::path()).ok();
-        self.has_key = crate::interview::coach::has_key();
+        self.has_key = match &self.backend {
+            Some(b) => self.account.refresh(b),
+            None => crate::interview::coach::has_key(),
+        };
+        let old = crate::moving::Places::real().filter(|_| self.backend.is_none() && !self.has_key);
+        self.key_again = [false, true].map(|zh| crate::moving::key_words(old.as_ref()?, false, zh));
         self.past = past::list(&self.folder);
         self.facts.refresh();
         // One may have been downloaded meanwhile.
@@ -1013,13 +1047,45 @@ impl State {
         self.cards = cards;
     }
 
+    /// The window of a build for the service, without one. Nothing is asked.
+    pub fn account_for_test(&mut self, how: &str) {
+        self.backend = Some(Backend::nowhere());
+        self.account.for_test(how);
+        self.refresh();
+    }
+
+    /// What the one on now shows, for the window's self-test: "over", its session is,
+    /// and they may have another; "taken", they want it; "scored", it was a practice.
+    pub fn shows_for_test(&mut self, how: &str) {
+        use crate::interview::{Line as Said, Who::Me, score};
+        let Some(l) = &self.live else { return };
+        let mut log = l.log();
+        if how != "scored" {
+            log.coach.ai = Ai::Stopped(crate::interview::service::Trouble::Conflict.text().into());
+            (log.coach.free, log.coach.offer) = (true, if how == "taken" { coach::Offer::Taken } else { coach::Offer::Open });
+            return;
+        }
+        if log.practice.is_some() || !matches!(log.phase, Phase::Ended(_)) {
+            return;
+        }
+        let question = "請你介紹一個跟這個職位最相關的專案，你負責什麼，結果怎麼樣？".to_string();
+        let answer = "我負責門市的排班系統，先看前四週的來客數再排人，離職率降到一成。";
+        (log.cloud, log.mine.on) = (true, true);
+        log.lines = vec![Said { who: Me, text: answer.into(), start: 2.0, end: 9.0, ..Said::default() }];
+        log.practice = Some(practice::Shown { questions: vec![question.clone()], asked: vec![0.0], ..practice::Shown::default() });
+        let note = |text: &str, quote: &str| Some(score::Note { text: text.into(), quote: quote.into() });
+        let marks = vec![(4, note("先講你負責的事，有回到題目", "我負責門市的排班系統")), (4, note("說了怎麼做", "先看前四週的來客數再排人")), (3, None), (4, note("有結果，可以再說花了多久", "離職率降到一成")), (3, None)];
+        let item = score::Item { question, points: Some(80), gist: "負責排班系統，用來客數排人，讓離職率下降。".into(), marks, ..score::Item::default() };
+        self.score.for_test(score::Score { items: vec![item], total: Some(80), next: vec!["先用一句話說結論，再說做法。".into()], ..score::Score::default() });
+    }
+
     /// The page that checks the cards and this resume, asking the stand-in;
     /// `last` is what the check before found.
     pub fn check_for_test(&mut self, file: std::path::PathBuf, last: Option<Vet>) {
         self.vet = last.unwrap_or_default();
         let mut c = Checking::new(&import::read_file(&file).map(|p| p.text).unwrap_or_default());
         if crate::interview::coach::stand_in().is_some() {
-            c.running = Some(vet::start(Setup::real(), &self.cards, &c.resume, &self.job, &self.vet, Arc::new(super::wake)));
+            c.running = Some(vet::start(prep(&self.backend), &self.cards, &c.resume, &self.job, &self.vet, Arc::new(super::wake)));
         }
         self.checking = Some(c);
     }
@@ -1034,7 +1100,7 @@ impl State {
     pub fn yours_for_test(&mut self, how: &str, down: f32) {
         self.for_test(vec![]);
         (self.locked, self.unsaved, self.jump) = (false, false, Some(down));
-        self.cards_file = std::env::temp_dir().join(format!("openiv-yours-{}", std::process::id())).join("cards.json");
+        self.cards_file = std::env::temp_dir().join(format!("openwhy-yours-{}", std::process::id())).join("cards.json");
         // "often:1": the second place is open.
         let (how, place) = how.split_once(':').map_or((how, None), |(how, k)| (how, k.parse().ok()));
         self.yours.for_test(how, &mut self.cards);
@@ -1108,6 +1174,7 @@ impl State {
 
 pub fn window(ui: &mut Ui, st: &mut State) {
     let p = theme::pal(ui);
+    account(st);
     if !st.closing.is_empty() && !st.ending() {
         st.closing.clear();
         st.past = past::list(&st.folder);
@@ -1195,7 +1262,10 @@ pub fn window(ui: &mut Ui, st: &mut State) {
         None if st.checking.is_some() => checking(ui, st),
         None if st.import.is_some() => importing(ui, st),
         None if st.looking.is_some() => saved(ui, st),
-        None if st.facts.open => body(ui, "facts", |ui| facts_view::list(ui, &mut st.facts, &st.cards)),
+        None if st.facts.open => {
+            st.facts.free = st.backend.is_some();
+            body(ui, "facts", |ui| facts_view::list(ui, &mut st.facts, &st.cards));
+        }
         None => prepare(ui, st),
     }
 }
@@ -1215,6 +1285,47 @@ fn status(ui: &mut Ui, log: &Log) {
         Phase::Ended(Some(_)) => (t("Stopped by a problem").to_string(), ORANGE),
     };
     ui.label(RichText::new(text).font(theme::semibold(SECONDARY + 1.0)).color(color));
+}
+
+/// For whatever the window asks Claude itself.
+fn prep(backend: &Option<Backend>) -> Setup {
+    backend.as_ref().map_or_else(|| Setup::of(Kind::Prep), |b| Setup::through(b, Kind::Prep))
+}
+
+/// What it says before they press it. The first of `says` has a place for what it
+/// costs at most, after those for `args`; the second has none, for when it is
+/// `free`, as it isn't their money.
+/// Then it also says which way it goes: see `by_way`.
+fn priced(free: bool, says: [&str; 2], args: &[&dyn std::fmt::Display], most: impl FnOnce() -> f64) -> String {
+    if free {
+        return by_way(true, &tf(says[1], args));
+    }
+    let most = format!("{:.2}", most() + 0.005);
+    tf(says[0], &[args, &[&most]].concat())
+}
+
+/// Not in a window of a script: see `scripted`.
+fn ask_for_mic() {
+    if !super::scripted() {
+        tcc::request_all(false, true, false, Duration::ZERO);
+    }
+}
+
+/// What says that something goes to Claude, and with a service (`free`) that this has
+/// it on the way.
+fn by_way(free: bool, says: &str) -> String {
+    let by = if free { t("It goes to OpenWhy's service first, then to Claude. The service doesn't keep your questions, answers or resume.") } else { return says.into() };
+    [says, by].join(if says.ends_with('。') { "" } else { " " })
+}
+
+/// Why there is no answer. What the service is about says all of it.
+fn silent(why: &str) -> String {
+    if Trouble::says(why) { t(why).into() } else { tf("Claude didn't answer: {}", &[&t(why)]) }
+}
+
+/// What is missing for Claude to be asked.
+fn to_start(st: &State) -> &'static str {
+    if st.backend.is_some() { "To start, sign in above." } else { "To start, save a Claude API key above." }
 }
 
 /// `id`: what is shown, each with its own scroll position.
@@ -1246,7 +1357,7 @@ fn practicing(ui: &mut Ui, st: &mut State) {
             return;
         }
         Some((_, import::State::Done(_))) => problem = Some(t("Claude had no questions. Try again.").to_string()),
-        Some((_, import::State::Failed(e))) => problem = Some(tf("Claude didn't answer: {}", &[&t(e)])),
+        Some((_, import::State::Failed(e))) => problem = Some(silent(e)),
         _ => {}
     }
     let working = matches!(now, Some((_, import::State::Working)));
@@ -1260,23 +1371,32 @@ fn practicing(ui: &mut Ui, st: &mut State) {
                 }
             } else if ui.add_enabled(some && st.has_key, Button::new(t("Practice"))).clicked() {
                 if tcc::mic_status() != Status::Granted {
-                    tcc::request_all(false, true, false, Duration::ZERO);
+                    ask_for_mic();
                 }
-                st.asking = Some(practice::questions(Setup::real(), &st.facts.material(&st.cards, &st.job), &st.job, st.lang, Arc::new(super::wake)));
+                st.asking = Some(practice::questions(prep(&st.backend).for_a_practice(), &st.facts.material(&st.cards, &st.job), &st.job, st.lang, Arc::new(super::wake)));
             }
         });
         if working {
             ui.label(RichText::new(t("Claude is thinking of questions…")).size(SECONDARY + 1.0).color(theme::accent()));
         } else {
-            let cost = format!("{:.2}", practice::most(&st.facts.cards(&st.cards, &st.job), &st.job, st.lang) + 0.005);
-            w::hint(ui, &tf("Claude thinks of {} questions, this Mac says them aloud, and you answer. The questions cost at most US${}; suggestions while you practice cost what they do in an interview.", &[&practice::QUESTIONS.to_string(), &cost]));
+            let says = [
+                "Claude thinks of {} questions, this Mac says them aloud, and you answer. The questions cost at most US${}; suggestions while you practice cost what they do in an interview.",
+                "Claude thinks of {} questions, this Mac says them aloud, and you answer.",
+            ];
+            let cost = || practice::most(&st.facts.cards(&st.cards, &st.job), &st.job, st.lang);
+            let what = match st.backend.is_some() {
+                false => priced(false, says, &[&practice::QUESTIONS], cost),
+                // What is below says which way it goes, unless there will be no score.
+                true => by_way(matches!(tcc::mic_status(), Status::Denied | Status::Restricted), &tf(says[1], &[&practice::QUESTIONS])),
+            };
+            w::hint(ui, &what);
         }
-        score_view::before(ui, tcc::mic_status(), &st.job);
+        score_view::ahead(ui, tcc::mic_status(), &st.job, st.backend.is_some());
         w::divider(ui);
         voicing(ui, st);
         // Why it can't start, or what will be missing.
         let why = if !st.has_key {
-            "To start, save a Claude API key above."
+            to_start(st)
         } else if !some {
             "To start, paste the job above or add an experience card below."
         } else if !cards {
@@ -1360,7 +1480,7 @@ fn voicing(ui: &mut Ui, st: &mut State) {
         ui.add(Label::new(RichText::new(changed_voice(&c, lang)).size(SECONDARY + 1.0).color(ORANGE)).wrap());
     }
     if st.finding.is_none() && all.first().is_none_or(|v| v.quality() < 2) {
-        w::hint(ui, "This Mac only has a plain voice, which sounds like a machine. For a natural one, open System Settings > Accessibility > Spoken Content > System voice, choose Manage Voices and download one marked Premium or Enhanced. OpenIV can't download it for you, but uses it once it is there: open this window again.");
+        w::hint(ui, "This Mac only has a plain voice, which sounds like a machine. For a natural one, open System Settings > Accessibility > Spoken Content > System voice, choose Manage Voices and download one marked Premium or Enhanced. OpenWhy can't download it for you, but uses it once it is there: open this window again.");
     }
 }
 
@@ -1559,10 +1679,11 @@ fn scored(ui: &mut Ui, st: &mut State, log: &Log) {
         return;
     }
     let over = || score::Over { agreed: Agreed::practice(), log, job: &st.job };
-    st.score.step(over(), Setup::real, Arc::new(super::wake));
+    let backend = &st.backend;
+    st.score.step(over(), || prep(backend), Arc::new(super::wake));
     let now = st.score.now();
     let more = if matches!(now, score::State::Failed(_)) { score::most(&over()) } else { 0.0 };
-    if score_view::show(ui, &now, Some(st.score.cost()), more) {
+    if score_view::show(ui, &now, Some(st.score.cost()), st.backend.is_none().then_some(more)) {
         st.score.again();
     }
 }
@@ -1577,11 +1698,11 @@ fn reviewed(ui: &mut Ui, st: &mut State, log: &Log) {
         w::card(ui, |ui| {
             w::row(ui, "How did each answer go?", |ui| {
                 if ui.add_enabled(st.has_key, Button::new(t("Review"))).clicked() {
-                    st.review = Some(review::start(Setup::real(), &log.lines, st.facts.anew(&st.cards, &st.job), &st.job, Arc::new(super::wake)));
+                    st.review = Some(review::start(prep(&st.backend), &log.lines, st.facts.anew(&st.cards, &st.job), &st.job, Arc::new(super::wake)));
                 }
             });
-            let cost = format!("{:.2}", review::most(&log.lines, &st.facts.cards(&st.cards, &st.job), &st.job) + 0.005);
-            w::hint(ui, &tf("Sends the whole text and your cards to Claude. It costs at most US${}.", &[&cost]));
+            let cost = || review::most(&log.lines, &st.facts.cards(&st.cards, &st.job), &st.job);
+            w::hint(ui, &priced(st.backend.is_some(), ["Sends the whole text and your cards to Claude. It costs at most US${}.", "Sends the whole text and your cards to Claude."], &[], cost));
         });
         ui.add_space(10.0);
         return;
@@ -1597,7 +1718,7 @@ fn reviewed(ui: &mut Ui, st: &mut State, log: &Log) {
         import::State::Done(true) => {}
         import::State::Done(false) => w::hint(ui, "The answer was too long, so the last questions may be missing."),
         import::State::Failed(e) => {
-            ui.add(Label::new(RichText::new(tf("Claude didn't answer: {}", &[&t(e)])).size(SECONDARY + 1.0).color(ORANGE)).wrap());
+            ui.add(Label::new(RichText::new(silent(e)).size(SECONDARY + 1.0).color(ORANGE)).wrap());
         }
     }
     if matches!(state, import::State::Failed(_)) && ui.button(t("Try Again")).clicked() {
@@ -1662,7 +1783,7 @@ fn prepare(ui: &mut Ui, st: &mut State) {
                     st.start(Source::System);
                 }
                 let why = if installing {
-                    "Installing an update; OpenIV reopens in a moment."
+                    "Installing an update; OpenWhy reopens in a moment."
                 } else if !ready {
                     "Turn on the first two to start."
                 } else if !st.consent.suggestions {
@@ -1694,7 +1815,7 @@ fn prepare(ui: &mut Ui, st: &mut State) {
         editing |= this_job(ui, st);
         heading(ui, "What did they agree to this time?");
         w::card(ui, |ui| {
-            let c = &mut st.consent;
+            let (c, free) = (&mut st.consent, st.backend.is_some());
             for (label, tip, on) in [
                 ("AI-assisted notes and transcript (they were told)", "Only for key points, the transcript and a summary of the interview. It takes no part in the hiring decision.", &mut c.told),
                 ("Turning their words into text", "Done on this Mac. The text is gone when you close it, unless you save it (last item).", &mut c.transcript),
@@ -1703,8 +1824,9 @@ fn prepare(ui: &mut Ui, st: &mut State) {
                 ("Reading what they show on the screen", "Pictures of a window or area you choose go to Claude when you press the button. They aren't saved. Needs the cloud AI too.", &mut c.screen),
                 ("Saving the text on this Mac", "For you to read again. Only on this Mac, not in Time Machine, until you delete it.", &mut c.keep),
             ] {
-                w::row(ui, label, |ui| w::switch(ui, on, true)).on_hover_text(t(tip));
-                w::hint(ui, tip);
+                let tip = by_way(free && ["Sending the text to a cloud AI", "Reading what they show on the screen"].contains(&label), t(tip));
+                w::row(ui, label, |ui| w::switch(ui, on, true)).on_hover_text(&tip);
+                w::hint(ui, &tip);
             }
         });
         if st.consent.cloud && !st.consent.suggestions {
@@ -1736,7 +1858,7 @@ fn prepare(ui: &mut Ui, st: &mut State) {
                     st.prefs.save(&Prefs::path());
                 }
                 if on {
-                    tcc::request_all(false, true, false, Duration::ZERO);
+                    ask_for_mic();
                 }
             }
             w::hint(ui, "Ticks off the points you've made. Works without headphones: what your loudspeakers play is left out.");
@@ -1851,7 +1973,7 @@ fn only_you(ui: &mut Ui, st: &mut State) -> bool {
     } else {
         st.unfolded = false;
     }
-    warning(ui, t("What you fill in here goes to Claude when you practice and in the interview."));
+    warning(ui, &by_way(st.backend.is_some(), t("What you fill in here goes to Claude when you practice and in the interview.")));
     ui.add_space(8.0);
     making(ui, st);
     ui.add_space(8.0);
@@ -1957,7 +2079,7 @@ fn only_you(ui: &mut Ui, st: &mut State) -> bool {
 /// Has Claude make choices from what they sent, at a price that is said first.
 fn making(ui: &mut Ui, st: &mut State) {
     let Some(most) = st.yours.most() else {
-        w::hint(ui, "To pick from sentences of your own, use “From an AI's Memory…” below first. OpenIV forgets what you sent when it quits: after that, import it again.");
+        w::hint(ui, "To pick from sentences of your own, use “From an AI's Memory…” below first. OpenWhy forgets what you sent when it quits: after that, import it again.");
         return;
     };
     w::card(ui, |ui| {
@@ -1974,8 +2096,9 @@ fn making(ui: &mut Ui, st: &mut State) {
         if large(ui, ready, false, if again { "Make New Choices" } else { "Make Choices" }) {
             st.yours.make(Arc::new(super::wake));
         }
-        w::hint(ui, &tf("The text you looked over and sent goes to Claude once more. It costs at most US${}.", &[&format!("{:.2}", most + 0.005)]));
-        let why = if st.has_key { st.yours.problem().map(|e| tf("There are no new choices: {}", &[&t(e)])) } else { Some(t("To start, save a Claude API key above.").into()) };
+        let says = ["The text you looked over and sent goes to Claude once more. It costs at most US${}.", "The text you looked over and sent goes to Claude once more."];
+        w::hint(ui, &priced(st.backend.is_some(), says, &[], || most));
+        let why = if st.has_key { st.yours.problem().map(|e| tf("There are no new choices: {}", &[&t(e)])) } else { Some(t(to_start(st)).into()) };
         if let Some(why) = why {
             ui.add(Label::new(RichText::new(why).size(SECONDARY + 1.0).color(ORANGE)).wrap());
         }
@@ -2159,7 +2282,7 @@ fn this_job(ui: &mut Ui, st: &mut State) -> bool {
             if coach::job_keeps_back(&st.job) {
                 w::hint(ui, KEPT_BACK);
             }
-            w::hint(ui, "Claude gets it along with each question, so answers fit this job. It is never taken for your own experience.");
+            w::hint(ui, &by_way(st.backend.is_some(), t("Claude gets it along with each question, so answers fit this job. It is never taken for your own experience.")));
             ui.horizontal(|ui| {
                 if ui.button(t("From a File…")).clicked() {
                     st.import = Some(Importing::new(Into::Job));
@@ -2252,7 +2375,7 @@ fn importing(ui: &mut Ui, st: &mut State) {
             return;
         }
         if last {
-            goes(ui, st.has_key, &mut i);
+            goes(ui, st.has_key, st.backend.is_some(), &mut i);
             return;
         }
         let mut cancel = false;
@@ -2312,11 +2435,12 @@ fn importing(ui: &mut Ui, st: &mut State) {
         if i.memory.is_some() {
             w::hint(ui, "Nothing is sent yet: next you see the whole text as it would go.");
         } else {
-            w::hint(ui, &tf("Look it over first: the text above goes to Claude, which makes drafts of cards from it. It costs at most US${}.", &[&format!("{:.2}", most + 0.005)]));
+            let says = ["Look it over first: the text above goes to Claude, which makes drafts of cards from it. It costs at most US${}.", "Look it over first: the text above goes to Claude, which makes drafts of cards from it."];
+            w::hint(ui, &priced(st.backend.is_some(), says, &[], || most));
         }
         ui.add_space(6.0);
         if !st.has_key {
-            problem(ui, t("Save a Claude API key first, or add the cards by hand."));
+            problem(ui, t(if st.backend.is_some() { "Sign in first, or add the cards by hand." } else { "Save a Claude API key first, or add the cards by hand." }));
             ui.add_space(6.0);
         }
         // Where they look when they press it.
@@ -2353,7 +2477,7 @@ fn importing(ui: &mut Ui, st: &mut State) {
 
 /// The last page before an AI's memory goes to Claude: all of it, letter for
 /// letter, and the button below its end.
-fn goes(ui: &mut Ui, has_key: bool, i: &mut Importing) {
+fn goes(ui: &mut Ui, has_key: bool, free: bool, i: &mut Importing) {
     let p = theme::pal(ui);
     let Some(m) = &mut i.memory else { return };
     let Some(g) = &mut m.goes else { return };
@@ -2361,7 +2485,7 @@ fn goes(ui: &mut Ui, has_key: bool, i: &mut Importing) {
         ui.add_space(6.0);
         ui.add(Label::new(RichText::new(text).size(SECONDARY + 1.0).color(ORANGE)).wrap());
     };
-    let warn = "OpenIV's own check misses things, most of all names and illnesses in ordinary sentences, and details of family, colleagues, customers or patients. Please read it yourself.";
+    let warn = "OpenWhy's own check misses things, most of all names and illnesses in ordinary sentences, and details of family, colleagues, customers or patients. Please read it yourself.";
     let (whole, most) = g.whole();
     let long = whole.chars().count();
     let all: usize = g.parts.iter().filter(|p| !p.empty()).map(|p| p.chunks.len()).sum();
@@ -2417,10 +2541,10 @@ fn goes(ui: &mut Ui, has_key: bool, i: &mut Importing) {
         }
     }
     ui.add_space(12.0);
-    w::hint(ui, &tf("This is the end of the text. It costs at most US${}.", &[&format!("{:.2}", most + 0.005)]));
+    w::hint(ui, &priced(free, ["This is the end of the text. It costs at most US${}.", "This is the end of the text."], &[], || most));
     warning(ui, t(warn));
     if long > import::ROOM {
-        problem(ui, &tf("It is {} letters long, and {} fit. Shorten it or take a file away before you send it: OpenIV doesn't cut anything off.", &[&long.to_string(), &import::ROOM.to_string()]));
+        problem(ui, &tf("It is {} letters long, and {} fit. Shorten it or take a file away before you send it: OpenWhy doesn't cut anything off.", &[&long.to_string(), &import::ROOM.to_string()]));
     }
     if let Some(e) = &i.problem {
         problem(ui, t(e));
@@ -2560,7 +2684,7 @@ fn noted(ui: &mut Ui, m: &mut Memory) {
         }
         let long = m.seen().long;
         if long > import::ROOM {
-            problem(ui, &tf("It is {} letters long, and {} fit. Shorten it or take a file away before you send it: OpenIV doesn't cut anything off.", &[&long.to_string(), &import::ROOM.to_string()]));
+            problem(ui, &tf("It is {} letters long, and {} fit. Shorten it or take a file away before you send it: OpenWhy doesn't cut anything off.", &[&long.to_string(), &import::ROOM.to_string()]));
         }
         if !m.notes.left.is_empty() {
             problem(ui, &tf("There was no room for these, so they weren't read: {}", &[&m.notes.left.join(", ")]));
@@ -2568,7 +2692,7 @@ fn noted(ui: &mut Ui, m: &mut Memory) {
         if !m.notes.failed.is_empty() {
             problem(ui, &tf("These couldn't be read or are empty: {}", &[&m.notes.failed.join(", ")]));
         }
-        warning(ui, t("OpenIV can't tell what is a company secret, and may miss a key. Read it through and delete what must not leave this Mac."));
+        warning(ui, t("OpenWhy can't tell what is a company secret, and may miss a key. Read it through and delete what must not leave this Mac."));
         let masked = m.seen().masked;
         if masked > 0 {
             w::hint(ui, &tf("Taken out: {} (e-mail, phone, birthday, ID number, address, LinkedIn link).", &[&masked.to_string()]));
@@ -2581,7 +2705,7 @@ fn noted(ui: &mut Ui, m: &mut Memory) {
     }
     heading(ui, "Taken out as secret or private");
     w::card(ui, |ui| {
-        w::hint(ui, &tf("{} places. OpenIV takes out whole lines that look like a password, a key or private details. It misses some, so please read the text yourself. What is no secret can be put back, except real keys by their form and addresses with a password.", &[&places.len().to_string()]));
+        w::hint(ui, &tf("{} places. OpenWhy takes out whole lines that look like a password, a key or private details. It misses some, so please read the text yourself. What is no secret can be put back, except real keys by their form and addresses with a password.", &[&places.len().to_string()]));
         if places.iter().any(|p| p.was.is_some()) && ui.button(t(if m.reveal { "Hide What It Was" } else { "Show What It Was" })).clicked() {
             m.reveal = !m.reveal;
         }
@@ -2680,7 +2804,7 @@ fn remembered(ui: &mut Ui, m: &mut Memory) {
     }
     heading(ui, "AI on the web");
     w::card(ui, |ui| {
-        w::hint(ui, "ChatGPT, Claude, Gemini and others keep what they remember on their own sites, where OpenIV can't read it. Copy this prompt, paste it into a new chat there, then copy the answer and paste it into the text below.");
+        w::hint(ui, "ChatGPT, Claude, Gemini and others keep what they remember on their own sites, where OpenWhy can't read it. Copy this prompt, paste it into a new chat there, then copy the answer and paste it into the text below.");
         ui.horizontal_wrapped(|ui| {
             if ui.button(t("Copy the Prompt")).clicked() {
                 ui.ctx().copy_text(t(memory::PROMPT).into());
@@ -2764,7 +2888,7 @@ fn drafts(ui: &mut Ui, st: &mut State, i: &mut Importing, over: &mut bool) {
         import::State::Done(true) if f.drafts.is_empty() => Some(t("Claude found no experience in this text.").to_string()),
         import::State::Done(true) => None,
         import::State::Done(false) => Some(t("The answer was too long, so some experience may be missing.").to_string()),
-        import::State::Failed(e) => Some(tf("Claude didn't answer: {}", &[&t(e)])),
+        import::State::Failed(e) => Some(silent(e)),
     };
     if let Some(e) = trouble {
         ui.add(Label::new(RichText::new(e).size(SECONDARY + 1.0).color(ORANGE)).wrap());
@@ -2807,7 +2931,7 @@ fn checking(ui: &mut Ui, st: &mut State) {
         } else {
             c.running = None;
             c.problem = match state {
-                import::State::Failed(e) => Some(tf("Claude didn't answer: {}", &[&t(&e)])),
+                import::State::Failed(e) => Some(silent(&e)),
                 _ if !v.whole => Some(t("Claude didn't finish, so something may be missing.").into()),
                 _ => None,
             };
@@ -2830,8 +2954,12 @@ fn checking(ui: &mut Ui, st: &mut State) {
         w::card(ui, |ui| {
             let typing = c.typing(&st.cards);
             let (text, cost) = c.sent.get_or_insert_with(|| vet::sent(&st.cards, &c.resume, &st.job));
-            let what = if c.resume.trim().is_empty() { "Sends your cards and this interview's job to Claude. It costs at most US${}." } else { "Sends your cards, the resume you just read and this interview's job to Claude. It costs at most US${}." };
-            w::hint(ui, &tf(what, &[&format!("{:.2}", *cost + 0.005)]));
+            let what = if c.resume.trim().is_empty() {
+                ["Sends your cards and this interview's job to Claude. It costs at most US${}.", "Sends your cards and this interview's job to Claude."]
+            } else {
+                ["Sends your cards, the resume you just read and this interview's job to Claude. It costs at most US${}.", "Sends your cards, the resume you just read and this interview's job to Claude."]
+            };
+            w::hint(ui, &priced(st.backend.is_some(), what, &[], || *cost));
             let some = c.resume.chars().chain(st.cards.iter().flat_map(|c| c.points.chars())).filter(|c| c.is_alphanumeric()).count() >= 10;
             ui.horizontal_wrapped(|ui| {
                 let on = some && st.has_key && !busy && !typing;
@@ -2839,7 +2967,7 @@ fn checking(ui: &mut Ui, st: &mut State) {
                 let b = if on { Button::new(label.color(Color32::WHITE)).fill(theme::accent()) } else { Button::new(label) };
                 if ui.add_enabled(on, b).clicked() {
                     c.problem = None;
-                    c.running = Some(vet::start(Setup::real(), &st.cards, &c.resume, &st.job, &st.vet, Arc::new(super::wake)));
+                    c.running = Some(vet::start(prep(&st.backend), &st.cards, &c.resume, &st.job, &st.vet, Arc::new(super::wake)));
                 }
                 if ui.button(t(if c.show { "Hide the Text" } else { "Show What Is Sent" })).clicked() {
                     c.show = !c.show;
@@ -2855,7 +2983,7 @@ fn checking(ui: &mut Ui, st: &mut State) {
             } else if typing {
                 w::hint(ui, "Add or clear what you typed before checking again.");
             } else if !st.has_key {
-                w::hint(ui, "Save a Claude API key for the full check. What is below was found on this Mac.");
+                w::hint(ui, if st.backend.is_some() { "Sign in for the full check. What is below was found on this Mac." } else { "Save a Claude API key for the full check. What is below was found on this Mac." });
             }
             for e in [&c.problem, &st.problem].into_iter().flatten() {
                 ui.add(Label::new(RichText::new(e).size(SECONDARY + 1.0).color(ORANGE)).wrap());
@@ -3130,7 +3258,7 @@ fn reader(ui: &mut Ui, st: &mut State, log: &Log) {
             ui.add(Label::new(RichText::new(text).size(SECONDARY).color(color)).wrap());
         };
         if log.look.auto.is_some() {
-            say(ui, t(WATCHING).into(), ORANGE);
+            say(ui, by_way(log.coach.free, t(WATCHING)), ORANGE);
         }
         if let Some(e) = &log.look.problem {
             say(ui, tf("The screen isn't read: {}", &[&t(e)]), ORANGE);
@@ -3172,7 +3300,7 @@ fn marking(ui: &mut Ui, st: &mut State) {
     });
     egui::CentralPanel::default().frame(egui::Frame::NONE.fill(p.sidebar).inner_margin(Margin::same(16))).show(ui, |ui| {
         if st.live.as_ref().is_some_and(|l| l.log().look.auto.is_some()) {
-            ui.add(Label::new(RichText::new(t(WATCHING)).size(SECONDARY).color(ORANGE)).wrap());
+            ui.add(Label::new(RichText::new(by_way(st.backend.is_some(), t(WATCHING))).size(SECONDARY).color(ORANGE)).wrap());
             ui.add_space(4.0);
         }
         w::hint(ui, "Drag over the part to read. A larger window makes it easier.");
@@ -3338,7 +3466,9 @@ fn running(ui: &mut Ui, st: &mut State, log: &Log) {
             scored(ui, st, log);
             reviewed(ui, st, log);
             let agreed = if log.practice.is_some() { Some(Agreed::practice()) } else { st.consent.agreed() };
-            facts_view::after(ui, &mut st.facts, agreed, log, &st.cards, st.has_key, Setup::real);
+            st.facts.free = st.backend.is_some();
+            let backend = &st.backend;
+            facts_view::after(ui, &mut st.facts, agreed, log, &st.cards, st.has_key, || prep(backend));
             // What comes below helps while they talk.
             if log.practice.is_some() {
                 return;
@@ -3348,7 +3478,11 @@ fn running(ui: &mut Ui, st: &mut State, log: &Log) {
         ui.scope(|ui| {
             // Too long a line is hard to read at a glance.
             ui.set_max_width(ui.available_width().min(680.0));
-            suggested(ui, c, &st.facts.sent);
+            if suggests(ui, c, &st.facts.sent)
+                && let Some(l) = &st.live
+            {
+                l.go_on();
+            }
         });
         match &log.shown {
             Some(s) if in_the_way(c, s.at.as_secs_f64()) => {}
@@ -3372,10 +3506,24 @@ fn in_the_way(c: &Shown, at: f64) -> bool {
     c.answer.as_ref().is_some_and(|a| (c.thinking || (c.ai == Ai::Ready && !a.points.is_empty())) && a.from.is_some_and(|f| at <= f))
 }
 
-/// The key, the model and the money.
+/// What the account's threads have found out meanwhile.
+fn account(st: &mut State) {
+    if let Some(b) = &st.backend
+        && let Some(signed_in) = st.account.poll(b)
+    {
+        st.has_key = signed_in;
+    }
+}
+
+/// The key, the model and the money; with a service the account, and no money.
 fn claude(ui: &mut Ui, st: &mut State) {
+    account(st);
     w::card(ui, |ui| {
-        if st.has_key {
+        if let Some(b) = &st.backend {
+            if let Some(signed_in) = account_view::show(ui, &mut st.account.shown).and_then(|c| st.account.act(c, b)) {
+                st.has_key = signed_in;
+            }
+        } else if st.has_key {
             w::row(ui, "API key: in the keychain", |ui| {
                 let b = ui.button(if st.removing_key { RichText::new(t("Remove?")).color(ORANGE) } else { t("Remove").into() });
                 if b.clicked() && st.removing_key {
@@ -3403,6 +3551,9 @@ fn claude(ui: &mut Ui, st: &mut State) {
                     ui.add(TextEdit::singleline(&mut st.key).password(true).hint_text(t("Claude API key")).char_limit(300).margin(vec2(8.0, 4.0)).desired_width(ui.available_width()));
                 });
             });
+            if let Some(again) = &st.key_again[crate::i18n::chinese() as usize] {
+                ui.add(Label::new(RichText::new(again).size(SECONDARY + 1.0).color(ORANGE)).wrap());
+            }
             w::hint(ui, "Kept only in this Mac's keychain. Without a key, the cards work by themselves.");
         }
         if let Some(e) = &st.key_problem {
@@ -3413,10 +3564,13 @@ fn claude(ui: &mut Ui, st: &mut State) {
             ui.add(Label::new(RichText::new(t("claude.json can't be read, so Claude stays off.")).color(ORANGE)).wrap());
             return;
         };
-        let models = [(Model::Sonnet, "Sonnet 5.6", true, "Understands more, takes longer"), (Model::Haiku, "Haiku 5.5", true, "Faster, and a twentieth of the price")];
+        let models = [(Model::Sonnet, "Sonnet 5.6", true, "Understands more, takes longer"), (Model::Haiku, "Haiku 5.5", true, if st.backend.is_some() { "Faster, understands less" } else { "Faster, and a twentieth of the price" })];
         if w::segmented(ui, &mut b.model, &models) {
             let m = b.model;
             st.set_book(|b| b.model = m);
+        }
+        if st.backend.is_some() {
+            return;
         }
         for (name, value, limit) in [("Limit a month", b.limit, true), ("Tell me from", b.warn, false)] {
             w::row(ui, name, |ui| {
@@ -3427,8 +3581,8 @@ fn claude(ui: &mut Ui, st: &mut State) {
                 }
             });
         }
-        w::row(ui, "OpenIV used this month", |ui| ui.label(format!("US${:.2}", b.spent())));
-        w::hint(ui, "Only what OpenIV used. Set the limit for the whole account in Claude Console.");
+        w::row(ui, "OpenWhy used this month", |ui| ui.label(format!("US${:.2}", b.spent())));
+        w::hint(ui, "Only what OpenWhy used. Set the limit for the whole account in Claude Console.");
     });
 }
 
@@ -3451,14 +3605,20 @@ fn ai(ui: &mut Ui, c: &Shown) {
     suggested(ui, c, &[]);
 }
 
-/// Claude's points, or why there are none.
+#[cfg(test)]
 fn suggested(ui: &mut Ui, c: &Shown, sent: &[Card]) {
+    suggests(ui, c, sent);
+}
+
+/// Claude's points, or why there are none. Returns whether they want to go on for one
+/// more interview.
+fn suggests(ui: &mut Ui, c: &Shown, sent: &[Card]) -> bool {
     let (p, low) = (theme::pal(ui), low(ui));
     let trouble = |ui: &mut Ui, text: String| {
         ui.add(Label::new(RichText::new(text).size(SECONDARY + 1.0).color(ORANGE)).wrap());
     };
     if c.ai == Ai::Off {
-        return;
+        return false;
     }
     if c.warn && c.ai != Ai::Limit {
         trouble(ui, t("This month's costs have reached the amount you set to be told.").into());
@@ -3471,8 +3631,17 @@ fn suggested(ui: &mut Ui, c: &Shown, sent: &[Card]) {
         Ai::Limit => trouble(ui, t("The month's limit is reached, so Claude is off. Text and cards go on.").into()),
         // It is trying again.
         Ai::Failed(_) if c.thinking => {}
-        Ai::Failed(e) => trouble(ui, tf("Claude didn't answer: {}", &[&t(e)])),
+        Ai::Failed(e) => trouble(ui, silent(e)),
+        Ai::Stopped(e) if Trouble::says(e) => trouble(ui, t(e).into()),
         Ai::Stopped(e) => trouble(ui, tf("Claude is off: {}", &[&t(e)])),
+    }
+    let mut more = false;
+    if c.offer != coach::Offer::No {
+        ui.add_space(4.0);
+        let waits = c.offer == coach::Offer::Taken;
+        let label = if waits { "Opening another one…" } else { "Keep Going (Uses 1 More Interview)" };
+        more = ui.add_enabled(!waits, Button::new(t(label))).clicked();
+        ui.add_space(4.0);
     }
     let small = |text: String, color| Label::new(RichText::new(text).size(SECONDARY).color(color)).wrap();
     ui.horizontal(|ui| {
@@ -3577,8 +3746,11 @@ fn suggested(ui: &mut Ui, c: &Shown, sent: &[Card]) {
         // Once, and below all there is to read.
         ui.add(small(t("Something looked like a password or private details and wasn't sent to the AI.").into(), p.secondary));
     }
-    ui.add(small(tf("US${} · month US${}", &[&format!("{:.3}", c.cost), &format!("{:.2}", c.month)]), if c.warn { ORANGE } else { p.secondary }));
+    if !c.free {
+        ui.add(small(tf("US${} · month US${}", &[&format!("{:.3}", c.cost), &format!("{:.2}", c.month)]), if c.warn { ORANGE } else { p.secondary }));
+    }
     ui.add_space(14.0);
+    more
 }
 
 /// What is said about sentences that aren't shown. `opening`: the first one is
@@ -3909,7 +4081,7 @@ mod tests {
     /// Its last words take a moment: quitting, updates and deleting wait.
     #[test]
     fn what_was_agreed_to_is_saved_after_the_window_closes() {
-        let dir = std::env::temp_dir().join(format!("openiv-closing-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("openwhy-closing-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut st = State::new();
         st.for_test(vec![]);
@@ -4001,7 +4173,7 @@ mod tests {
 
     /// A made-up home folder with this many files of memory.
     fn memories(name: &str, files: usize) -> (std::path::PathBuf, Vec<memory::File>) {
-        let home = std::env::temp_dir().join(format!("openiv-memories-{}-{name}", std::process::id()));
+        let home = std::env::temp_dir().join(format!("openwhy-memories-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         for n in 0..files {
             let d = home.join(format!(".claude/projects/a-project-with-a-rather-long-name-{}/memory", n % 7));
@@ -4058,7 +4230,7 @@ mod tests {
         let sent = at(&mut st).sent();
         assert!(sent.contains("第 0 個") && sent.contains("第 1 個") && sent.matches("【Claude Code · a-file").count() == 2 && sent.contains("銷售報表") && !sent.contains("ghp_") && !sent.contains("a-project"), "{sent}");
         let shown = drawn(360.0, |ui| importing(ui, &mut st));
-        for text in ["共 2 處", "看起來像密碼、金鑰或個資的行，OpenIV 會先整行拿掉。它會漏，請自己看過", "可以放回", "不能放回", "第 1 行", "公司機密", "現在還不會送出", "看要送出的全文", "已讀入", "只給你看，不會送出"] {
+        for text in ["共 2 處", "看起來像密碼、金鑰或個資的行，OpenWhy 會先整行拿掉。它會漏，請自己看過", "可以放回", "不能放回", "第 1 行", "公司機密", "現在還不會送出", "看要送出的全文", "已讀入", "只給你看，不會送出"] {
             assert!(shown.contains(text), "{text}\n{shown}");
         }
         assert!(!shown.contains("審查素材"), "no check for an AI's rules");
@@ -4819,7 +4991,7 @@ mod tests {
             found.clear();
             out.shapes.iter().for_each(|s| texts(&s.shape, &mut found));
         }
-        let warning = &found.iter().find(|(_, g)| g.text().starts_with("OpenIV 分不出哪些是公司機密")).unwrap().1;
+        let warning = &found.iter().find(|(_, g)| g.text().starts_with("OpenWhy 分不出哪些是公司機密")).unwrap().1;
         assert!(warning.job.sections.iter().all(|s| [false, true].map(|dark| warning_colors(dark).0).contains(&s.format.color)));
     }
 
@@ -5082,7 +5254,7 @@ mod tests {
         let mut st = State::new();
         st.for_test(vec![Card { title: "帶團隊".into(), points: "帶 25 人".into(), ..Card::default() }]);
         (st.locked, st.unsaved, st.problem, st.has_key) = (false, false, None, true);
-        st.cards_file = std::env::temp_dir().join(format!("openiv-only-you-{}-{}", std::process::id(), memory::fresh())).join("cards.json");
+        st.cards_file = std::env::temp_dir().join(format!("openwhy-only-you-{}-{}", std::process::id(), memory::fresh())).join("cards.json");
         (st.job, st.job_unsaved) = ("職缺裡才有的字".into(), false);
         st.yours = Desk::with(s.setup());
         st
@@ -5282,6 +5454,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(service, ignore = "only of a build with one's own key")]
     fn claude_is_only_asked_by_the_button_that_says_what_it_costs() {
         let s = Stand::slow("", ANSWER, "- [1] 我想離家近一點，也想固定休週末。");
         let mut st = asked(&s);

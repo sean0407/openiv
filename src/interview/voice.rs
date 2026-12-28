@@ -173,7 +173,7 @@ pub fn tidy(dir: &Path) {
     const OLD: Duration = Duration::from_secs(24 * 3600);
     for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let name = e.file_name();
-        let numbers = name.to_str().and_then(|n| n.strip_prefix("openiv-question-")?.strip_suffix(".caf")?.split_once('-'));
+        let numbers = name.to_str().and_then(|n| n.strip_prefix("openwhy-question-")?.strip_suffix(".caf")?.split_once('-'));
         let ours = numbers.is_some_and(|(a, b)| [a, b].iter().all(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit())));
         let old = || e.metadata().ok().filter(|m| m.is_file())?.modified().ok().and_then(|t| SystemTime::now().duration_since(t).ok());
         if ours && old().is_some_and(|t| t > OLD) {
@@ -185,7 +185,7 @@ pub fn tidy(dir: &Path) {
 impl Sound {
     fn new() -> Sound {
         static N: AtomicU32 = AtomicU32::new(0);
-        Sound(std::env::temp_dir().join(format!("openiv-question-{}-{}.caf", std::process::id(), N.fetch_add(1, Ordering::SeqCst))))
+        Sound(std::env::temp_dir().join(format!("openwhy-question-{}-{}.caf", std::process::id(), N.fetch_add(1, Ordering::SeqCst))))
     }
 
     pub fn path(&self) -> &Path {
@@ -548,7 +548,7 @@ pub(super) mod tests {
     pub fn script(name: &str, voices: &[Voice], on: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let list: Vec<Value> = voices.iter().map(|v| json!({"id": v.id, "name": v.name, "lang": v.lang, "quality": v.quality})).collect();
-        let p = std::env::temp_dir().join(format!("openiv-voice-{}-{name}", std::process::id()));
+        let p = std::env::temp_dir().join(format!("openwhy-voice-{}-{name}", std::process::id()));
         let get = r#"n=${l#*\"n\":}; n=${n%%[,\}]*}; to=${l#*\"to\":\"}; to=${to%%\"*}"#;
         std::fs::write(&p, format!("#!/bin/sh\necho '{}'\nwhile IFS= read -r l; do {get}\n{on}\ndone\n", json!({"type": "voices", "voices": list}))).unwrap();
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -595,18 +595,18 @@ pub(super) mod tests {
 
     #[test]
     fn only_our_own_old_files_are_tidied_up() {
-        let dir = std::env::temp_dir().join(format!("openiv-tidy-{}", std::process::id()));
-        std::fs::create_dir_all(dir.join("openiv-question-9-9.caf")).unwrap();
+        let dir = std::env::temp_dir().join(format!("openwhy-tidy-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("openwhy-question-9-9.caf")).unwrap();
         let old = SystemTime::now() - Duration::from_secs(48 * 3600);
-        let kept = ["openiv-question-1-new.caf", "openiv-question-1.caf", "openiv-question--1.caf", "openiv-question-1-2.wav", "my-openiv-question-1-2.caf", "openiv-page-1-2"];
-        for n in ["openiv-question-1-2.caf", "openiv-question-77-0.caf"].iter().chain(&kept) {
+        let kept = ["openwhy-question-1-new.caf", "openwhy-question-1.caf", "openwhy-question--1.caf", "openwhy-question-1-2.wav", "my-openwhy-question-1-2.caf", "openwhy-page-1-2"];
+        for n in ["openwhy-question-1-2.caf", "openwhy-question-77-0.caf"].iter().chain(&kept) {
             std::fs::File::create(dir.join(n)).unwrap().set_modified(old).unwrap();
         }
-        std::fs::write(dir.join("openiv-question-5-5.caf"), "still in use").unwrap();
+        std::fs::write(dir.join("openwhy-question-5-5.caf"), "still in use").unwrap();
         tidy(&dir);
         let mut left: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
         left.sort();
-        let mut want: Vec<&str> = kept.iter().copied().chain(["openiv-question-5-5.caf", "openiv-question-9-9.caf"]).collect();
+        let mut want: Vec<&str> = kept.iter().copied().chain(["openwhy-question-5-5.caf", "openwhy-question-9-9.caf"]).collect();
         want.sort();
         assert_eq!(left, want);
         std::fs::remove_dir_all(dir).unwrap();

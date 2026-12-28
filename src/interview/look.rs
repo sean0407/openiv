@@ -1,6 +1,6 @@
 //! Pictures of what they show on the screen, for Claude: of a window, an area
 //! or a whole display, when the person asks for one, or, if they turn that
-//! on, when it changes. Pictures are never saved, and OpenIV's own windows
+//! on, when it changes. Pictures are never saved, and OpenWhy's own windows
 //! are never in one.
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -168,7 +168,7 @@ fn draw(image: &CGImage, size: (usize, usize)) -> Result<Vec<u8>> {
 }
 
 fn shoot(target: &Target, area: Option<[f64; 4]>, longest: usize) -> Result<CFRetained<CGImage>> {
-    // Leaves out OpenIV itself.
+    // Leaves out OpenWhy itself.
     let filter = target.content(&Hide::default())?;
     // SAFETY: plain calls.
     let rx = unsafe {

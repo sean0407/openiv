@@ -1,6 +1,6 @@
 //! A single question to Claude that may take a while, outside an interview.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -12,6 +12,7 @@ use super::budget::{self, Model, Usage};
 use super::claude::{Client, Out, Trouble};
 use super::coach::Setup;
 use super::import::State;
+use super::service::{self, Backend, Kind};
 use super::Wake;
 
 /// The most `body` can cost: no text has more tokens than bytes.
@@ -61,12 +62,77 @@ pub(super) fn call(client: &Client, book: &Path, model: Model, body: &Value, sto
     Ok(Some((end, cost)))
 }
 
+/// Whom to ask, for as many calls as it takes.
+pub(super) enum Line {
+    Claude(Client, PathBuf),
+    /// The service, where nobody counts the money here.
+    Service(Backend, Kind),
+}
+
+impl Line {
+    /// None without a key.
+    pub fn open(setup: Setup) -> Result<Option<Line>> {
+        if let Some((backend, kind)) = setup.service {
+            return Ok(Some(Line::Service(backend, kind)));
+        }
+        let Some(key) = (setup.key)()?.filter(|k| !k.trim().is_empty()) else { return Ok(None) };
+        Ok(Some(Line::Claude(Client::new(&setup.url, key.trim().into(), Duration::from_secs(300))?, setup.book)))
+    }
+
+    /// See `call`.
+    pub fn call(&self, model: Model, body: &Value, stop: impl Fn() -> bool, text: impl FnMut(&str)) -> Result<Option<(End, f64)>> {
+        match self {
+            Line::Claude(client, book) => call(client, book, model, body, stop, text),
+            Line::Service(backend, kind) => Ok(Some((through(backend, *kind, body, &stop, text), 0.0))),
+        }
+    }
+}
+
+/// The same through the service. If the session turns out to be over, another one
+/// takes its place, once.
+fn through(backend: &Backend, kind: Kind, body: &Value, stop: &dyn Fn() -> bool, mut text: impl FnMut(&str)) -> End {
+    let failed = |t: service::Trouble| if t == service::Trouble::Cancelled { End::Stopped } else { End::Failed(service::outside(t.in_a_call())) };
+    if let Err(t) = backend.practice_first(stop) {
+        return failed(t);
+    }
+    let mut again = true;
+    loop {
+        let seat = match backend.seat_until(kind, stop) {
+            Ok(s) => s,
+            Err(t) => return failed(t),
+        };
+        let mut call = match seat.send(body) {
+            Ok(c) => c,
+            Err(t) => return failed(t),
+        };
+        let end = 'end: loop {
+            if stop() {
+                break End::Stopped;
+            }
+            for o in call.poll() {
+                match o {
+                    Out::Text(t) => text(&t),
+                    Out::Done(reason) => break 'end End::Done(reason),
+                    Out::Failed(t) => break 'end End::Failed(service::outside(t)),
+                }
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        };
+        if call.over {
+            seat.lost();
+            if std::mem::take(&mut again) {
+                continue;
+            }
+        }
+        return end;
+    }
+}
+
 /// Sends `body` and hands over the answer as it comes. Returns whether it is
 /// whole (not cut off at the length limit). Setting `stop` cancels it.
 pub fn ask(setup: Setup, model: Model, body: &Value, stop: &AtomicBool, text: impl FnMut(&str)) -> Result<bool> {
-    let key = (setup.key)()?.filter(|k| !k.trim().is_empty()).context("there is no API key")?;
-    let client = Client::new(&setup.url, key.trim().into(), Duration::from_secs(300))?;
-    let (end, _) = call(&client, &setup.book, model, body, || stop.load(Ordering::SeqCst), text)?.context("the month's limit is in the way")?;
+    let line = Line::open(setup)?.context("there is no API key")?;
+    let (end, _) = line.call(model, body, || stop.load(Ordering::SeqCst), text)?.context("the month's limit is in the way")?;
     match end {
         End::Done(reason) => Ok(reason == "end_turn"),
         End::Failed(Trouble::Later(_, why) | Trouble::Never(why)) => bail!("{why}"),

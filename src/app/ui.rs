@@ -12,6 +12,7 @@ use crate::i18n::{Language, t, tf};
 use crate::compose::{self, Corner, Place, Scene, Shape};
 use crate::look;
 use crate::mixer::{MAX_DB, MIN_DB};
+use crate::moving;
 use crate::settings::CameraLook;
 use crate::settings::{FPS, RESOLUTIONS};
 use crate::settings::Settings;
@@ -49,9 +50,8 @@ fn section(ui: &mut Ui, title: &str) {
     ui.add_space(2.0);
 }
 
-/// Toolbar strip: empty space drags the window, a double-click zooms it.
-pub(super) fn toolbar(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
-    let rect = ui.max_rect();
+/// The window moves with this part of it, as with a title bar.
+fn drags(ui: &mut Ui, rect: egui::Rect) {
     let bg = ui.interact(rect, ui.id().with("drag"), Sense::click_and_drag());
     if bg.drag_started() {
         DRAG.store(true, Ordering::Relaxed);
@@ -59,6 +59,18 @@ pub(super) fn toolbar(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     if bg.double_clicked() {
         ZOOM.store(true, Ordering::Relaxed);
     }
+}
+
+/// The same over a page without a toolbar, once the page is there.
+pub(super) fn title_strip(ui: &mut Ui) {
+    let all = ui.ctx().content_rect();
+    drags(ui, all.with_max_y(all.top() + TOOLBAR_H));
+}
+
+/// Toolbar strip: empty space drags the window, a double-click zooms it.
+pub(super) fn toolbar(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    let rect = ui.max_rect();
+    drags(ui, rect);
     ui.horizontal_centered(|ui| {
         ui.add_space(TRAFFIC_LIGHTS_W);
         add(ui);
@@ -75,6 +87,17 @@ fn pill(ui: &mut Ui, text: &str, fill: Color32, fg: Color32) {
 }
 
 pub fn main_window(ui: &mut Ui, st: &mut State) {
+    if let Some((what, quit)) = st.arrival.shows() {
+        moving::show_doing(ui, what, quit, crate::i18n::chinese());
+        return title_strip(ui);
+    }
+    // What came from the previous version, until they have read it.
+    if matches!(st.arrival.start, moving::Start::Say(_)) {
+        if let Some(a) = moving::show(ui, &st.arrival.start, crate::i18n::chinese()) {
+            st.arrival.answer(a, moving::Watch::real);
+        }
+        return title_strip(ui);
+    }
     let p = theme::pal(ui);
     let recording = st.recording.is_some();
     egui::Panel::top("toolbar")
@@ -82,7 +105,7 @@ pub fn main_window(ui: &mut Ui, st: &mut State) {
         .frame(egui::Frame::NONE.fill(p.window).inner_margin(Margin::symmetric(12, 0)))
         .show(ui, |ui| {
             toolbar(ui, |ui| {
-                ui.label(RichText::new(t("OpenIV")).font(theme::semibold(BODY)));
+                ui.label(RichText::new(t("OpenWhy")).font(theme::semibold(BODY)));
                 ui.add_space(6.0);
                 if st.finishing {
                     pill(ui, t("SAVING…"), p.control, p.secondary);
@@ -788,7 +811,7 @@ fn sources(ui: &mut Ui, st: &mut State) {
                 let text = if left < 60.0 { t("Disk full").to_string() } else { tf("{} of recording", &[&crate::disk::duration(left)]) };
                 ui.label(RichText::new(text).color(if low { RED } else { p.secondary }))
             })
-            .on_hover_text(t("At least this long at these settings. A quiet screen takes less room. OpenIV saves the file and stops before the disk is full."));
+            .on_hover_text(t("At least this long at these settings. A quiet screen takes less room. OpenWhy saves the file and stops before the disk is full."));
             w::divider(ui);
         }
         separate_controls(ui, &mut s, idle);
@@ -950,7 +973,7 @@ fn signed(v: f64, decimals: usize, unit: &str) -> String {
     format!("{v:+.decimals$}{unit}")
 }
 
-/// The picture settings of the camera in use (or selected): OpenIV's software
+/// The picture settings of the camera in use (or selected): OpenWhy's software
 /// adjustments, the camera's own hardware controls when it has any, the
 /// preview guides, and presets. Live: also while recording.
 fn camera_adjustments(ui: &mut Ui, st: &State, s: &mut Settings) {
@@ -980,7 +1003,7 @@ fn camera_adjustments(ui: &mut Ui, st: &State, s: &mut Settings) {
         resp.changed()
     };
 
-    w::subhead(ui, "Picture", Some(("OpenIV", true, "Adjusted by OpenIV: in the preview and the recording")));
+    w::subhead(ui, "Picture", Some(("OpenWhy", true, "Adjusted by OpenWhy: in the preview and the recording")));
     let a = &mut lk.adjust;
     w::field(ui, "White bal.", LABEL_W, |ui| {
         let t = a.temperature;
@@ -993,7 +1016,7 @@ fn camera_adjustments(ui: &mut Ui, st: &State, s: &mut Settings) {
     });
     w::field(ui, "Exposure", LABEL_W, |ui| {
         let e = a.exposure;
-        slider(ui, &mut a.exposure, look::EXPOSURE, 0.1, signed(e, 1, " EV"), true, "In stops, applied by OpenIV")
+        slider(ui, &mut a.exposure, look::EXPOSURE, 0.1, signed(e, 1, " EV"), true, "In stops, applied by OpenWhy")
     });
     for (label, v) in [("Brightness", &mut a.brightness), ("Contrast", &mut a.contrast), ("Saturation", &mut a.saturation)] {
         w::field(ui, label, LABEL_W, |ui| {
@@ -1011,7 +1034,7 @@ fn camera_adjustments(ui: &mut Ui, st: &State, s: &mut Settings) {
         slider(ui, &mut a.noise_reduction, look::NOISE, 0.5, text, true, "Noise reduction on top of the camera's own")
     });
     if running && hw.usb {
-        w::hint(ui, "OpenIV can't set shutter speed or ISO over USB. Use Exposure instead.");
+        w::hint(ui, "OpenWhy can't set shutter speed or ISO over USB. Use Exposure instead.");
     }
 
     // Hardware controls the camera answers for.
@@ -1079,7 +1102,7 @@ fn camera_adjustments(ui: &mut Ui, st: &State, s: &mut Settings) {
         let small = 64.0;
         let presets = [("Osmo studio (5600K)", 5600.0, ui.available_width() - small - 6.0), ("5000K", 5000.0, small)];
         for (label, k, width) in presets {
-            let tip = tf("White balance {} K, sharpness -1, autofocus, zebras and grid on; noise reduction off (OpenIV can't lower the camera's own). Zoom and roll stay.", &[&k]);
+            let tip = tf("White balance {} K, sharpness -1, autofocus, zebras and grid on; noise reduction off (OpenWhy can't lower the camera's own). Zoom and roll stay.", &[&k]);
             if ui.add(egui::Button::new(t(label)).min_size(vec2(width, 24.0))).on_hover_text(tip).clicked() {
                 lk = lk.osmo_studio(k);
                 if running && hw.get(Control::FocusAuto).is_some() {
@@ -1090,7 +1113,7 @@ fn camera_adjustments(ui: &mut Ui, st: &State, s: &mut Settings) {
     });
     let can_reset = lk != CameraLook::default() || (running && !hw.controls.is_empty());
     w::row(ui, "Defaults", |ui| {
-        let tip = "Back to the camera's own picture: OpenIV's adjustments off, the camera's controls to their defaults, guides off";
+        let tip = "Back to the camera's own picture: OpenWhy's adjustments off, the camera's controls to their defaults, guides off";
         if ui.add_enabled(can_reset, egui::Button::new(t("Reset"))).on_hover_text(t(tip)).clicked() {
             lk = CameraLook::default();
             if running {
@@ -1158,6 +1181,19 @@ fn replay_controls(ui: &mut Ui, st: &mut State, s: &mut Settings) {
 }
 
 pub fn settings_window(ui: &mut Ui, st: &mut State) {
+    if let Some((what, quit)) = st.arrival.shows() {
+        moving::show_doing(ui, what, quit, crate::i18n::chinese());
+        return title_strip(ui);
+    }
+    if let Some(trouble) = st.arrival.failed {
+        match moving::show_later(ui, trouble, moving::must_quit(), crate::i18n::chinese()) {
+            Some(moving::Answer::Again) => st.cmds.push(Cmd::BringOver),
+            Some(moving::Answer::Quit) => st.cmds.push(Cmd::Quit),
+            Some(_) => st.arrival.failed = None,
+            None => {}
+        }
+        return title_strip(ui);
+    }
     let p = theme::pal(ui);
     let idle = st.recording.is_none() && !st.finishing;
     egui::Panel::top("settings-toolbar")
@@ -1221,9 +1257,9 @@ fn updates(ui: &mut Ui, u: &super::updater::Status, cmds: &mut Vec<Cmd>, grid: &
         });
         ui.end_row();
         let state = match (&u.available, &u.last_check) {
-            _ if u.misplaced => t("Move OpenIV to the Applications folder to get updates.").to_string(),
+            _ if u.misplaced => t("Move OpenWhy to the Applications folder to get updates.").to_string(),
             _ if !u.works => t("This build can't update itself. Get new versions from GitHub.").to_string(),
-            (Some(v), _) if u.waiting => tf("{} is downloaded and installs when the Mac is idle or OpenIV quits.", &[v]),
+            (Some(v), _) if u.waiting => tf("{} is downloaded and installs when the Mac is idle or OpenWhy quits.", &[v]),
             (Some(v), _) => tf("{} is available", &[v]),
             (None, Some(at)) => tf("Last checked: {}", &[at]),
             (None, None) => t("Not checked yet").to_string(),
@@ -1249,10 +1285,31 @@ fn settings_form(ui: &mut Ui, st: &mut State) {
             s.localize_cards();
         }
         ui.end_row();
+        // Else it is among the updates.
+        if !st.update.listed {
+            ui.label(t("Version"));
+            ui.label(super::updater::version());
+            ui.end_row();
+        }
     });
 
-    section(ui, "UPDATES");
-    updates(ui, &st.update, &mut st.cmds, &grid);
+    if let Some(now) = st.offer() {
+        let says = moving::offer(crate::i18n::chinese());
+        section(ui, says.title);
+        w::hint(ui, says.text);
+        ui.add_space(4.0);
+        if ui.add_enabled(now, egui::Button::new(says.button)).clicked() {
+            st.cmds.push(Cmd::BringOver);
+        }
+        if !now {
+            w::hint(ui, says.busy);
+        }
+    }
+
+    if st.update.listed {
+        section(ui, "UPDATES");
+        updates(ui, &st.update, &mut st.cmds, &grid);
+    }
 
     section(ui, "OUTPUT");
     grid(ui, "out", &mut |ui| {

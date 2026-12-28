@@ -11,15 +11,15 @@
 		<string>zh-Hant</string>
 	</array>
 	<key>CFBundleDisplayName</key>
-	<string>OpenIV</string>
+	<string>OpenWhy</string>
 	<key>CFBundleExecutable</key>
-	<string>openiv</string>
+	<string>openwhy</string>
 	<key>CFBundleIconFile</key>
 	<string>AppIcon</string>
 	<key>CFBundleIdentifier</key>
-	<string>io.github.sean0407.openiv</string>
+	<string>io.github.sean0407.openwhy</string>
 	<key>CFBundleName</key>
-	<string>OpenIV</string>
+	<string>OpenWhy</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<!-- Both match the version in Cargo.toml. -->
@@ -35,9 +35,12 @@
 	<string>26.0</string>
 	<key>LSUIElement</key>
 	<false/>
-	<!-- Updates (src/app/updater.rs). The private half of the key signs each one. -->
+	<!-- Updates (src/app/updater.rs). The private half of the key signs each one.
+	     SUFeedURL is where the list of versions is, such as
+	     https://github.com/NAME/PROJECT/releases/latest/download/appcast.xml.
+	     Until there is such a place it stays empty, and the app has no updates. -->
 	<key>SUFeedURL</key>
-	<string>https://github.com/sean0407/openiv/releases/latest/download/appcast.xml</string>
+	<string></string>
 	<key>SUPublicEDKey</key>
 	<string>4ZKeeztq+s8era/vVLh5DXgOe60W+0/+VBDtOop6xZE=</string>
 	<key>SUVerifyUpdateBeforeExtraction</key>
@@ -53,10 +56,10 @@
 	<key>NSCameraReactionEffectGesturesEnabledDefault</key>
 	<false/>
 	<key>NSCameraUsageDescription</key>
-	<string>OpenIV records your webcam into screen recordings.</string>
+	<string>OpenWhy records your webcam into screen recordings.</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>OpenIV records your microphone into screen recordings.</string>
+	<string>OpenWhy records your microphone into screen recordings.</string>
 	<key>NSScreenCaptureUsageDescription</key>
-	<string>OpenIV records your screen and system audio.</string>
+	<string>OpenWhy records your screen and system audio.</string>
 </dict>
 </plist>

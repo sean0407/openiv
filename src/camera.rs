@@ -20,7 +20,7 @@ pub struct Device {
     pub name: String,
 }
 
-/// The camera picture size OpenIV asks a camera for. The camera's own format
+/// The camera picture size OpenWhy asks a camera for. The camera's own format
 /// closest to it is used (see `pick_format`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum, serde::Serialize, serde::Deserialize)]
 pub enum CamResolution {
@@ -250,7 +250,7 @@ impl Camera {
                 })
             }
         }
-        .ok_or_else(|| anyhow!("{}", crate::i18n::t("no camera found (see `openiv devices`)")))
+        .ok_or_else(|| anyhow!("{}", crate::i18n::t("no camera found (see `openwhy devices`)")))
     }
 
     /// The unique ID of the camera `sel` names (see `device`).

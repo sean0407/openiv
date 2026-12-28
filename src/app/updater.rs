@@ -2,7 +2,10 @@
 //!
 //! `scripts/build-app.sh` puts Sparkle.framework into the app, and Info.plist
 //! names the list of versions (the feed) and the key every update must be
-//! signed with. Sparkle is loaded at run time rather than linked: without it
+//! signed with. **While the feed is empty there are no updates at all** ([`feed`]):
+//! Sparkle isn't loaded, nothing is looked up, and neither the settings nor the
+//! menu show anything of it. Filling in `SUFeedURL` there is all it takes: the page
+//! that opens and the packing script go by it, too. Sparkle is loaded at run time rather than linked: without it
 //! (`cargo run`) the app works but can't update itself.
 //!
 //! The feed is read once at launch and then once a day. A newer version is
@@ -25,7 +28,32 @@ use super::{Cmd, alerts, push};
 use crate::i18n::{t, tf};
 use crate::util::ns;
 
-const RELEASES: &str = "https://github.com/sean0407/openiv/releases/latest";
+/// The list of versions that Info.plist names; None while there is none.
+pub fn feed() -> Option<String> {
+    static WRONG: std::sync::Once = std::sync::Once::new();
+    let v = NSBundle::mainBundle().objectForInfoDictionaryKey(&ns("SUFeedURL"));
+    let text = v?.downcast::<NSString>().ok()?.to_string();
+    let list = list(&text);
+    if list.is_none() && !text.is_empty() {
+        WRONG.call_once(|| eprintln!("rec: updates are off: SUFeedURL isn't the list of a GitHub project's latest release: {text}"));
+    }
+    list
+}
+
+/// Where the list of a project is, after the project's own address.
+const LIST: &str = "/releases/latest/download/appcast.xml";
+
+/// Only what `scripts/package-release.sh` takes as well: the list of a project's
+/// latest release, over https.
+fn list(text: &str) -> Option<String> {
+    let project = text.strip_suffix(LIST)?.strip_prefix("https:")?.strip_prefix("//")?;
+    (!project.is_empty()).then(|| text.into())
+}
+
+/// The page of the latest version, of a project whose list is at `feed`.
+fn page(feed: &str) -> Option<String> {
+    feed.strip_suffix(LIST).map(|project| format!("{project}/releases/latest"))
+}
 
 /// This version, as macOS and Sparkle see it.
 pub fn version() -> &'static str {
@@ -59,6 +87,8 @@ const REOPEN: &str = "UpdateReopen";
 /// What the windows show about updates.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Status {
+    /// There is a list of versions; if not, nothing about updates is shown.
+    pub listed: bool,
     /// Sparkle is there and running.
     pub works: bool,
     /// Install new versions without asking.
@@ -159,7 +189,7 @@ define_class!(
             }
             tell_once(&version);
             if !error.is_null() {
-                let e = NSError::new(1, &ns("io.github.sean0407.openiv.update"));
+                let e = NSError::new(1, &ns("io.github.sean0407.openwhy.update"));
                 // SAFETY: an autoreleased error is what the caller expects.
                 unsafe { *error = Retained::autorelease_ptr(e) };
             }
@@ -230,10 +260,10 @@ fn tell_later(busy: Busy) {
     let why = match busy {
         Busy::No => return,
         Busy::Recording => t("The update installs once the recording is saved."),
-        Busy::Replay => t("The update installs once the replay buffer is off or OpenIV quits."),
+        Busy::Replay => t("The update installs once the replay buffer is off or OpenWhy quits."),
         Busy::Interview => t("The update installs once the interview window is closed."),
     };
-    alerts::update(t("OpenIV will update later"), why, false);
+    alerts::update(t("OpenWhy will update later"), why, false);
 }
 
 /// One notification for each version.
@@ -242,7 +272,7 @@ fn tell_once(version: &str) {
         return;
     }
     set_default(NOTIFIED, Some(version));
-    alerts::update(&tf("OpenIV {} is available", &[&version]), t("Click to see what's new and update."), true);
+    alerts::update(&tf("OpenWhy {} is available", &[&version]), t("Click to see what's new and update."), true);
 }
 
 /// How the app was showing when it closed for an update.
@@ -285,16 +315,24 @@ fn how_reopened(text: &str, version: &str) -> Option<Reopen> {
     (before != version).then_some(Reopen { hidden: how == "hidden", front })
 }
 
+/// The choices from the previous version, where the person has made none here.
+pub fn begin_with(choices: &[(String, bool)]) {
+    let d = NSUserDefaults::standardUserDefaults();
+    for (key, on) in choices.iter().filter(|(key, _)| d.objectForKey(&ns(key)).is_none()) {
+        d.setBool_forKey(*on, &ns(key));
+    }
+}
+
 /// Load Sparkle and look for updates, now and then once a day.
 pub fn start() {
     let bundled = NSBundle::mainBundle().bundlePath().to_string().ends_with(".app");
-    if !bundled || std::env::var_os("REC_GUI_SELFTEST").is_some() {
+    if !bundled || feed().is_none() || std::env::var_os("REC_GUI_SELFTEST").is_some() {
         return;
     }
     // Not on the first run, nor on the same version.
     if defaults_text(LAST_RUN).as_deref() != Some(version()) {
         if defaults_text(LAST_RUN).is_some() {
-            alerts::update(&tf("OpenIV was updated to {}", &[&version()]), t("Your settings are as they were."), false);
+            alerts::update(&tf("OpenWhy was updated to {}", &[&version()]), t("Your settings are as they were."), false);
         }
         set_default(LAST_RUN, Some(version()));
     }
@@ -306,6 +344,7 @@ pub fn start() {
 /// Look now, and show what comes of it in Sparkle's window; or install what is
 /// downloaded already. Without Sparkle, open the page of the latest version.
 pub fn check() {
+    let Some(feed) = feed() else { return };
     if FOUND.with_borrow_mut(|f| {
         f.wanted |= f.install.is_some();
         f.wanted
@@ -322,7 +361,7 @@ pub fn check() {
         let () = msg_send![&*u.controller, checkForUpdates: None::<&AnyObject>];
     });
     if checked.is_none()
-        && let Some(url) = NSURL::URLWithString(&ns(RELEASES))
+        && let Some(url) = page(&feed).and_then(|p| NSURL::URLWithString(&ns(&p)))
     {
         NSWorkspace::sharedWorkspace().openURL(&url);
     }
@@ -339,6 +378,9 @@ pub fn set_auto(on: bool) {
 }
 
 pub fn status() -> Status {
+    if feed().is_none() {
+        return Status::default();
+    }
     let (available, waiting) = FOUND.with_borrow(|f| (f.available.clone(), f.install.is_some() || f.postponed.is_some()));
     with(|u| {
         // SAFETY: properties of SPUUpdater with these types.
@@ -352,9 +394,9 @@ pub fn status() -> Status {
             f.setTimeStyle(NSDateFormatterStyle::ShortStyle);
             f.stringFromDate(&d).to_string()
         });
-        Status { works: true, auto, available: available.clone(), waiting, misplaced: false, last_check }
+        Status { listed: true, works: true, auto, available: available.clone(), waiting, misplaced: false, last_check }
     })
-    .unwrap_or_else(|| Status { misplaced: translocated(), ..Default::default() })
+    .unwrap_or_else(|| Status { listed: true, misplaced: translocated(), ..Default::default() })
 }
 
 /// Whether a downloaded update may install now: the app has nothing to do,
@@ -415,7 +457,7 @@ fn with<R>(f: impl FnOnce(&Updater) -> R) -> Option<R> {
 }
 
 fn load(mtm: MainThreadMarker) -> Option<Updater> {
-    if std::env::var_os("REC_GUI_SELFTEST").is_some() || translocated() {
+    if std::env::var_os("REC_GUI_SELFTEST").is_some() || feed().is_none() || translocated() {
         return None;
     }
     let frameworks = NSBundle::mainBundle().privateFrameworksPath()?;
@@ -480,6 +522,69 @@ mod tests {
         assert_eq!(how_reopened("hidden 0.4.0 7", "0.4.1"), Some(Reopen { hidden: true, front: 7 }));
         assert_eq!(how_reopened("behind 0.4.0 7", "0.4.1"), Some(Reopen { hidden: false, front: 7 }));
         assert_eq!(how_reopened("hidden 0.4.0 7", "0.4.0"), None);
+    }
+
+    /// One address turns everything on, and without it there is nothing.
+    #[test]
+    fn without_a_list_there_are_no_updates() {
+        let there = "https://github.com/someone/app/releases/latest/download/appcast.xml";
+        // The packing script says the same of each.
+        let script = include_str!("../../scripts/package-release.sh");
+        let part = script.split_once("case \"$FEED\" in\n").unwrap().1.split_once("\nesac\n").unwrap().0;
+        let packs = |feed: &str| {
+            let out = std::process::Command::new("/bin/sh").args(["-euc", &format!("case \"$FEED\" in\n{part}\nesac\nprintf %s \"$PLACE\"")]).env("FEED", feed).output().unwrap();
+            (out.status.success(), String::from_utf8(out.stdout).unwrap())
+        };
+        for none in [
+            "  ", "https://", "file:///appcast.xml", "é", "https://example.com/appcast.xml", "https:///releases/latest/download/appcast.xml",
+            "http://github.com/someone/app/releases/latest/download/appcast.xml", "HTTPS://github.com/someone/app/releases/latest/download/appcast.xml",
+            "https://github.com/someone/app/releases/download/v1/appcast.xml", "https://github.com/someone/app/releases/latest/download/appcast.xml?a", " https://github.com/someone/app/releases/latest/download/appcast.xml",
+        ] {
+            assert_eq!((list(none), packs(none)), (None, (false, String::new())), "{none:?}");
+        }
+        assert_eq!((list(""), packs("")), (None, (true, String::new())));
+        assert_eq!(list(there).as_deref(), Some(there));
+        assert_eq!(packs(there), (true, "https://github.com/someone/app/releases/download".into()));
+        assert_eq!(page(there).as_deref(), Some("https://github.com/someone/app/releases/latest"));
+        assert_eq!(page("https://example.com/appcast.xml"), None);
+        // As it is now, or as it will be: whatever the plist in this program says.
+        if feed().is_none() {
+            assert_eq!(status(), Status::default());
+            assert!(!status().listed);
+        }
+        // Each way in asks for it first.
+        let code = include_str!("updater.rs").split("#[cfg(test)]\nmod tests").next().unwrap();
+        for (name, before) in [("start", "checkForUpdatesInBackground"), ("check", "openURL"), ("status", "with("), ("load", "Sparkle.framework")] {
+            let body = code.split(&format!("fn {name}(")).nth(1).unwrap().split("\n}\n").next().unwrap();
+            assert!(body.find("feed()").unwrap() < body.find(before).unwrap(), "{name}");
+        }
+    }
+
+    /// Without a list the release isn't the project's latest one: there copies of
+    /// the version before look for theirs. By the step itself, with another `gh`.
+    #[test]
+    fn a_release_without_a_list_isnt_the_latest() {
+        use std::os::unix::fs::PermissionsExt;
+        let steps = include_str!("../../.github/workflows/release.yml");
+        let step = steps.split_once("- name: Publish\n").unwrap().1.split_once("run: |\n").unwrap().1;
+        let dir = std::env::temp_dir().join(format!("openwhy-publish-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("dist")).unwrap();
+        std::fs::write(dir.join("gh"), "#!/bin/sh\necho \"$@\"\n").unwrap();
+        std::fs::set_permissions(dir.join("gh"), std::fs::Permissions::from_mode(0o700)).unwrap();
+        for f in ["OpenWhy.dmg", "OpenWhy-1.2.3.zip"] {
+            std::fs::write(dir.join("dist").join(f), "").unwrap();
+        }
+        let publish = || {
+            let out = std::process::Command::new("/bin/bash").args(["-ec", step]).current_dir(&dir).env("PATH", format!("{}:/usr/bin:/bin", dir.display())).env("TAG", "v1.2.3").output().unwrap();
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let without = publish();
+        std::fs::write(dir.join("dist/appcast.xml"), "").unwrap();
+        let with = publish();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(without.contains("dist/OpenWhy.dmg dist/OpenWhy-1.2.3.zip\n") && without.ends_with("release edit v1.2.3 --draft=false --latest=false\n"), "{without}");
+        assert!(with.contains("dist/OpenWhy-1.2.3.zip dist/appcast.xml\n") && with.ends_with("release edit v1.2.3 --draft=false --latest=true\n"), "{with}");
     }
 
     /// The version is in two files, and macOS and Sparkle go by Info.plist.

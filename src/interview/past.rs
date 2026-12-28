@@ -166,7 +166,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     fn folder(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("openiv-past-{name}-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("openwhy-past-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         d
     }
