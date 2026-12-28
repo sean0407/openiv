@@ -222,7 +222,7 @@
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, channel, sync_channel};
+use std::sync::mpsc::{Receiver, TryRecvError, channel, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -266,8 +266,8 @@ fn ours(lang: interview_audio::Lang) -> Lang {
 /// An engine, as fast as the App needs it: see the header.
 pub(super) struct Quick {
     inner: Arc<dyn Engine>,
-    /// Ready before the session began, which gets it.
-    ready: Mutex<Option<Put>>,
+    /// Ready before the session began, which gets them.
+    ready: Mutex<Vec<Put>>,
     failed: Failed,
 }
 
@@ -307,16 +307,21 @@ impl Quick {
         }
     }
 
-    /// The next one who opens its language gets `put`, which was `Ready`.
+    /// One who opens its language gets `put`, which was `Ready`.
     fn keep(&self, put: Put) {
         lock(&put.ear).told.push_front(Heard::Ready);
-        *lock(&self.ready) = Some(put);
+        lock(&self.ready).push(put);
+    }
+
+    /// One that no side took, as the microphone's isn't there.
+    fn let_go(&self) {
+        lock(&self.ready).clear();
     }
 }
 
 impl Engine for Quick {
     fn open(&self, lang: interview_audio::Lang) -> Result<Box<dyn Hearing>> {
-        let ready = lock(&self.ready).take_if(|p| theirs(p.lang) == lang);
+        let ready = lock(&self.ready).pop_if(|p| theirs(p.lang) == lang);
         Ok(Box::new(ready.map_or_else(|| self.put(ours(lang)), Ok)?))
     }
 
@@ -366,12 +371,14 @@ struct Ear {
 impl Ear {
     fn look(&mut self) {
         let Some(inner) = &mut self.inner else { return };
+        // Not when it answers: that may be late, and the next letter in time.
+        let asked = Instant::now();
         let heard = catch_unwind(AssertUnwindSafe(|| inner.poll())).unwrap_or_else(|_| {
             self.inner = None;
             vec![Heard::Failed(Why::Failed(CRASHED.into()))]
         });
         self.hear(heard);
-        if self.letters.as_ref().is_some_and(|l| l.0.elapsed() >= LETTERS) {
+        if self.letters.as_ref().is_some_and(|l| asked.saturating_duration_since(l.0) >= LETTERS) {
             self.tell();
         }
     }
@@ -524,6 +531,11 @@ impl Talk for Session {
 
 /// How often `run` looks at how loud they are, and whether it is to stop.
 const LOOK: Duration = Duration::from_millis(10);
+/// Two engines don't quite agree where a sentence of theirs begins and ends.
+const ELSEWHERE: f64 = 0.3;
+/// Words of the person's that go on for longer than their last line have
+/// something new in them.
+const LONGER: f64 = 0.5;
 /// The other side listens for a while after the last question of a file.
 const AFTER: usize = RATE as usize * 6;
 
@@ -539,18 +551,24 @@ pub(super) fn run(desk: &dyn Desk, engine: Arc<dyn Engine>, source: Source, read
     }
     let (lang, stopped) = (log.lock().unwrap().lang, || stop.load(Ordering::SeqCst));
     let quick = Quick::new(engine);
-    if !load(&quick, lang, log, stop, wake)? {
-        return Ok(());
+    let two = mic.is_some() && matches!(source, Source::System | Source::Practice(..) | Source::Both(..));
+    let Some(without) = load(&quick, lang, two, log, stop, wake)? else { return Ok(()) };
+    let mic = mic.filter(|_| without.is_none());
+    if without.is_some() {
+        log.lock().unwrap().mine.problem = without;
     }
-    let (input, play) = inputs(source, ready, mic.clone(), stop)?;
+    let (input, play) = inputs(source, ready, mic, stop)?;
     let talk = match desk.begin(input, theirs(lang), quick.clone()) {
         Ok(t) => t,
         // Nothing went wrong.
         Err(_) if stopped() => return Ok(()),
-        Err(_) if system && desk.access(Device::SystemSound) != Access::Granted => bail!(NO_SYSTEM),
-        Err(e) => return Err(e),
+        Err(e) => match nothing(&e.to_string()) {
+            Some(why) => bail!(words(Who::Them, &why, lang)),
+            None if system && desk.access(Device::SystemSound) != Access::Granted => bail!(NO_SYSTEM),
+            None => return Err(e),
+        },
     };
-    let mut l = Listening { quick: &quick, cards: cards.as_deref(), log, wake, told: lang, mine: lang, back: false, unheard: None, again: 0.0 };
+    let mut l = Listening { quick: &quick, cards: cards.as_deref(), log, wake, told: lang, mine: lang, back: false, unheard: None, last: None, again: 0.0 };
     let r = l.listen(&*talk, play, stop);
     {
         let mut log = log.lock().unwrap();
@@ -562,55 +580,146 @@ pub(super) fn run(desk: &dyn Desk, engine: Arc<dyn Engine>, source: Source, read
     wake();
     // What is lost by now is nobody's business.
     for e in talk.stop() {
-        if let Event::Partial { speaker, text, span } = e {
-            l.words(speaker, false, &text, span);
-        } else if let Event::Final { speaker, text, span } = e {
-            l.words(speaker, true, &text, span);
+        match e {
+            Event::Partial { speaker, text, span } => l.words(speaker, false, &text, span),
+            Event::Final { speaker, text, span } => l.words(speaker, true, &text, span),
+            Event::Lang { speaker, lang, .. } => l.changed(speaker, ours(lang)),
+            _ => {}
         }
     }
+    // It may have changed just then.
+    log.lock().unwrap().stay(None);
     wake();
     r
 }
 
-/// Opens the engine and waits until it is ready, however long it is fetched:
-/// nothing is listened to meanwhile. False if the person stopped it.
-fn load(quick: &Arc<Quick>, lang: Lang, log: &Mutex<Log>, stop: &AtomicBool, wake: &Wake) -> Result<bool> {
-    let (to, opened) = channel();
-    let q = quick.clone();
-    // It may take long, and is let go there if nobody waits any more.
-    std::thread::spawn(move || drop(to.send(q.put(lang))));
-    let mut ear = None;
-    while !stop.load(Ordering::SeqCst) {
-        let Some(e) = &mut ear else {
-            match opened.recv_timeout(LOOK) {
-                Ok(e) => ear = Some(e?),
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => bail!(CRASHED),
-            }
-            continue;
-        };
-        for h in e.poll() {
-            match h {
-                Heard::Downloading => {
-                    let mut log = log.lock().unwrap();
-                    if log.phase == Phase::Starting {
-                        log.phase = Phase::Downloading;
+/// Why their sound can't be had, if `Session::start` says so in `error`: the
+/// first `Why` in it, as `{:?}` writes it.
+fn nothing(error: &str) -> Option<Why> {
+    let why = error.strip_prefix("nothing to listen to: ")?;
+    if let Some(text) = why.strip_prefix("Failed(\"") {
+        return unquoted(text).map(Why::Failed);
+    }
+    [Why::NoPermission, Why::NoDevice, Why::NoModel].into_iter().find(|w| why.split(", ").next() == Some(&format!("{w:?}")))
+}
+
+/// What `{:?}` made of a text, from after the first quote to the last.
+fn unquoted(text: &str) -> Option<String> {
+    let (mut out, mut from) = (String::new(), text.chars());
+    loop {
+        match from.next()? {
+            '"' => return Some(out),
+            '\\' => out.push(match from.next()? {
+                'n' => '\n',
+                'r' => '\r',
+                't' => '\t',
+                '0' => '\0',
+                'u' => {
+                    let hex: String = from.by_ref().skip(1).take_while(|c| *c != '}').collect();
+                    char::from_u32(u32::from_str_radix(&hex, 16).ok()?)?
+                }
+                c => c,
+            }),
+            c => out.push(c),
+        }
+    }
+}
+
+/// An engine that is opened ahead.
+struct Coming {
+    is: Stage,
+    /// When it last gave a sign of life.
+    alive: Instant,
+}
+
+enum Stage {
+    Opening(Receiver<Result<Put>>),
+    Loading(Put),
+    Ready(Put),
+    Failed(Why),
+}
+
+impl Coming {
+    fn new(quick: &Arc<Quick>, lang: Lang) -> Coming {
+        let (to, opened) = channel();
+        let q = quick.clone();
+        // It may take long, and is let go there if nobody waits any more.
+        std::thread::spawn(move || drop(to.send(q.put(lang))));
+        Coming { is: Stage::Opening(opened), alive: Instant::now() }
+    }
+
+    /// One step further. Whether it is being fetched.
+    fn look(&mut self) -> bool {
+        let mut fetched = false;
+        self.is = match std::mem::replace(&mut self.is, Stage::Failed(Why::Failed(CRASHED.into()))) {
+            Stage::Opening(opened) => match opened.try_recv() {
+                Ok(Ok(put)) => Stage::Loading(put),
+                Ok(Err(e)) => Stage::Failed(Why::Failed(format!("{e:#}"))),
+                Err(TryRecvError::Empty) => Stage::Opening(opened),
+                Err(TryRecvError::Disconnected) => Stage::Failed(Why::Failed(CRASHED.into())),
+            },
+            Stage::Loading(mut put) => {
+                let mut end = None;
+                for h in put.poll() {
+                    match h {
+                        Heard::Downloading => (fetched, self.alive) = (true, Instant::now()),
+                        Heard::Ready => end = Some(None),
+                        Heard::Failed(why) => end = Some(Some(why)),
+                        // It got no sound yet.
+                        Heard::Partial(..) | Heard::Final(..) => {}
                     }
-                    drop(log);
-                    wake();
                 }
-                Heard::Ready => {
-                    quick.keep(ear.take().context(CRASHED)?);
-                    return Ok(true);
+                match end {
+                    None => Stage::Loading(put),
+                    Some(None) => Stage::Ready(put),
+                    Some(Some(why)) => Stage::Failed(why),
                 }
-                Heard::Failed(why) => bail!(words(Who::Them, &why, lang)),
-                // It got no sound yet.
-                Heard::Partial(..) | Heard::Final(..) => {}
             }
+            is => is,
+        };
+        fetched
+    }
+}
+
+/// Opens the engine, or `two` of them, and waits until they are ready, however
+/// long they are fetched: nothing is listened to meanwhile. None if the person
+/// stopped it, and otherwise why there is none for the microphone, if it failed.
+fn load(quick: &Arc<Quick>, lang: Lang, two: bool, log: &Mutex<Log>, stop: &AtomicBool, wake: &Wake) -> Result<Option<Option<String>>> {
+    let mut all: Vec<Coming> = (0..=two as usize).map(|_| Coming::new(quick, lang)).collect();
+    while !stop.load(Ordering::SeqCst) {
+        for c in &mut all {
+            if c.look() {
+                let mut log = log.lock().unwrap();
+                if log.phase == Phase::Starting {
+                    log.phase = Phase::Downloading;
+                }
+                drop(log);
+                wake();
+            }
+        }
+        let ready = all.iter().filter(|c| matches!(c.is, Stage::Ready(_))).count();
+        let mut whys = all.iter().filter_map(|c| match &c.is {
+            Stage::Failed(why) => Some(why.clone()),
+            Stage::Opening(_) | Stage::Loading(_) if ready > 0 && c.alive.elapsed() >= quick.load_timeout() => Some(Why::Failed(TOO_LONG.into())),
+            _ => None,
+        });
+        let (why, more) = (whys.next(), whys.count());
+        if let Some(why) = &why
+            && more + 1 == all.len()
+        {
+            bail!(words(Who::Them, why, lang));
+        }
+        if ready > 0 && ready + why.iter().count() == all.len() {
+            for c in all {
+                if let Stage::Ready(put) = c.is {
+                    quick.keep(put);
+                }
+            }
+            return Ok(Some(why.map(|w| words(Who::Me, &w, lang))));
         }
         std::thread::sleep(LOOK);
     }
-    Ok(false)
+    Ok(None)
 }
 
 /// What the App has to do for the sound itself.
@@ -641,10 +750,10 @@ fn inputs(source: Source, ready: Option<practice::Ready>, mic: Option<Option<Str
             played(samples, stop)
         }
         Source::Both(path, mine) => {
-            let (mut theirs, mut mine) = (read_file(&path)?, read_file(&mine)?);
+            let (mut theirs, mine) = (read_file(&path)?, read_file(&mine)?);
             theirs.resize(theirs.len().max(mine.len()) + AFTER, 0.0);
             if !with {
-                mine.clear();
+                return Ok(played(theirs, stop));
             }
             let long = Some(theirs.len() as f64 / RATE);
             (Input::Samples { theirs, mine, realtime: true }, Play { practice: None, long })
@@ -696,6 +805,9 @@ struct Listening<'a> {
     back: bool,
     /// One that the microphone's side couldn't change to.
     unheard: Option<Lang>,
+    /// Where their last line begins, in the languages before: only from there on
+    /// they are heard again.
+    last: Option<f64>,
     /// Up to there the person's words are written down, in the language before.
     again: f64,
 }
@@ -782,23 +894,7 @@ impl Listening<'_> {
                 let mut log = self.log.lock().unwrap();
                 log.fetching = log.want != log.lang;
             }
-            Event::Lang { speaker: Speaker::Mine, lang, .. } => {
-                if ours(lang) != self.mine {
-                    let mut log = self.log.lock().unwrap();
-                    // It is heard again.
-                    log.mine.partial.clear();
-                    self.mine = ours(lang);
-                    self.again = log.lines.iter().rfind(|l| l.who == Who::Me).map_or(0.0, |l| l.end);
-                }
-            }
-            Event::Lang { lang, .. } => {
-                self.back = false;
-                let mut log = self.log.lock().unwrap();
-                if ours(lang) != log.lang {
-                    log.hand_over(ours(lang));
-                    self.without(&mut log);
-                }
-            }
+            Event::Lang { speaker, lang, .. } => self.changed(speaker, ours(lang)),
             Event::LangFailed { speaker: Speaker::Mine, lang } => {
                 self.unheard = Some(ours(lang));
                 self.without(&mut self.log.lock().unwrap());
@@ -813,11 +909,33 @@ impl Listening<'_> {
                     talk.change(theirs(self.told));
                 }
             }
-            Event::Lost { speaker: Speaker::Mine, why } => self.log.lock().unwrap().mine.problem = Some(words(Who::Me, &why, self.mine)),
+            Event::Lost { speaker: Speaker::Mine, why } => {
+                self.quick.let_go();
+                self.log.lock().unwrap().mine.problem = Some(words(Who::Me, &why, self.mine));
+            }
             Event::Lost { why, .. } => bail!(words(Who::Them, &why, self.log.lock().unwrap().lang)),
             Event::Ready(_) | Event::Stopped => {}
         }
         Ok(())
+    }
+
+    /// A side is in `lang` from now on, and hears the last seconds again.
+    fn changed(&mut self, speaker: Speaker, lang: Lang) {
+        let mut log = self.log.lock().unwrap();
+        if speaker == Speaker::Mine {
+            if lang != self.mine {
+                log.mine.partial.clear();
+                self.mine = lang;
+                self.again = log.lines.iter().rfind(|l| l.who == Who::Me).map_or(0.0, |l| l.end);
+            }
+            return;
+        }
+        self.back = false;
+        if lang != log.lang {
+            log.hand_over(lang);
+            self.last = log.lines.iter().rfind(|l| l.who == Who::Them).map(|l| l.start);
+            self.without(&mut log);
+        }
     }
 
     /// They changed the language, and the microphone's side couldn't.
@@ -827,12 +945,16 @@ impl Listening<'_> {
         }
     }
 
+    /// What is there already in the language before counts as no text: it only
+    /// takes the place of unsettled words.
     fn words(&self, speaker: Speaker, settled: bool, text: &str, span: Span) {
-        let mut log = self.log.lock().unwrap();
+        let (middle, mut log) = ((span.start + span.end) / 2.0, self.log.lock().unwrap());
         if speaker != Speaker::Mine {
-            log.they(settled, text, span.start, span.end, self.cards);
-        } else if (span.start + span.end) / 2.0 >= self.again {
-            log.me(0, settled, text, span.start, span.end);
+            let old = self.last.is_some_and(|last| middle < last - ELSEWHERE && span.end <= last + ELSEWHERE);
+            log.they(settled, if old { "" } else { text }, span.start, span.end, self.cards);
+        } else {
+            let old = middle < self.again && span.end <= self.again + LONGER;
+            log.me(0, settled, if old { "" } else { text }, span.start, span.end);
         }
     }
 }
