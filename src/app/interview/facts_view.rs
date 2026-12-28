@@ -146,7 +146,7 @@ use std::sync::Arc;
 
 use egui::{Button, Color32, Label, RichText, TextEdit, Ui, vec2};
 
-use super::{GREEN, ORANGE, delete_button, heading, label, priced, silent};
+use super::{GREEN, ORANGE, by_way, delete_button, heading, label, priced, silent};
 use crate::app::theme::{self, BODY, SECONDARY};
 use crate::app::widgets as w;
 use crate::i18n::{t, tf};
@@ -483,7 +483,7 @@ pub(super) fn row(ui: &mut Ui, d: &mut Desk) {
 pub(super) fn list(ui: &mut Ui, d: &mut Desk, cards: &[Card]) {
     ui.add_space(14.0);
     ui.label(RichText::new(t("My memory")).font(theme::semibold(BODY + 1.0)));
-    w::hint(ui, "Kept only on this Mac, not in Time Machine. The ones that fit go to Claude with your cards when you practice and in the interview.");
+    w::hint(ui, &by_way(d.free, t("Kept only on this Mac, not in Time Machine. The ones that fit go to Claude with your cards when you practice and in the interview.")));
     w::hint(ui, "Deleting one here changes neither a saved interview nor a card that says the same.");
     ui.add_space(8.0);
     if let Some(e) = &d.trouble {

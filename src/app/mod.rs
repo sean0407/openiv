@@ -2047,6 +2047,10 @@ impl SelfTest {
             if std::env::var("REC_INTERVIEW_REVIEW").is_ok_and(|v| v == "end") {
                 iv.review_at_end();
             }
+            // With REC_INTERVIEW_FILE: "over", "taken" or "scored".
+            if let Ok(how) = std::env::var("REC_INTERVIEW_SHOWS") {
+                iv.shows_for_test(&how);
+            }
             match self.step {
                 0 if t > 0.5 => {
                     push(Cmd::ShowInterview);

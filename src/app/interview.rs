@@ -1031,6 +1031,31 @@ impl State {
         self.refresh();
     }
 
+    /// What the one on now shows, for the window's self-test: "over", its session is,
+    /// and they may have another; "taken", they want it; "scored", it was a practice.
+    pub fn shows_for_test(&mut self, how: &str) {
+        use crate::interview::{Line as Said, Who::Me, score};
+        let Some(l) = &self.live else { return };
+        let mut log = l.log();
+        if how != "scored" {
+            log.coach.ai = Ai::Stopped(crate::interview::service::Trouble::Conflict.text().into());
+            (log.coach.free, log.coach.offer) = (true, if how == "taken" { coach::Offer::Taken } else { coach::Offer::Open });
+            return;
+        }
+        if log.practice.is_some() || !matches!(log.phase, Phase::Ended(_)) {
+            return;
+        }
+        let question = "請你介紹一個跟這個職位最相關的專案，你負責什麼，結果怎麼樣？".to_string();
+        let answer = "我負責門市的排班系統，先看前四週的來客數再排人，離職率降到一成。";
+        (log.cloud, log.mine.on) = (true, true);
+        log.lines = vec![Said { who: Me, text: answer.into(), start: 2.0, end: 9.0, ..Said::default() }];
+        log.practice = Some(practice::Shown { questions: vec![question.clone()], asked: vec![0.0], ..practice::Shown::default() });
+        let note = |text: &str, quote: &str| Some(score::Note { text: text.into(), quote: quote.into() });
+        let marks = vec![(4, note("先講你負責的事，有回到題目", "我負責門市的排班系統")), (4, note("說了怎麼做", "先看前四週的來客數再排人")), (3, None), (4, note("有結果，可以再說花了多久", "離職率降到一成")), (3, None)];
+        let item = score::Item { question, points: Some(80), gist: "負責排班系統，用來客數排人，讓離職率下降。".into(), marks, ..score::Item::default() };
+        self.score.for_test(score::Score { items: vec![item], total: Some(80), next: vec!["先用一句話說結論，再說做法。".into()], ..score::Score::default() });
+    }
+
     /// The page that checks the cards and this resume, asking the stand-in;
     /// `last` is what the check before found.
     pub fn check_for_test(&mut self, file: std::path::PathBuf, last: Option<Vet>) {
@@ -1214,7 +1239,10 @@ pub fn window(ui: &mut Ui, st: &mut State) {
         None if st.checking.is_some() => checking(ui, st),
         None if st.import.is_some() => importing(ui, st),
         None if st.looking.is_some() => saved(ui, st),
-        None if st.facts.open => body(ui, "facts", |ui| facts_view::list(ui, &mut st.facts, &st.cards)),
+        None if st.facts.open => {
+            st.facts.free = st.backend.is_some();
+            body(ui, "facts", |ui| facts_view::list(ui, &mut st.facts, &st.cards));
+        }
         None => prepare(ui, st),
     }
 }
@@ -1244,12 +1272,20 @@ fn prep(backend: &Option<Backend>) -> Setup {
 /// What it says before they press it. The first of `says` has a place for what it
 /// costs at most, after those for `args`; the second has none, for when it is
 /// `free`, as it isn't their money.
+/// Then it also says which way it goes: see `by_way`.
 fn priced(free: bool, says: [&str; 2], args: &[&dyn std::fmt::Display], most: impl FnOnce() -> f64) -> String {
     if free {
-        return tf(says[1], args);
+        return by_way(true, &tf(says[1], args));
     }
     let most = format!("{:.2}", most() + 0.005);
     tf(says[0], &[args, &[&most]].concat())
+}
+
+/// What says that something goes to Claude, and with a service (`free`) that this has
+/// it on the way.
+fn by_way(free: bool, says: &str) -> String {
+    let by = if free { t("It goes to OpenWhy's service first, then to Claude. The service doesn't keep your questions, answers or resume.") } else { return says.into() };
+    [says, by].join(if says.ends_with('。') { "" } else { " " })
 }
 
 /// Why there is no answer. What the service is about says all of it.
@@ -1318,7 +1354,12 @@ fn practicing(ui: &mut Ui, st: &mut State) {
                 "Claude thinks of {} questions, this Mac says them aloud, and you answer.",
             ];
             let cost = || practice::most(&st.facts.cards(&st.cards, &st.job), &st.job, st.lang);
-            w::hint(ui, &priced(st.backend.is_some(), says, &[&practice::QUESTIONS], cost));
+            let what = match st.backend.is_some() {
+                false => priced(false, says, &[&practice::QUESTIONS], cost),
+                // What is below says which way it goes, unless there will be no score.
+                true => by_way(matches!(tcc::mic_status(), Status::Denied | Status::Restricted), &tf(says[1], &[&practice::QUESTIONS])),
+            };
+            w::hint(ui, &what);
         }
         score_view::ahead(ui, tcc::mic_status(), &st.job, st.backend.is_some());
         w::divider(ui);
@@ -1744,7 +1785,7 @@ fn prepare(ui: &mut Ui, st: &mut State) {
         editing |= this_job(ui, st);
         heading(ui, "What did they agree to this time?");
         w::card(ui, |ui| {
-            let c = &mut st.consent;
+            let (c, free) = (&mut st.consent, st.backend.is_some());
             for (label, tip, on) in [
                 ("AI-assisted notes and transcript (they were told)", "Only for key points, the transcript and a summary of the interview. It takes no part in the hiring decision.", &mut c.told),
                 ("Turning their words into text", "Done on this Mac. The text is gone when you close it, unless you save it (last item).", &mut c.transcript),
@@ -1753,8 +1794,9 @@ fn prepare(ui: &mut Ui, st: &mut State) {
                 ("Reading what they show on the screen", "Pictures of a window or area you choose go to Claude when you press the button. They aren't saved. Needs the cloud AI too.", &mut c.screen),
                 ("Saving the text on this Mac", "For you to read again. Only on this Mac, not in Time Machine, until you delete it.", &mut c.keep),
             ] {
-                w::row(ui, label, |ui| w::switch(ui, on, true)).on_hover_text(t(tip));
-                w::hint(ui, tip);
+                let tip = by_way(free && ["Sending the text to a cloud AI", "Reading what they show on the screen"].contains(&label), t(tip));
+                w::row(ui, label, |ui| w::switch(ui, on, true)).on_hover_text(&tip);
+                w::hint(ui, &tip);
             }
         });
         if st.consent.cloud && !st.consent.suggestions {
@@ -1901,7 +1943,7 @@ fn only_you(ui: &mut Ui, st: &mut State) -> bool {
     } else {
         st.unfolded = false;
     }
-    warning(ui, t("What you fill in here goes to Claude when you practice and in the interview."));
+    warning(ui, &by_way(st.backend.is_some(), t("What you fill in here goes to Claude when you practice and in the interview.")));
     ui.add_space(8.0);
     making(ui, st);
     ui.add_space(8.0);
@@ -2210,7 +2252,7 @@ fn this_job(ui: &mut Ui, st: &mut State) -> bool {
             if coach::job_keeps_back(&st.job) {
                 w::hint(ui, KEPT_BACK);
             }
-            w::hint(ui, "Claude gets it along with each question, so answers fit this job. It is never taken for your own experience.");
+            w::hint(ui, &by_way(st.backend.is_some(), t("Claude gets it along with each question, so answers fit this job. It is never taken for your own experience.")));
             ui.horizontal(|ui| {
                 if ui.button(t("From a File…")).clicked() {
                     st.import = Some(Importing::new(Into::Job));
@@ -3186,7 +3228,7 @@ fn reader(ui: &mut Ui, st: &mut State, log: &Log) {
             ui.add(Label::new(RichText::new(text).size(SECONDARY).color(color)).wrap());
         };
         if log.look.auto.is_some() {
-            say(ui, t(WATCHING).into(), ORANGE);
+            say(ui, by_way(log.coach.free, t(WATCHING)), ORANGE);
         }
         if let Some(e) = &log.look.problem {
             say(ui, tf("The screen isn't read: {}", &[&t(e)]), ORANGE);
@@ -3228,7 +3270,7 @@ fn marking(ui: &mut Ui, st: &mut State) {
     });
     egui::CentralPanel::default().frame(egui::Frame::NONE.fill(p.sidebar).inner_margin(Margin::same(16))).show(ui, |ui| {
         if st.live.as_ref().is_some_and(|l| l.log().look.auto.is_some()) {
-            ui.add(Label::new(RichText::new(t(WATCHING)).size(SECONDARY).color(ORANGE)).wrap());
+            ui.add(Label::new(RichText::new(by_way(st.backend.is_some(), t(WATCHING))).size(SECONDARY).color(ORANGE)).wrap());
             ui.add_space(4.0);
         }
         w::hint(ui, "Drag over the part to read. A larger window makes it easier.");
@@ -3406,7 +3448,11 @@ fn running(ui: &mut Ui, st: &mut State, log: &Log) {
         ui.scope(|ui| {
             // Too long a line is hard to read at a glance.
             ui.set_max_width(ui.available_width().min(680.0));
-            suggested(ui, c, &st.facts.sent);
+            if suggests(ui, c, &st.facts.sent)
+                && let Some(l) = &st.live
+            {
+                l.go_on();
+            }
         });
         match &log.shown {
             Some(s) if in_the_way(c, s.at.as_secs_f64()) => {}
@@ -3526,14 +3572,20 @@ fn ai(ui: &mut Ui, c: &Shown) {
     suggested(ui, c, &[]);
 }
 
-/// Claude's points, or why there are none.
+#[cfg(test)]
 fn suggested(ui: &mut Ui, c: &Shown, sent: &[Card]) {
+    suggests(ui, c, sent);
+}
+
+/// Claude's points, or why there are none. Returns whether they want to go on for one
+/// more interview.
+fn suggests(ui: &mut Ui, c: &Shown, sent: &[Card]) -> bool {
     let (p, low) = (theme::pal(ui), low(ui));
     let trouble = |ui: &mut Ui, text: String| {
         ui.add(Label::new(RichText::new(text).size(SECONDARY + 1.0).color(ORANGE)).wrap());
     };
     if c.ai == Ai::Off {
-        return;
+        return false;
     }
     if c.warn && c.ai != Ai::Limit {
         trouble(ui, t("This month's costs have reached the amount you set to be told.").into());
@@ -3549,6 +3601,14 @@ fn suggested(ui: &mut Ui, c: &Shown, sent: &[Card]) {
         Ai::Failed(e) => trouble(ui, silent(e)),
         Ai::Stopped(e) if Trouble::says(e) => trouble(ui, t(e).into()),
         Ai::Stopped(e) => trouble(ui, tf("Claude is off: {}", &[&t(e)])),
+    }
+    let mut more = false;
+    if c.offer != coach::Offer::No {
+        ui.add_space(4.0);
+        let waits = c.offer == coach::Offer::Taken;
+        let label = if waits { "Opening another one…" } else { "Keep Going (Uses 1 More Interview)" };
+        more = ui.add_enabled(!waits, Button::new(t(label))).clicked();
+        ui.add_space(4.0);
     }
     let small = |text: String, color| Label::new(RichText::new(text).size(SECONDARY).color(color)).wrap();
     ui.horizontal(|ui| {
@@ -3657,6 +3717,7 @@ fn suggested(ui: &mut Ui, c: &Shown, sent: &[Card]) {
         ui.add(small(tf("US${} · month US${}", &[&format!("{:.3}", c.cost), &format!("{:.2}", c.month)]), if c.warn { ORANGE } else { p.secondary }));
     }
     ui.add_space(14.0);
+    more
 }
 
 /// What is said about sentences that aren't shown. `opening`: the first one is

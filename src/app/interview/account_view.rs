@@ -25,6 +25,8 @@
 //!   capitals don't matter). During an interview there is `Trouble::Running` in place of
 //!   the field and the button. Any interviews that are left are said to be lost
 //!   before that, with their number; with none left there is nothing to say.
+//! - If nobody knows whether it was deleted, it says that it may be, and asks. Until
+//!   that is known there is only that, trying again, and signing out.
 //!
 //! Its words, a key for `i18n` and the Chinese below it:
 //!
@@ -47,8 +49,8 @@
 //! 登出
 //! Delete Account
 //! 刪除帳號
-//! This deletes the account and everything the service has of it. It can't be undone.
-//! 會刪除帳號和服務上的所有資料，刪除後無法復原。
+//! This deletes the account and its data, and can't be undone. Records of payments and invoices are kept as the law requires.
+//! 帳號和資料會刪除，無法復原；付款與發票紀錄依法保留。
 //! The {} interviews you have left are lost, including those you paid for.
 //! 剩下的 {} 場會一併作廢，包含已付款的場次。
 //! Your cards and saved interviews stay on this Mac. Delete them here yourself if you don't need them.
@@ -121,7 +123,7 @@ pub(super) fn show(ui: &mut Ui, s: &mut Shown) -> Option<Click> {
     let mut click = None;
     let button = |ui: &mut Ui, on: bool, words: &str| ui.add_enabled(on, Button::new(words)).clicked();
     let on = !s.busy;
-    for why in [s.trouble.as_ref().map(Trouble::text), s.said].into_iter().flatten() {
+    for why in [s.trouble.as_ref().map(Trouble::elsewhere), s.said].into_iter().flatten() {
         warning(ui, t(why));
         ui.add_space(6.0);
     }
@@ -141,7 +143,10 @@ pub(super) fn show(ui: &mut Ui, s: &mut Shown) -> Option<Click> {
             }
         }
         // Somebody is signed in, and the service hasn't said who.
-        Who::In(me) if me.email.is_empty() => {
+        Who::In(me) if me.email.is_empty() || s.trouble == Some(Trouble::Unsure) => {
+            if !me.email.is_empty() {
+                text(ui, me.email.clone(), BODY, plain);
+            }
             if s.trouble.is_none() {
                 w::hint(ui, "Reading…");
             }
@@ -176,7 +181,7 @@ pub(super) fn show(ui: &mut Ui, s: &mut Shown) -> Option<Click> {
                 return click;
             };
             w::divider(ui);
-            strong(ui, t("This deletes the account and everything the service has of it. It can't be undone.").into(), SECONDARY + 1.0);
+            strong(ui, t("This deletes the account and its data, and can't be undone. Records of payments and invoices are kept as the law requires.").into(), SECONDARY + 1.0);
             if me.interviews_left > 0 {
                 strong(ui, tf("The {} interviews you have left are lost, including those you paid for.", &[&me.interviews_left]), SECONDARY + 1.0);
             }
@@ -222,6 +227,8 @@ pub(super) struct Desk {
     doing: Option<Receiver<Came>>,
     /// Gives up signing in.
     stop: Arc<AtomicBool>,
+    /// It is finding out whether it is deleted.
+    unsure: Arc<AtomicBool>,
     /// For pictures: what shows is all there is.
     still: bool,
 }
@@ -230,7 +237,7 @@ impl Default for Desk {
     fn default() -> Desk {
         // No test gets to the browser.
         let open = |url: &str| if !cfg!(test) { crate::app::macos::open_url(url) };
-        Desk { shown: Shown::default(), open: Arc::new(open), asked: None, doing: None, stop: Arc::default(), still: false }
+        Desk { shown: Shown::default(), open: Arc::new(open), asked: None, doing: None, stop: Arc::default(), unsure: Arc::default(), still: false }
     }
 }
 
@@ -268,10 +275,10 @@ impl Desk {
             if !matches!(self.shown.who, Who::In(_)) {
                 self.shown.who = Who::In(Me::default());
             }
-            let account = backend.account().clone();
-            self.asked = Some(Desk::off(move || account.me()));
+            let b = backend.clone();
+            self.asked = Some(Desk::off(move || b.me()));
         } else if matches!(self.shown.who, Who::In(_)) {
-            self.shown = Shown { trouble: Some(Trouble::SignedOut), ..Shown::default() };
+            self.shown = Shown { trouble: Some(if backend.unsure() { Trouble::Unsure } else { Trouble::SignedOut }), ..Shown::default() };
         }
         signed_in
     }
@@ -291,8 +298,16 @@ impl Desk {
                     self.shown = Shown { trouble: Some(Trouble::SignedOut), ..Shown::default() };
                     news = Some(false);
                 }
+                Err(Trouble::Deleted) => {
+                    self.shown = Shown { said: Some(Trouble::Deleted.text()), ..Shown::default() };
+                    news = Some(false);
+                }
+                Err(Trouble::Unsure) => news = self.unsure(backend),
                 Err(e) => self.shown.trouble = Some(e),
             }
+        }
+        if self.shown.busy && self.unsure.load(SeqCst) {
+            self.shown.trouble = Some(Trouble::Unsure);
         }
         let Some(came) = self.doing.as_ref().and_then(|d| d.try_recv().ok()) else { return news };
         (self.doing, self.shown.busy) = (None, false);
@@ -305,16 +320,27 @@ impl Desk {
             Came::Out(Ok(())) => {}
             Came::Out(Err(_)) => self.shown.said = Some("You are signed out on this Mac, and nothing of it is kept here. The service couldn't be told."),
             Came::Deleted(Ok(())) => {
-                self.shown = Shown { said: Some("The account is deleted."), ..Shown::default() };
+                self.shown = Shown { said: Some(Trouble::Deleted.text()), ..Shown::default() };
                 news = Some(false);
             }
             Came::Deleted(Err(Trouble::SignedOut)) => {
                 self.shown = Shown { trouble: Some(Trouble::SignedOut), ..Shown::default() };
                 news = Some(false);
             }
+            Came::Deleted(Err(Trouble::Unsure)) => news = self.unsure(backend),
             Came::Deleted(Err(e)) => self.shown.trouble = Some(e),
         }
         news
+    }
+
+    /// Nobody knows whether the account is deleted.
+    fn unsure(&mut self, backend: &Backend) -> Option<bool> {
+        (self.shown.trouble, self.shown.deleting) = (Some(Trouble::Unsure), None);
+        if backend.account().signed_in() {
+            return None;
+        }
+        self.shown.who = Who::Out;
+        Some(false)
     }
 
     /// Whether somebody is signed in after it, if that is news.
@@ -345,10 +371,19 @@ impl Desk {
             Click::Delete => {
                 let (Who::In(me), Some(typed)) = (self.shown.who.clone(), self.shown.deleting.clone()) else { return None };
                 (self.asked, self.shown.busy, self.shown.trouble) = (None, true, None);
-                self.doing = Some(Desk::off(move || Came::Deleted(b.delete(&me, &typed))));
+                self.unsure = Arc::default();
+                let unsure = self.unsure.clone();
+                self.doing = Some(Desk::off(move || {
+                    Came::Deleted(b.delete_or_ask(&me, &typed, &|| {
+                        unsure.store(true, SeqCst);
+                        crate::app::wake();
+                    }))
+                }));
             }
             Click::Again => {
-                self.shown.trouble = None;
+                if !backend.unsure() {
+                    self.shown.trouble = None;
+                }
                 return Some(self.refresh(backend));
             }
         }
@@ -368,6 +403,7 @@ impl Desk {
             "offline" => Shown { trouble: Some(Trouble::NoConnection), ..of(Who::In(Me::default())) },
             "delete" => Shown { deleting: Some("me@example.com".into()), ..of(me(5)) },
             "running" => Shown { deleting: Some(String::new()), running: true, ..of(me(5)) },
+            "unsure" => Shown { trouble: Some(Trouble::Unsure), ..of(me(5)) },
             "late" => Shown { trouble: Some(Trouble::Late), ..Shown::default() },
             "untold" => Shown { said: Some("You are signed out on this Mac, and nothing of it is kept here. The service couldn't be told."), ..Shown::default() },
             "long" => of(Who::In(Me { email: "somebody-with-a-rather-long-name@a-department.example.com".into(), interviews_left: 128, ..Me::default() })),
@@ -383,7 +419,7 @@ mod tests {
     use super::{Click, Service, Shown, Who, browse, show};
     use crate::interview::Who as Speaker;
     use crate::interview::account::Me;
-    use crate::interview::fake::Fake;
+    use crate::interview::fake::{Fake, Plan as Fails};
     use crate::interview::service::Trouble;
 
     /// What may be in English.
@@ -749,5 +785,87 @@ mod tests {
                 assert!(!text.contains(no), "{no}: {text}");
             }
         }
+    }
+
+    #[test]
+    fn a_deletion_that_nobody_knows_about_is_looked_into() {
+        for done in [true, false] {
+            let f = Arc::new(Fake::new());
+            f.signed_in();
+            let mut st = window(Some(f.backend()));
+            st.refresh();
+            let mut w = Window::new(360.0, 9000.0);
+            once(&mut w, &mut st, "還有 5 場");
+            press(&mut w, &mut st, "刪除帳號");
+            st.account.shown.deleting = Some("me@example.com".into());
+            f.plan("delete", &[if done { Fails::Lose } else { Fails::Drop }]);
+            f.always("me", Fails::Say(503, "unavailable", None));
+            press(&mut w, &mut st, FOR_GOOD);
+            once(&mut w, &mut st, "帳號可能已經刪除");
+            let t0 = Instant::now();
+            while st.account.shown.busy {
+                assert!(t0.elapsed() < Duration::from_secs(8));
+                assert!(page(&mut w, &mut st, false).contains("帳號可能已經刪除"), "also while it asks");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let text = page(&mut w, &mut st, false);
+            assert!(!text.contains("帳號已刪除") && !text.contains("還有 5 場") && text.contains("登出"), "{text}");
+            f.always("me", Fails::Pass);
+            press(&mut w, &mut st, "再試一次");
+            let text = once(&mut w, &mut st, if done { "帳號已刪除。" } else { "還有 5 場" });
+            assert!(!text.contains("可能已經刪除") && st.has_key != done, "{text}");
+        }
+    }
+
+    const BY_WAY: [&str; 2] = ["內容會先經過 OpenWhy 的服務再送給 Claude；服務不保存題目、回答與履歷。", "It goes to OpenWhy's service first, then to Claude. The service doesn't keep your questions, answers or resume."];
+
+    /// Wherever it says that something goes to Claude.
+    #[test]
+    fn with_a_service_it_says_which_way_it_goes() {
+        let f = Fake::new();
+        for (free, english) in [(true, false), (true, true), (false, false), (false, true)] {
+            let w = || if english { Window::english(360.0, 9000.0) } else { Window::new(360.0, 9000.0) };
+            let mut st = window(free.then(|| f.ready()));
+            (st.has_key, st.job) = (true, "虛構的職缺：門市營運主管".into());
+            st.unfolded = true;
+            let check = |what: &str, text: String, times: usize| {
+                let n = text.matches(BY_WAY[english as usize]).count();
+                assert!(if free { n == times } else { n == 0 && !text.contains("OpenWhy") }, "{what}: {n} times in {text}");
+            };
+            // The job, both that they agree to, the practice, and the six questions.
+            check("the page before an interview", all(&w().settled(|ui| prepare(ui, &mut st))), 5);
+            let text = "虛構的履歷：在門市排班三年，也帶過新人。";
+            st.import = Some(Importing { masked: Some(0), text: text.into(), ..Importing::new(Into::Cards) });
+            check("the import", all(&w().settled(|ui| importing(ui, &mut st))), 1);
+            let mut i = Importing::remembered();
+            i.memory.as_mut().unwrap().change().pasted.text = text.into();
+            i.send();
+            i.settle();
+            st.import = Some(i);
+            check("the last page of an AI's memory", all(&w().settled(|ui| importing(ui, &mut st))), 1);
+            st.checking = Some(Checking::new(text));
+            check("the check", all(&w().settled(|ui| checking(ui, &mut st))), 1);
+            for mic in [Status::Granted, Status::NotDetermined] {
+                check("the score", all(&w().settled(|ui| body(ui, "before", |ui| score_view::ahead(ui, mic, "職缺", free)))), 1);
+            }
+            st.facts.free = free;
+            check("my memory", all(&w().settled(|ui| body(ui, "facts", |ui| facts_view::list(ui, &mut st.facts, &st.cards)))), 1);
+        }
+    }
+
+    #[test]
+    fn going_on_is_a_button_that_says_what_it_takes() {
+        let c = |offer| coach::Shown { ai: Ai::Stopped(Trouble::Conflict.text().into()), free: true, offer, ..coach::Shown::default() };
+        for (offer, label, on) in [(coach::Offer::Open, "繼續建議（會再用 1 場）", true), (coach::Offer::Taken, "正在重新連線…", false)] {
+            let mut w = Window::new(360.0, 600.0);
+            let seen = w.settled(|ui| body(ui, "ai", |ui| suggested(ui, &c(offer), &[])));
+            neat_but(&seen, 360.0, &NAMES);
+            let at = seen.iter().find(|(_, g, _)| g.text() == label).unwrap_or_else(|| panic!("no {label}: {}", all(&seen))).0.center();
+            let mut more = false;
+            w.click(at, |ui| body(ui, "ai", |ui| more |= suggests(ui, &c(offer), &[])));
+            assert_eq!(more, on);
+        }
+        let text = all(&Window::new(360.0, 600.0).settled(|ui| body(ui, "ai", |ui| suggested(ui, &c(coach::Offer::No), &[]))));
+        assert!(!text.contains("繼續建議"), "{text}");
     }
 }
