@@ -533,6 +533,267 @@ fn a_model_that_fails_is_the_microphones() {
     assert!(stage.began().is_empty());
 }
 
+/// Engines whose strings a test holds, each its own: the first that is opened is 0.
+#[derive(Clone, Default)]
+struct Hands(Arc<Mutex<Held>>);
+
+#[derive(Default)]
+struct Held {
+    opened: usize,
+    says: Vec<VecDeque<Heard>>,
+    patience: Duration,
+}
+
+struct Hand(Hands, usize);
+
+impl Hands {
+    fn new(patience: Duration) -> Hands {
+        let hands = Hands::default();
+        hands.0.lock().unwrap().patience = patience;
+        hands
+    }
+
+    /// Also before it is opened.
+    fn say(&self, which: usize, h: Heard) {
+        let mut held = self.0.lock().unwrap();
+        if held.says.len() <= which {
+            held.says.resize_with(which + 1, VecDeque::new);
+        }
+        held.says[which].push_back(h);
+    }
+
+    fn opened(&self) -> usize {
+        self.0.lock().unwrap().opened
+    }
+
+    /// That was heard, and whoever waits for it had time to see it.
+    fn seen(&self, which: usize) {
+        until("it is heard", || self.0.lock().unwrap().says[which].is_empty());
+        std::thread::sleep(Duration::from_millis(60));
+    }
+}
+
+impl Engine for Hands {
+    fn open(&self, _: interview_audio::Lang) -> Result<Box<dyn Hearing>> {
+        let mut held = self.0.lock().unwrap();
+        held.opened += 1;
+        Ok(Box::new(Hand(self.clone(), held.opened - 1)))
+    }
+
+    fn load_timeout(&self) -> Duration {
+        self.0.lock().unwrap().patience
+    }
+}
+
+impl Hearing for Hand {
+    fn push(&mut self, _: &[f32]) -> Result<()> {
+        Ok(())
+    }
+
+    fn poll(&mut self) -> Vec<Heard> {
+        self.0.0.lock().unwrap().says.get_mut(self.1).and_then(|s| s.pop_front()).into_iter().collect()
+    }
+
+    fn finish(self: Box<Self>) -> Vec<Heard> {
+        vec![]
+    }
+}
+
+fn fails(why: &str) -> Heard {
+    Heard::Failed(Why::Failed(why.into()))
+}
+
+/// Opens the engine for each side, and writes down what they say in a moment.
+/// `ends`: this one ends just before that.
+struct Sides {
+    stage: Stage,
+    hands: Hands,
+    ends: Option<usize>,
+    said: Arc<Mutex<Vec<Vec<Heard>>>>,
+}
+
+impl Sides {
+    fn new(hands: &Hands, ends: Option<usize>) -> Sides {
+        Sides { stage: Stage::default(), hands: hands.clone(), ends, said: Arc::default() }
+    }
+}
+
+impl Desk for Sides {
+    fn access(&self, device: Device) -> Access {
+        self.stage.access(device)
+    }
+
+    fn ask(&self, device: Device) {
+        self.stage.ask(device);
+    }
+
+    fn begin(&self, input: Input, lang: interview_audio::Lang, engine: Arc<dyn Engine>) -> Result<Box<dyn Talk>> {
+        if let Some(which) = self.ends {
+            self.hands.say(which, fails("gone"));
+        }
+        let many = if listens(&input).ends_with("Off") { 1 } else { 2 };
+        let mut all: Vec<_> = (0..many).map(|_| (engine.open(lang).unwrap(), vec![])).collect();
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_millis(100) || all.iter().any(|a| a.1.is_empty()) && t.elapsed() < Duration::from_secs(5) {
+            all.iter_mut().for_each(|(h, said)| said.extend(h.poll()));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        *self.said.lock().unwrap() = all.into_iter().map(|a| a.1).collect();
+        self.stage.begin(input, lang, engine)
+    }
+}
+
+/// Why it failed is known: nobody waits for ever for the other.
+#[test]
+fn one_that_fails_is_told_though_the_other_says_nothing() {
+    for before in [vec![], vec![Heard::Downloading]] {
+        let (stage, hands) = (Stage::default(), Hands::new(Duration::from_millis(500)));
+        before.into_iter().for_each(|h| hands.say(1, h));
+        hands.say(0, fails("no room"));
+        let end = begin(stage.clone(), Arc::new(hands.clone()), Source::System, Some(None)).end();
+        assert_eq!(end, Err("no room".into()));
+        assert!(stage.began().is_empty());
+        assert_eq!(hands.opened(), 2, "no other was ready");
+    }
+}
+
+/// The first time on a Mac: both fetch the model, and macOS refuses one of them.
+/// It takes longer than `load_timeout`, and each `Downloading` is a sign of life.
+#[test]
+fn one_that_was_refused_while_the_other_fetched_the_model_is_tried_again() {
+    let hands = Hands::new(Duration::from_secs(2));
+    let desk = Sides::new(&hands, None);
+    let (stage, said) = (desk.stage.clone(), desk.said.clone());
+    hands.say(0, Heard::Failed(Why::NoModel));
+    hands.say(2, Heard::Ready);
+    let going = begin(desk, Arc::new(hands.clone()), Source::System, Some(None));
+    let t = Instant::now();
+    while t.elapsed() < Duration::from_millis(2500) {
+        hands.say(1, Heard::Downloading);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!going.over(), "it is still being fetched");
+    assert_eq!((hands.opened(), stage.began().len()), (2, 0), "not before the other is ready");
+    hands.say(1, Heard::Ready);
+    going.listens();
+    assert_eq!((stage.began(), hands.opened()), (vec!["computer, Default".into()], 3));
+    assert_eq!(*said.lock().unwrap(), [[Heard::Ready], [Heard::Ready]]);
+    assert_eq!(going.see(|l| l.mine.problem.clone()), None);
+    assert_eq!(going.stop(), Ok(()));
+}
+
+/// The same, but it only waits, and says nothing of it.
+#[test]
+fn one_that_was_silent_while_the_other_fetched_the_model_is_tried_again() {
+    let (stage, hands) = (Stage::default(), Hands::new(Duration::from_secs(1)));
+    hands.say(0, Heard::Downloading);
+    hands.say(2, Heard::Ready);
+    let going = begin(stage.clone(), Arc::new(hands.clone()), Source::System, Some(None));
+    until("both are opened", || hands.opened() == 2);
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(!going.over() && stage.began().is_empty(), "neither is ready, and neither failed");
+    hands.say(0, Heard::Ready);
+    going.listens();
+    assert_eq!((stage.began(), hands.opened()), (vec!["computer, Default".into()], 3));
+    assert_eq!(going.stop(), Ok(()));
+}
+
+/// Only once; and then it is known why.
+#[test]
+fn one_that_fails_twice_is_the_microphones() {
+    for (again, why) in [(Some("still no room"), "still no room"), (None, "no room")] {
+        let (stage, hands) = (Stage::default(), Hands::new(Duration::from_secs(1)));
+        hands.say(0, fails("no room"));
+        hands.say(1, Heard::Ready);
+        again.into_iter().for_each(|w| hands.say(2, fails(w)));
+        hands.say(3, Heard::Ready);
+        let going = begin(stage.clone(), Arc::new(hands.clone()), Source::System, Some(None));
+        going.listens();
+        assert_eq!((stage.began(), hands.opened()), (vec!["computer, Off".into()], 3));
+        assert_eq!(going.see(|l| l.mine.problem.clone()).as_deref(), Some(why));
+        assert_eq!(going.stop(), Ok(()));
+    }
+}
+
+/// The interview waits no longer for the second try than it would have for the
+/// first; and the person can stop it.
+#[test]
+fn the_second_try_has_only_the_time_that_is_left() {
+    let (stage, hands) = (Stage::default(), Hands::new(Duration::from_secs(4)));
+    hands.say(0, Heard::Ready);
+    let going = begin(stage.clone(), Arc::new(hands.clone()), Source::System, Some(None));
+    hands.seen(0);
+    let t = Instant::now();
+    std::thread::sleep(Duration::from_millis(2800));
+    hands.say(1, fails("no room"));
+    until("it is tried again", || hands.opened() == 3 || !stage.began().is_empty());
+    assert_eq!(hands.opened(), 3, "it wasn't tried again");
+    going.listens();
+    assert!(t.elapsed() < Duration::from_secs(6), "{:?}", t.elapsed());
+    assert_eq!(stage.began(), ["computer, Off"]);
+    assert_eq!(going.stop(), Ok(()));
+
+    let (stage, hands) = (Stage::default(), Hands::new(Duration::from_secs(30)));
+    hands.say(0, Heard::Ready);
+    hands.say(1, fails("no room"));
+    let going = begin(stage.clone(), Arc::new(hands.clone()), Source::System, Some(None));
+    until("it is tried again", || hands.opened() == 3);
+    let t = Instant::now();
+    assert_eq!(going.stop(), Ok(()));
+    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+    assert!(stage.began().is_empty());
+}
+
+/// It was ready, and ended while the other was waited for: nobody gets that one.
+#[test]
+fn one_that_ended_after_it_was_ready_is_nobodys() {
+    // What another in its place says, and what it then listens to.
+    for (again, is) in [(Heard::Ready, "computer, Default"), (fails("gone, too"), "computer, Off")] {
+        let hands = Hands::new(Duration::from_secs(10));
+        let desk = Sides::new(&hands, None);
+        let (stage, said) = (desk.stage.clone(), desk.said.clone());
+        hands.say(0, Heard::Ready);
+        hands.say(2, again);
+        let going = begin(desk, Arc::new(hands.clone()), Source::System, Some(None));
+        hands.seen(0);
+        hands.say(0, fails("gone"));
+        hands.seen(0);
+        assert!(!going.over() && stage.began().is_empty(), "the other is still on its way");
+        hands.say(1, Heard::Ready);
+        going.listens();
+        assert_eq!((stage.began(), hands.opened()), (vec![is.to_string()], 3));
+        assert!(said.lock().unwrap().iter().all(|s| *s == [Heard::Ready]), "{said:?}");
+        assert_eq!(going.see(|l| l.mine.problem.clone()).as_deref(), is.ends_with("Off").then_some("gone, too"));
+        assert_eq!(going.stop(), Ok(()));
+    }
+    // The other fails, too: there is none.
+    let (stage, hands) = (Stage::default(), Hands::new(Duration::from_secs(10)));
+    hands.say(0, Heard::Ready);
+    let going = begin(stage.clone(), Arc::new(hands.clone()), Source::System, Some(None));
+    hands.seen(0);
+    hands.say(0, fails("gone"));
+    hands.seen(0);
+    hands.say(1, fails("gone"));
+    assert_eq!(going.end(), Err("gone".into()));
+    assert!(stage.began().is_empty());
+}
+
+/// Or just before the session opens it.
+#[test]
+fn one_that_ended_isnt_handed_out() {
+    for mic in [false, true] {
+        let hands = Hands::new(Duration::from_secs(10));
+        // One more than there are sides, in its place.
+        (0..2 + mic as usize).for_each(|i| hands.say(i, Heard::Ready));
+        let desk = Sides::new(&hands, Some(0));
+        let said = desk.said.clone();
+        let going = begin(desk, Arc::new(hands.clone()), Source::System, mic.then_some(None));
+        going.listens();
+        assert_eq!(*said.lock().unwrap(), vec![[Heard::Ready]; 1 + mic as usize], "a side got one that had ended");
+        assert_eq!(going.stop(), Ok(()));
+    }
+}
+
 // ---- when a question is over
 
 /// `coach` acts 0.3 s after `loud`. That is when they were loud, and not when
