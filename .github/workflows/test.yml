@@ -2,7 +2,8 @@
 name: Test
 on:
   push:
-    branches: ["**"]
+    # mac-test is tested on another Mac, for when GitHub has none to give.
+    branches: ["**", "!mac-test"]
   pull_request:
     branches: ["**"]
 permissions:
