@@ -111,6 +111,9 @@ pub struct Setup {
     pub url: String,
     pub book: PathBuf,
     pub key: Box<dyn FnOnce() -> Result<Option<String>> + Send>,
+    /// Through the service instead, with neither of `url` and `key`: see
+    /// `service`.
+    pub service: Option<(super::service::Backend, super::service::Kind)>,
 }
 
 /// REC_CLAUDE_URL: a stand-in on this Mac for self-tests. It never gets the
@@ -142,15 +145,15 @@ impl Setup {
             // Its costs aren't real: not in the person's own book.
             let book = if std::env::var_os("REC_SETTINGS").is_some() { Book::path() } else { std::env::temp_dir().join("openiv-claude-test.json") };
             return match url {
-                Ok(url) => Setup { url, book, key: Box::new(|| Ok(Some("test".into()))) },
-                Err(e) => Setup { url: String::new(), book, key: Box::new(|| Err(e)) },
+                Ok(url) => Setup { url, book, key: Box::new(|| Ok(Some("test".into()))), service: None },
+                Err(e) => Setup { url: String::new(), book, key: Box::new(|| Err(e)), service: None },
             };
         }
         // A test never reads the person's key, asks Claude or costs anything.
         if cfg!(test) {
-            return Setup { url: "http://127.0.0.1:9/".into(), book: std::env::temp_dir().join("openiv-claude-test.json"), key: Box::new(|| Ok(None)) };
+            return Setup { url: "http://127.0.0.1:9/".into(), book: std::env::temp_dir().join("openiv-claude-test.json"), key: Box::new(|| Ok(None)), service: None };
         }
-        Setup { url: "https://api.anthropic.com/v1/messages".into(), book: Book::path(), key: Box::new(|| KEY.read()) }
+        Setup { url: "https://api.anthropic.com/v1/messages".into(), book: Book::path(), key: Box::new(|| KEY.read()), service: None }
     }
 }
 

@@ -867,7 +867,7 @@ mod tests {
         let run = |name: &str, url: String, limit: f64| {
             let book = std::env::temp_dir().join(format!("openiv-import-{}-{name}.json", std::process::id()));
             super::super::budget::Book::update(&book, |b| b.limit = limit).unwrap();
-            let o = Organizer::with(Setup { url, book: book.clone(), key: Box::new(|| Ok(Some("k".into()))) }, CV.into(), false, Arc::new(|| {}));
+            let o = Organizer::with(Setup { url, book: book.clone(), key: Box::new(|| Ok(Some("k".into()))), service: None }, CV.into(), false, Arc::new(|| {}));
             let t = std::time::Instant::now();
             while o.found().state == State::Working && t.elapsed().as_secs() < 10 {
                 std::thread::sleep(std::time::Duration::from_millis(10));
@@ -901,7 +901,7 @@ mod tests {
         let book = std::env::temp_dir().join(format!("openiv-import-{}-secret.json", std::process::id()));
         super::super::budget::Book::update(&book, |b| b.limit = 200.0).unwrap();
         for _ in 0..2 {
-            let o = Organizer::with(Setup { url: url.clone(), book: book.clone(), key: Box::new(|| Ok(Some("k".into()))) }, cv.clone(), false, Arc::new(|| {}));
+            let o = Organizer::with(Setup { url: url.clone(), book: book.clone(), key: Box::new(|| Ok(Some("k".into()))), service: None }, cv.clone(), false, Arc::new(|| {}));
             let t = std::time::Instant::now();
             while o.found().state == State::Working && t.elapsed().as_secs() < 10 {
                 std::thread::sleep(std::time::Duration::from_millis(10));

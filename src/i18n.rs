@@ -1063,7 +1063,7 @@ mod tests {
             "MPEG-4 (.mp4)", "HOME", "REC_DEBUG_PREVIEW", "RecMenuTarget", "4K", "Sonnet 5.6", "Haiku 5.5", "US$", "US${:.2}",
         ];
         let known: std::collections::HashSet<&str> = ZH.iter().map(|(en, _)| *en).collect();
-        let missing: Vec<String> = [include_str!("app/ui.rs"), include_str!("app/menubar.rs"), include_str!("app/interview.rs"), include_str!("app/interview/score_view.rs"), include_str!("app/interview/facts_view.rs")]
+        let missing: Vec<String> = [include_str!("app/ui.rs"), include_str!("app/menubar.rs"), include_str!("app/interview.rs"), include_str!("app/interview/score_view.rs"), include_str!("app/interview/facts_view.rs"), include_str!("app/interview/account_view.rs")]
             .iter()
             .flat_map(|src| literals(src))
             .filter(|l| l.chars().next().is_some_and(|c| c.is_uppercase()) || l.contains(' '))
@@ -1113,7 +1113,7 @@ mod tests {
     /// egui's own widgets don't translate: their text must come through t.
     #[test]
     fn no_text_goes_to_egui_untranslated() {
-        let ui = [include_str!("app/mod.rs"), include_str!("app/ui.rs"), include_str!("app/widgets.rs"), include_str!("app/preview.rs"), include_str!("app/interview.rs"), include_str!("app/interview/score_view.rs"), include_str!("app/interview/facts_view.rs")].map(code).concat();
+        let ui = [include_str!("app/mod.rs"), include_str!("app/ui.rs"), include_str!("app/widgets.rs"), include_str!("app/preview.rs"), include_str!("app/interview.rs"), include_str!("app/interview/score_view.rs"), include_str!("app/interview/facts_view.rs"), include_str!("app/interview/account_view.rs")].map(code).concat();
         for call in ["ui.label(\"", ".button(\"", "Button::new(\"", "RichText::new(\"", "on_hover_text(\"", "hint_text(\""] {
             for (i, _) in ui.match_indices(call) {
                 let text = ui[i + call.len()..].split('"').next().unwrap();

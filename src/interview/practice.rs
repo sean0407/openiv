@@ -331,7 +331,7 @@ mod tests {
         let end = (|| {
             for (name, lang, cards, job, to) in &jobs {
                 let (before, k) = (spent()?, key.clone());
-                let setup = Setup { url: url.into(), book: book.clone(), key: Box::new(move || Ok(Some(k))) };
+                let setup = Setup { url: url.into(), book: book.clone(), key: Box::new(move || Ok(Some(k))), service: None };
                 let running = questions(setup, cards, job, *lang, Arc::new(|| {}));
                 let (t, (questions, state)) = (Instant::now(), loop {
                     let now = running.now();

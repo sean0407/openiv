@@ -730,7 +730,7 @@ pub(crate) mod tests {
         }
 
         pub(crate) fn setup(&self) -> Setup {
-            Setup { url: self.url.clone(), book: self.book(), key: Box::new(|| Ok(Some("sk-test".into()))) }
+            Setup { url: self.url.clone(), book: self.book(), key: Box::new(|| Ok(Some("sk-test".into()))), service: None }
         }
 
         pub(crate) fn spent(&self) -> f64 {
@@ -918,7 +918,7 @@ pub(crate) mod tests {
         let helper = p.dir.join("helper");
         std::fs::write(&helper, "#!/bin/sh\necho '{\"type\":\"ready\"}'; cat >/dev/null; sleep 1\n").unwrap();
         std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let none = Setup { url: "http://127.0.0.1:9/".into(), book: p.dir.join("other.json"), key: Box::new(|| Ok(None)) };
+        let none = Setup { url: "http://127.0.0.1:9/".into(), book: p.dir.join("other.json"), key: Box::new(|| Ok(None)), service: None };
         let iv = Interview::with(Ok(helper), none, Agreed::practice(), Source::Silence, Plan::default(), Arc::new(|| {}));
         let over = practice_of(&ANSWERS);
         let t = Instant::now();
@@ -1512,7 +1512,7 @@ pub(crate) mod tests {
         let helper = p.dir.join("helper");
         std::fs::write(&helper, "#!/bin/sh\nsleep 1; echo '{\"type\":\"ready\"}'; cat >/dev/null\n").unwrap();
         std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let none = Setup { url: "http://127.0.0.1:9/".into(), book: p.dir.join("other.json"), key: Box::new(|| Ok(None)) };
+        let none = Setup { url: "http://127.0.0.1:9/".into(), book: p.dir.join("other.json"), key: Box::new(|| Ok(None)), service: None };
         let iv = Interview::with(Ok(helper), none, Agreed::practice(), Source::Practice(QUESTIONS.map(String::from).into(), false), Plan::default(), Arc::new(|| {}));
         let turns = || iv.log().practice.clone().unwrap().asked;
         let t = Instant::now();
@@ -1580,7 +1580,7 @@ pub(crate) mod tests {
     /// The first is skipped before it could be said.
     #[test]
     fn a_question_that_was_never_said_leaves_the_next_ones_answer_alone() {
-        let iv = Interview::with(Ok("/none".into()), Setup { url: String::new(), book: std::env::temp_dir().join("openiv-none.json"), key: Box::new(|| Ok(None)) }, Agreed::practice(), Source::Practice(QUESTIONS.map(String::from).into(), false), Plan::default(), Arc::new(|| {}));
+        let iv = Interview::with(Ok("/none".into()), Setup { url: String::new(), book: std::env::temp_dir().join("openiv-none.json"), key: Box::new(|| Ok(None)), service: None }, Agreed::practice(), Source::Practice(QUESTIONS.map(String::from).into(), false), Plan::default(), Arc::new(|| {}));
         iv.next();
         let p = iv.log().practice.clone().unwrap();
         assert_eq!(answers(&p.questions, &p.asked, &[line(Who::Me, ANSWERS[1], 5.0)]), ["", ANSWERS[1], ""]);
@@ -1637,7 +1637,7 @@ pub(crate) mod tests {
         let (mut a, t) = (Auto::default(), Instant::now());
         while !matches!(a.now(), State::Done(_) | State::Failed(_)) {
             assert!(t.elapsed() < Duration::from_secs(60), "{:?}", a.now());
-            let setup = || Setup { url: "https://api.anthropic.com/v1/messages".into(), book: book.clone(), key: Box::new({ let k = key.clone(); move || Ok(Some(k)) }) };
+            let setup = || Setup { url: "https://api.anthropic.com/v1/messages".into(), book: book.clone(), key: Box::new({ let k = key.clone(); move || Ok(Some(k)) }), service: None };
             a.step(Over { agreed: Agreed::practice(), log: &log, job: "門市營運主管，負責多家門市的人力、庫存與服務" }, setup, Arc::new(|| {}));
             std::thread::sleep(Duration::from_millis(50));
         }

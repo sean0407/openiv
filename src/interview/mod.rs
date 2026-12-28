@@ -4,12 +4,15 @@
 //! Nothing listens until an [`Interview`] starts, and it only starts with an
 //! [`Agreed`], which only [`Consent::agreed`] makes.
 
+pub mod account;
 pub mod batch;
 pub mod budget;
 pub mod cards;
 pub mod claude;
 pub mod coach;
 pub mod facts;
+#[cfg(test)]
+pub(crate) mod fake;
 pub mod import;
 pub mod listen;
 pub mod look;
@@ -23,6 +26,7 @@ pub mod prefs;
 pub mod review;
 pub mod score;
 pub mod secrets;
+pub mod service;
 pub mod terms;
 pub mod vet;
 pub mod voice;
@@ -1627,7 +1631,7 @@ mod tests {
         serve(server, reply, tx);
         let book = std::env::temp_dir().join(format!("openiv-api-{}-{}.json", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
         budget::Book::update(&book, |b| b.limit = limit).unwrap();
-        (rx, coach::Setup { url, book, key: Box::new(|| Ok(Some("sk-test".into()))) })
+        (rx, coach::Setup { url, book, key: Box::new(|| Ok(Some("sk-test".into()))), service: None })
     }
 
     fn stream(text: &str) -> String {

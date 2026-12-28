@@ -39,6 +39,7 @@ use crate::interview::{Agreed, Consent, Interview, Lang, Line, Log, Phase, Plan,
 use crate::settings::Settings;
 use crate::tcc::{self, Status};
 
+mod account_view;
 mod facts_view;
 mod score_view;
 
@@ -86,6 +87,9 @@ pub struct State {
     /// anew; None if the file is broken.
     book: Option<Book>,
     has_key: bool,
+    /// The service that this App was built for: see `account_view`.
+    #[allow(dead_code)]
+    backend: Option<crate::interview::service::Backend>,
     /// The key being typed in; gone once it is in the keychain.
     key: String,
     key_problem: Option<String>,
@@ -746,6 +750,7 @@ impl State {
             removing: None,
             book: None,
             has_key: false,
+            backend: crate::interview::service::Backend::real(),
             key: String::new(),
             key_problem: None,
             removing_key: false,

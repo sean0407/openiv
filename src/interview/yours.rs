@@ -1014,7 +1014,7 @@ pub(crate) mod stand {
         /// The key is made up.
         pub fn setup(&self) -> impl Fn() -> Setup + 'static {
             let (url, book) = (self.url.clone(), self.book.clone());
-            move || Setup { url: url.clone(), book: book.clone(), key: Box::new(|| Ok(Some("k".into()))) }
+            move || Setup { url: url.clone(), book: book.clone(), key: Box::new(|| Ok(Some("k".into()))), service: None }
         }
 
         pub fn asked(&self) -> Vec<Value> {

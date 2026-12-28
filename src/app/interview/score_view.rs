@@ -249,6 +249,43 @@ pub(in crate::app::interview) mod tests {
             w
         }
 
+        pub(in crate::app::interview) fn in_theme(self, dark: bool) -> Window {
+            self.ctx.set_theme(if dark { egui::Theme::Dark } else { egui::Theme::Light });
+            self
+        }
+
+        /// How much each text stands out from what is behind it: 1 is not at
+        /// all, 21 is black on white.
+        pub(in crate::app::interview) fn contrasts(&mut self, mut add: impl FnMut(&mut Ui)) -> Vec<(String, f32)> {
+            fn go(s: &egui::Shape, behind: &mut Vec<(egui::Rect, Color32)>, out: &mut Vec<(String, f32)>) {
+                let light = |c: Color32| {
+                    let c = egui::Rgba::from(c);
+                    0.2126 * c.r() + 0.7152 * c.g() + 0.0722 * c.b() + 0.05
+                };
+                match s {
+                    egui::Shape::Rect(r) if r.fill.a() > 0 => {
+                        let below = behind.iter().rev().find(|b| b.0.contains(r.rect.center())).map_or(Color32::BLACK, |b| b.1);
+                        behind.push((r.rect, theme::blend(below, r.fill)));
+                    }
+                    egui::Shape::Text(t) if !t.galley.text().trim().is_empty() => {
+                        let own = t.galley.job.sections[0].format.color;
+                        let color = t.override_text_color.unwrap_or(if own == Color32::PLACEHOLDER { t.fallback_color } else { own });
+                        let back = behind.iter().rev().find(|b| b.0.contains(t.visual_bounding_rect().center())).map_or(Color32::BLACK, |b| b.1);
+                        let (a, b) = (light(theme::blend(back, color)), light(back));
+                        out.push((t.galley.text().to_string(), a.max(b) / a.min(b)));
+                    }
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| go(s, behind, out)),
+                    _ => {}
+                }
+            }
+            self.settled(&mut add);
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.size)), time: Some(self.time + 0.3), ..Default::default() };
+            let shapes = self.ctx.run_ui(input, add).shapes;
+            let (mut behind, mut out) = (vec![], vec![]);
+            shapes.iter().for_each(|s| go(&s.shape, &mut behind, &mut out));
+            out
+        }
+
         pub(in crate::app::interview) fn click(&mut self, pos: egui::Pos2, mut add: impl FnMut(&mut Ui)) {
             let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
             for e in [egui::Event::PointerMoved(pos), button(true), button(false)] {

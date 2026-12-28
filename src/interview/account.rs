@@ -1,0 +1,489 @@
+//! The account at the service, in a build that has one (see `service`): signing
+//! in with the browser, the credentials, who it is, signing out.
+//!
+//! **Not built yet**: what is here says what it will do, and every function
+//! answers [`Trouble::Unbuilt`]. That one goes once all of it is there. The
+//! other side is the service's contract ("HTTP" and "登入規則").
+//!
+//! **Signing in** ([`Account::sign_in`])
+//! - It listens on 127.0.0.1 only, at a port of the Mac's choice, and has `open`
+//!   show `<service>/v1/auth/start?challenge=…&port=…&state=…` in the browser.
+//!   `challenge` is the S256 of a verifier (RFC 7636: 43 to 128 letters, digits,
+//!   `-._~`), and `state` has 16 to 128 letters, digits, `-` and `_`. Both are
+//!   new each time and come from the system's random numbers. The verifier is in
+//!   no address.
+//! - `GET /?code=…&state=…` with that very state brings the code. With another
+//!   state the code is thrown away and never sent, and it ends with
+//!   [`Trouble::Refused`]. Anything else that is asked for, such as
+//!   `/favicon.ico`, gets a 404 and changes nothing.
+//! - The browser gets a short page that says to go back to the App. Neither the
+//!   code nor the state is on it.
+//! - The code goes to `POST /v1/auth/token` with the verifier. After a 503 the
+//!   same code goes again, three times at most in all; after a 400 it doesn't
+//!   ([`Trouble::Refused`]).
+//! - After `patience` without the browser it is [`Trouble::Late`], within a
+//!   second of `stop` [`Trouble::Cancelled`]. However it ends, nothing listens
+//!   any more, and it can be tried again.
+//! - If the credentials can't be kept it is [`Trouble::Keychain`], and nobody is
+//!   signed in.
+//!
+//! **The credentials**
+//! - Both, and when the first runs out, are only in the [`Store`]: the login
+//!   keychain, through `claude::Key`; no test gets there. They are in no file, no
+//!   log, no error, no `{:?}` and no program's arguments: so no curl, and the
+//!   browser isn't opened by a command that is given the address.
+//! - [`Account::access`] renews the first one when it has a minute or less left,
+//!   by `now` (milliseconds since 1970). Only one renewal at a time: who comes
+//!   meanwhile waits for it and gets the same one. The new ones are in the
+//!   store before anybody uses them.
+//! - A 401 for one that should still do (this Mac's clock may be wrong) has it
+//!   renewed once, and what was asked is asked once more. A second 401 is
+//!   [`Trouble::SignedOut`].
+//! - A 401 for the renewal itself, or no answer to it that may have been lost on
+//!   the way, is [`Trouble::SignedOut`]: the store is emptied, and the person signs
+//!   in again. At most one more try goes before that. A 503, or no
+//!   connection in the first place, changes nothing: later it works again.
+//!
+//! **Signing out** empties the store in any case, also when the service can't be
+//! told; then that is what it returns.
+
+#![allow(dead_code)]
+
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
+
+use anyhow::Result;
+
+use super::service::{Service, Trouble};
+
+/// Something that is never to be seen, not even by `{:?}`.
+#[derive(Clone, PartialEq)]
+pub struct Secret(String);
+
+impl Secret {
+    pub fn new(text: String) -> Secret {
+        Secret(text)
+    }
+
+    /// For the header of a request, and nothing else.
+    pub fn open(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("…")
+    }
+}
+
+/// Where the credentials are kept, as one text.
+pub trait Store: Send + Sync {
+    /// Without reading it, so macOS doesn't ask.
+    fn exists(&self) -> bool;
+    fn read(&self) -> Result<Option<String>>;
+    fn save(&self, text: &str) -> Result<()>;
+    fn remove(&self) -> Result<()>;
+}
+
+/// Milliseconds since 1970.
+pub type Now = Arc<dyn Fn() -> u64 + Send + Sync>;
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Me {
+    pub id: String,
+    pub email: String,
+    pub interviews_left: u32,
+}
+
+/// The one of this Mac. A clone is the same one.
+#[derive(Clone)]
+pub struct Account {
+    service: Service,
+    store: Arc<dyn Store>,
+    now: Now,
+}
+
+impl std::fmt::Debug for Account {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("Account")
+    }
+}
+
+impl Account {
+    pub fn new(service: Service, store: Arc<dyn Store>, now: Now) -> Account {
+        Account { service, store, now }
+    }
+
+    pub fn signed_in(&self) -> bool {
+        false
+    }
+
+    /// `open` shows an address in the browser. Takes as long as the person does.
+    pub fn sign_in(&self, _open: &dyn Fn(&str) -> Result<()>, _patience: Duration, _stop: &AtomicBool) -> Result<(), Trouble> {
+        Err(Trouble::Unbuilt)
+    }
+
+    /// What goes behind "Bearer", good for another minute at least.
+    pub fn access(&self) -> Result<Secret, Trouble> {
+        Err(Trouble::Unbuilt)
+    }
+
+    pub fn me(&self) -> Result<Me, Trouble> {
+        Err(Trouble::Unbuilt)
+    }
+
+    pub fn sign_out(&self) -> Result<(), Trouble> {
+        Err(Trouble::Unbuilt)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+    use std::sync::atomic::Ordering;
+    use std::sync::Mutex;
+    use std::time::Instant;
+
+    use super::super::fake::{Fake, Plan, param};
+    use super::*;
+
+    const SOON: Duration = Duration::from_secs(5);
+
+    fn go() -> AtomicBool {
+        AtomicBool::new(false)
+    }
+
+    fn port_of(url: &str) -> u16 {
+        param(url, "port").expect("a port").parse().expect("a number")
+    }
+
+    fn listens(at: SocketAddr) -> bool {
+        TcpStream::connect_timeout(&at, Duration::from_millis(500)).is_ok()
+    }
+
+    fn here(port: u16) -> SocketAddr {
+        SocketAddr::from((Ipv4Addr::LOCALHOST, port))
+    }
+
+    #[test]
+    fn signing_in_goes_by_the_contract() {
+        let f = Fake::new();
+        let a = f.account();
+        assert!(!a.signed_in());
+        let urls = Mutex::new(vec![]);
+        let open = |url: &str| {
+            urls.lock().unwrap().push(url.to_string());
+            f.browse(url)
+        };
+        for _ in 0..2 {
+            assert_eq!(a.sign_in(&open, SOON, &go()), Ok(()));
+        }
+        assert!(a.signed_in());
+        let urls = urls.lock().unwrap().clone();
+        let sent = f.asked("token");
+        assert_eq!((urls.len(), sent.len()), (2, 2));
+        let mut verifiers = vec![];
+        for (url, sent) in urls.iter().zip(&sent) {
+            // That the challenge is its S256 is what the stand-in goes by.
+            let v = sent.body["verifier"].as_str().unwrap().to_string();
+            assert!((43..=128).contains(&v.len()) && v.chars().all(|c| c.is_ascii_alphanumeric() || "-._~".contains(c)), "{} letters", v.len());
+            let state = param(url, "state").unwrap();
+            assert!((16..=128).contains(&state.len()) && state.chars().all(|c| c.is_ascii_alphanumeric() || "-_".contains(c)), "{state}");
+            assert!(url.starts_with(&format!("{}/v1/auth/start?", f.url)) && !url.contains(&v), "{url}");
+            assert!(!listens(here(port_of(url))), "nothing listens any more");
+            verifiers.push(v);
+        }
+        assert_ne!(verifiers[0], verifiers[1]);
+        assert_ne!(param(&urls[0], "state"), param(&urls[1], "state"));
+        for (page, url) in f.pages().iter().zip(&urls) {
+            assert!(page.starts_with("HTTP/1.1 200") && !page.contains("code-fake") && !page.contains(&param(url, "state").unwrap()), "{page}");
+        }
+        assert_eq!(a.me(), Ok(Me { id: "user-1".into(), email: "me@example.com".into(), interviews_left: 5 }));
+        // As after the App was opened again.
+        assert!(f.account().signed_in() && f.account().me().is_ok());
+    }
+
+    #[test]
+    fn a_code_with_another_state_is_thrown_away() {
+        let f = Fake::new();
+        let a = f.account();
+        let r = a.sign_in(&|url| f.come_back(port_of(url), "/?code=code-fake-9&state=another-state-of-32-letters-0000"), Duration::from_secs(2), &go());
+        assert_eq!(r, Err(Trouble::Refused));
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(f.asked("token").is_empty() && !a.signed_in() && f.kept().is_none());
+        // What a browser asks for besides changes nothing.
+        let r = a.sign_in(&|url| f.come_back(port_of(url), "/favicon.ico").and_then(|_| f.browse(url)), SOON, &go());
+        assert_eq!((r, a.signed_in()), (Ok(()), true));
+    }
+
+    /// Of this Mac, but for 127.0.0.1.
+    fn other_addresses() -> Vec<Ipv4Addr> {
+        let mut all = vec![];
+        // SAFETY: the list is walked to its end and then freed.
+        unsafe {
+            let mut first = std::ptr::null_mut::<libc::ifaddrs>();
+            assert_eq!(libc::getifaddrs(&mut first), 0);
+            let mut at = first;
+            while !at.is_null() {
+                let a = (*at).ifa_addr;
+                if !a.is_null() && (*a).sa_family as i32 == libc::AF_INET {
+                    let ip = Ipv4Addr::from(u32::from_be((*a.cast::<libc::sockaddr_in>()).sin_addr.s_addr));
+                    if !ip.is_loopback() {
+                        all.push(ip);
+                    }
+                }
+                at = (*at).ifa_next;
+            }
+            libc::freeifaddrs(first);
+        }
+        all
+    }
+
+    #[test]
+    fn it_only_listens_on_this_mac() {
+        let f = Fake::new();
+        let seen = Mutex::new(None);
+        let r = f.account().sign_in(
+            &|url| {
+                let port = port_of(url);
+                let open: Vec<_> = other_addresses().into_iter().filter(|ip| listens(SocketAddr::from((*ip, port)))).collect();
+                *seen.lock().unwrap() = Some((open, listens(SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port)))));
+                f.browse(url)
+            },
+            SOON,
+            &go(),
+        );
+        assert_eq!(r, Ok(()));
+        assert_eq!(seen.into_inner().unwrap(), Some((vec![], false)), "nobody else on the network gets there");
+    }
+
+    #[test]
+    fn a_browser_that_never_comes_back_is_given_up() {
+        let f = Fake::new();
+        let a = f.account();
+        let port = Mutex::new(0);
+        let note = |url: &str| {
+            *port.lock().unwrap() = port_of(url);
+            Ok(())
+        };
+        let t = Instant::now();
+        assert_eq!(a.sign_in(&note, Duration::from_secs(1), &go()), Err(Trouble::Late));
+        assert!((1.0..3.0).contains(&t.elapsed().as_secs_f64()), "{:?}", t.elapsed());
+        assert!(!listens(here(*port.lock().unwrap())), "nothing listens any more");
+        // One that connects and says nothing doesn't hold it up either.
+        let quiet = Mutex::new(None);
+        let t = Instant::now();
+        let r = a.sign_in(
+            &|url| {
+                *quiet.lock().unwrap() = Some(TcpStream::connect(here(port_of(url)))?);
+                Ok(())
+            },
+            Duration::from_secs(1),
+            &go(),
+        );
+        assert!(r == Err(Trouble::Late) && t.elapsed() < Duration::from_secs(3), "{r:?} after {:?}", t.elapsed());
+        assert_eq!(a.sign_in(&|url| f.browse(url), SOON, &go()), Ok(()), "and then it works");
+    }
+
+    #[test]
+    fn signing_in_can_be_cancelled_and_tried_again() {
+        let f = Fake::new();
+        let a = f.account();
+        let (stop, port) = (go(), Mutex::new(0));
+        let t = Instant::now();
+        let r = std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(400));
+                stop.store(true, Ordering::SeqCst);
+            });
+            a.sign_in(
+                &|url| {
+                    *port.lock().unwrap() = port_of(url);
+                    Ok(())
+                },
+                Duration::from_secs(60),
+                &stop,
+            )
+        });
+        assert_eq!(r, Err(Trouble::Cancelled));
+        assert!(t.elapsed() < Duration::from_millis(1600), "{:?}", t.elapsed());
+        assert!(!listens(here(*port.lock().unwrap())) && !a.signed_in());
+        assert_eq!(a.sign_in(&|url| f.browse(url), SOON, &go()), Ok(()));
+    }
+
+    #[test]
+    fn a_code_goes_again_only_while_the_service_is_busy() {
+        let f = Fake::new();
+        let a = f.account();
+        f.plan("token", &[Plan::Say(503, "unavailable", None)]);
+        assert_eq!(a.sign_in(&|url| f.browse(url), SOON, &go()), Ok(()));
+        let sent = f.asked("token");
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0].body, sent[1].body, "the same code");
+        // It is void after that.
+        let f = Fake::new();
+        f.plan("token", &[Plan::Say(400, "bad_request", None)]);
+        assert_eq!(f.account().sign_in(&|url| f.browse(url), SOON, &go()), Err(Trouble::Refused));
+        assert_eq!(f.asked("token").len(), 1);
+        // And it doesn't go on for ever.
+        let f = Fake::new();
+        f.always("token", Plan::Say(503, "unavailable", None));
+        assert_eq!(f.account().sign_in(&|url| f.browse(url), Duration::from_secs(20), &go()), Err(Trouble::Unavailable));
+        assert!((2..=3).contains(&f.asked("token").len()), "{}", f.asked("token").len());
+        assert!(!f.account().signed_in());
+    }
+
+    #[test]
+    fn credentials_are_nowhere_but_in_the_store() {
+        let f = Fake::new();
+        let a = f.account();
+        a.sign_in(&|url| f.browse(url), SOON, &go()).unwrap();
+        let access = a.access().unwrap();
+        assert!(access.open().starts_with("access-fake") && f.kept().is_some_and(|t| t.contains("refresh-fake")));
+        let b = f.backend();
+        // While a call is under way, in which it is.
+        f.plan("me", &[Plan::Late(Duration::from_millis(1500))]);
+        let args = std::thread::scope(|s| {
+            let me = s.spawn(|| a.me());
+            std::thread::sleep(Duration::from_millis(500));
+            let out = std::process::Command::new("/bin/ps").args(["-axww", "-o", "args="]).output().unwrap();
+            me.join().unwrap().unwrap();
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        });
+        f.always("me", Plan::Say(401, "signed_out", None));
+        f.always("refresh", Plan::Say(401, "signed_out", None));
+        let trouble = a.me().unwrap_err();
+        let said = format!("{access:?} {a:?} {b:?} {trouble:?} {}", trouble.text());
+        for (what, text) in [("a program's arguments", &args), ("what it says of itself", &said), ("files", &f.files())] {
+            assert!(!["access-fake", "refresh-fake", "code-fake"].iter().any(|w| text.contains(w)), "in {what}");
+        }
+        // Nothing that could: a program's arguments are for all to see.
+        for (file, src) in [("account", include_str!("account.rs")), ("service", include_str!("service.rs"))] {
+            let src = src.split("#[cfg(test)]\nmod tests").next().unwrap();
+            assert!(!src.contains("Command::new"), "{file}.rs starts a program");
+        }
+    }
+
+    #[test]
+    fn only_one_renewal_at_a_time() {
+        let f = Fake::new();
+        let a = f.signed_in();
+        f.later(Duration::from_secs(3600));
+        f.plan("refresh", &[Plan::Late(Duration::from_millis(500))]);
+        let got: Vec<_> = std::thread::scope(|s| {
+            let all: Vec<_> = (0..8).map(|_| s.spawn(|| a.access())).collect();
+            all.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        assert!(got[0].is_ok() && got.iter().all(|g| *g == got[0]), "{got:?}");
+        assert_eq!(f.asked("refresh").len(), 1);
+        assert!(a.me().is_ok() && a.signed_in());
+    }
+
+    #[test]
+    fn it_is_renewed_before_it_runs_out_and_kept_first() {
+        let f = Fake::new();
+        let a = f.signed_in();
+        a.me().unwrap();
+        // It lasts for 15 minutes.
+        f.later(Duration::from_secs(10 * 60));
+        a.me().unwrap();
+        assert_eq!(f.asked("refresh").len(), 0, "five minutes left are enough");
+        f.later(Duration::from_secs(4 * 60 + 30));
+        a.me().unwrap();
+        assert_eq!(f.asked("refresh").len(), 1, "half a minute isn't");
+        // The App is gone right after: the next one goes on from the store.
+        f.later(Duration::from_secs(3600));
+        let old = f.kept();
+        a.access().unwrap();
+        assert_ne!(f.kept(), old);
+        f.later(Duration::from_secs(3600));
+        assert!(f.account().me().is_ok(), "the old one would have signed it out");
+    }
+
+    #[test]
+    fn a_renewal_that_got_lost_means_signing_in_again() {
+        let f = Fake::new();
+        let a = f.signed_in();
+        f.later(Duration::from_secs(3600));
+        f.plan("refresh", &[Plan::Lose]);
+        assert_eq!(a.access(), Err(Trouble::SignedOut));
+        assert!((1..=2).contains(&f.asked("refresh").len()));
+        assert!(!a.signed_in() && f.kept().is_none(), "what is left of it is of no use");
+        assert_eq!(a.me(), Err(Trouble::SignedOut));
+        assert_eq!(a.sign_in(&|url| f.browse(url), SOON, &go()), Ok(()));
+        assert!(a.me().is_ok());
+    }
+
+    #[test]
+    fn a_service_that_is_away_signs_nobody_out() {
+        let f = Fake::new();
+        let a = f.signed_in();
+        f.later(Duration::from_secs(3600));
+        f.plan("refresh", &[Plan::Say(503, "unavailable", None)]);
+        let first = a.access();
+        assert!(matches!(first, Err(Trouble::Unavailable)) || first.is_ok(), "{first:?}");
+        assert!(a.signed_in() && a.me().is_ok());
+        // Nobody there at all.
+        let store = f.store();
+        let away = Account::new(Service::at("http://127.0.0.1:1").unwrap(), store, f.now());
+        f.later(Duration::from_secs(3600));
+        assert_eq!(away.access(), Err(Trouble::NoConnection));
+        assert!(away.signed_in() && a.me().is_ok());
+    }
+
+    #[test]
+    fn a_clock_that_is_wrong_signs_nobody_out() {
+        let f = Fake::new();
+        let a = f.signed_in();
+        // Only the service knows that an hour went by.
+        f.service_later(Duration::from_secs(3600));
+        assert!(a.me().is_ok());
+        assert_eq!((f.asked("me").len(), f.asked("refresh").len()), (2, 1));
+        // It was signed out from elsewhere: no use in asking on and on.
+        f.always("me", Plan::Say(401, "signed_out", None));
+        assert_eq!(a.me(), Err(Trouble::SignedOut));
+        assert!(f.asked("me").len() <= 4 && f.asked("refresh").len() <= 2);
+    }
+
+    #[test]
+    fn signing_out_leaves_nothing_here() {
+        let f = Fake::new();
+        let a = f.signed_in();
+        assert_eq!(a.sign_out(), Ok(()));
+        assert!(!a.signed_in() && f.kept().is_none());
+        assert_eq!(f.asked("logout").len(), 1);
+        assert!(f.asked("logout")[0].bearer.as_deref().is_some_and(|b| b.starts_with("access-fake")));
+        assert_eq!(a.me(), Err(Trouble::SignedOut));
+        // The service can't be told.
+        let a = f.signed_in();
+        f.always("logout", Plan::Say(503, "unavailable", None));
+        assert_eq!(a.sign_out(), Err(Trouble::Unavailable));
+        assert!(!a.signed_in() && f.kept().is_none());
+    }
+
+    #[test]
+    fn without_the_keychain_nobody_is_signed_in() {
+        struct Broken;
+        impl Store for Broken {
+            fn exists(&self) -> bool {
+                false
+            }
+            fn read(&self) -> Result<Option<String>> {
+                Ok(None)
+            }
+            fn save(&self, _: &str) -> Result<()> {
+                anyhow::bail!("the keychain refused (-1)")
+            }
+            fn remove(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+        let f = Fake::new();
+        let a = Account::new(Service::at(&f.url).unwrap(), Arc::new(Broken), f.now());
+        assert_eq!(a.sign_in(&|url| f.browse(url), SOON, &go()), Err(Trouble::Keychain));
+        assert!(!a.signed_in());
+        assert_eq!(a.me(), Err(Trouble::SignedOut));
+    }
+}
