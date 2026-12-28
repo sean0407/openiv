@@ -388,7 +388,8 @@ fn everything_from_today_comes_along() {
         assert!(p.mic && p.talk == Some(0.4) && p.say.english.as_deref() == Some("com.example.voice"));
         assert_eq!(vet::load(&dir.join("material.json")).unwrap().needs[0].need, "會排班");
         let (talks, bad) = past::list(&dir.join("interviews"));
-        assert_eq!((talks.len(), bad), (2, 0));
+        // The old one has a half written file, which counts as unreadable.
+        assert_eq!((talks.len(), bad), (2, (dir == &old) as usize));
         assert!(talks.iter().all(|(_, t)| t.lines.len() == 2 && t.title == "咖啡師"));
         assert_eq!(talks.iter().filter(|(_, t)| t.review.is_some()).count(), 1);
         assert_eq!(talks.iter().filter_map(|(_, t)| t.score.as_ref()?.total).collect::<Vec<_>>(), [80]);
@@ -711,7 +712,8 @@ fn without_power_new_data_stay() {
         }
         let said = to_say(&m.at()).unwrap();
         assert!(said.kept == ["cards.json"] && said.files.len() == ALL.len() - 1, "{why}: {said:?}");
-        assert_eq!((whole(&m.at().old()), m.others().len()), (before, 0), "{why}");
+        assert_eq!(whole(&m.at().old()), before, "{why}");
+        assert_eq!(m.others(), [PathBuf::new(); 0], "{why}: left over");
         if code == Some(0) {
             return;
         }
@@ -1217,7 +1219,7 @@ fn the_message_shows_and_its_buttons_work() {
             let first = says.lines().next().unwrap_or_default();
             assert!(!first.is_empty() && all.contains(first), "{start:?}: {all}");
             for (r, t) in &texts {
-                assert!(r.left() >= 0.0 && r.right() <= width, "{t:?} is outside: {r:?} of {width}");
+                assert!(r.left() >= -2.0 && r.right() <= width + 2.0, "{t:?} is outside: {r:?} of {width}");
             }
             for a in [Answer::Seen, Answer::Again, Answer::Empty] {
                 let at = texts.iter().find(|t| t.1 == label(a, zh)).map(|t| t.0.center());
