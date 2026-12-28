@@ -125,7 +125,7 @@ pub fn parse_config(desc: &[u8]) -> Option<VideoControl> {
     vc
 }
 
-/// A camera-terminal control OpenIV offers.
+/// A camera-terminal control OpenWhy offers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Control {
@@ -838,7 +838,7 @@ impl Requests for IoUsbDevice {
     }
 }
 
-/// `openiv camera-controls`: list each camera's hardware controls, or set
+/// `openwhy camera-controls`: list each camera's hardware controls, or set
 /// some on one camera (`sets` as `control=value`). Prints the raw
 /// configuration descriptor in hex with `dump`.
 pub fn cli(sel: Option<&str>, sets: &[String], dump: bool) -> anyhow::Result<()> {
@@ -847,7 +847,7 @@ pub fn cli(sel: Option<&str>, sets: &[String], dump: bool) -> anyhow::Result<()>
     let picked: Vec<_> =
         cams.iter().filter(|d| lower.as_ref().is_none_or(|l| d.id.to_lowercase() == *l || d.name.to_lowercase().contains(l.as_str()))).collect();
     if picked.is_empty() {
-        anyhow::bail!("no camera matches (see `openiv devices`)");
+        anyhow::bail!("no camera matches (see `openwhy devices`)");
     }
     if !sets.is_empty() && picked.len() != 1 {
         anyhow::bail!("name one camera to set controls on");
@@ -923,7 +923,7 @@ mod tests {
     use std::collections::HashMap;
 
     /// A DJI Osmo Pocket 3's configuration descriptor, read from the camera
-    /// (`openiv camera-controls osmo --dump`).
+    /// (`openwhy camera-controls osmo --dump`).
     const OSMO: &[u8] = include_bytes!("../testdata/osmo-pocket-3-config-descriptor.bin");
 
     #[test]

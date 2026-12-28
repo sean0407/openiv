@@ -304,7 +304,7 @@ mod tests {
     #[test]
     fn cards_are_kept_private_and_a_broken_file_is_not_replaced() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("openiv-cards-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("openwhy-cards-{}", std::process::id()));
         let path = dir.join("cards.json");
         assert_eq!(load(&path).unwrap(), vec![]);
         let c = cards();

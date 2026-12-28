@@ -423,7 +423,7 @@ mod tests {
     use crate::interview::service::Trouble;
 
     /// What may be in English.
-    const NAMES: [&str; 7] = ["Google", "Mac", "AI", "Email", "me@example.com", LONG, "OpenIV"];
+    const NAMES: [&str; 7] = ["Google", "Mac", "AI", "Email", "me@example.com", LONG, "OpenWhy"];
     const LONG: &str = "somebody-with-a-rather-long-name@a-department.example.com";
     const WAIT: &str = "等待瀏覽器完成登入…";
     const FOR_GOOD: &str = "永久刪除";
@@ -830,7 +830,7 @@ mod tests {
             st.unfolded = true;
             let check = |what: &str, text: String, times: usize| {
                 let n = text.matches(BY_WAY[english as usize]).count();
-                assert!(if free { n == times } else { n == 0 && !text.contains("OpenWhy") }, "{what}: {n} times in {text}");
+                assert!(if free { n == times } else { n == 0 && !["OpenWhy 的服務", "OpenWhy's service"].iter().any(|s| text.contains(s)) }, "{what}: {n} times in {text}");
             };
             // The job, both that they agree to, the practice, and the six questions.
             check("the page before an interview", all(&w().settled(|ui| prepare(ui, &mut st))), 5);

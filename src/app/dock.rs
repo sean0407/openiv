@@ -66,7 +66,7 @@ pub struct Tile {
 
 impl Tile {
     /// Show `icon` with `badge` (the recorded time; empty = none). The first
-    /// one also covers `openiv gui` outside the bundle and a stale Dock
+    /// one also covers `openwhy gui` outside the bundle and a stale Dock
     /// cache.
     pub fn show(&mut self, icon: Icon, badge: &str) {
         if self.icon == Some(icon) && self.badge == badge {

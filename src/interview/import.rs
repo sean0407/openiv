@@ -136,7 +136,7 @@ impl Temp {
     fn new() -> Result<Temp> {
         use std::os::unix::fs::OpenOptionsExt;
         static N: AtomicU32 = AtomicU32::new(0);
-        let path = std::env::temp_dir().join(format!("openiv-page-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+        let path = std::env::temp_dir().join(format!("openwhy-page-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
         std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&path)?;
         Ok(Temp(path))
     }
@@ -670,7 +670,7 @@ impl Reading {
     }
 }
 
-/// `openiv import-check FILE|ADDRESS`: print what is read, and the drafts.
+/// `openwhy import-check FILE|ADDRESS`: print what is read, and the drafts.
 pub fn check(from: &str, cloud: bool) -> Result<()> {
     let page = if from.contains("://") { read_url(from)? } else { read_file(Path::new(from))? };
     println!("{}\n== {} letters, {} masked, cut: {}, at most ${:.3}", page.text, page.text.chars().count(), page.masked, page.cut, most(&page.text, false));
@@ -715,7 +715,7 @@ mod tests {
 
     #[test]
     fn what_cant_be_read_says_so() {
-        let dir = std::env::temp_dir().join(format!("openiv-import-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("openwhy-import-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         for (name, bytes) in [("a.pdf", &b"no pdf"[..]), ("b.docx", b"PK"), ("c.txt", &[0xa4, 0xa4, 0xa4, 0xe5]), ("d.exe", b"x"), ("e.txt", b"short")] {
             std::fs::write(dir.join(name), bytes).unwrap();
@@ -866,7 +866,7 @@ mod tests {
             + &ev(json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 100}}))
             + &ev(json!({"type": "message_stop"}));
         let run = |name: &str, url: String, limit: f64| {
-            let book = std::env::temp_dir().join(format!("openiv-import-{}-{name}.json", std::process::id()));
+            let book = std::env::temp_dir().join(format!("openwhy-import-{}-{name}.json", std::process::id()));
             super::super::budget::Book::update(&book, |b| b.limit = limit).unwrap();
             let o = Organizer::with(Setup { url, book: book.clone(), key: Box::new(|| Ok(Some("k".into()))), service: None }, CV.into(), false, Arc::new(|| {}));
             let t = std::time::Instant::now();
@@ -899,7 +899,7 @@ mod tests {
         let answer = "T: 維運\n- 帶 8 人維運 || 密碼：［已移除］，帶 8 人維運\n- 每月 3 萬通 || 做客服，每月 3 萬通\n- 成功率 99% || 成功率 99%\n- 密碼 Sunny2024 || 密碼：Sunny2024!，帶 8 人維運\n";
         let body = ev(json!({"type": "content_block_delta", "delta": {"type": "text_delta", "text": answer}})) + &ev(json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 9}})) + &ev(json!({"type": "message_stop"}));
         let (url, asked) = hearing(format!("HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n{body}"));
-        let book = std::env::temp_dir().join(format!("openiv-import-{}-secret.json", std::process::id()));
+        let book = std::env::temp_dir().join(format!("openwhy-import-{}-secret.json", std::process::id()));
         super::super::budget::Book::update(&book, |b| b.limit = 200.0).unwrap();
         for _ in 0..2 {
             let o = Organizer::with(Setup { url: url.clone(), book: book.clone(), key: Box::new(|| Ok(Some("k".into()))), service: None }, cv.clone(), false, Arc::new(|| {}));

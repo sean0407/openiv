@@ -1,13 +1,13 @@
 [package]
 publish = false
-name = "openiv"
+name = "openwhy"
 version = "0.4.1"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "Personal screen and camera recorder for macOS, based on rec-rs"
 
 [[bin]]
-name = "openiv"
+name = "openwhy"
 path = "src/main.rs"
 
 [dependencies]

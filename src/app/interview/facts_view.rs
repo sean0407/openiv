@@ -16,7 +16,7 @@
 //!   there is no button for all of them. Each says that Claude put it in its own
 //!   words and is to be held against the line below it; and above the first one it
 //!   says not to remember other people's private details or company secrets, which
-//!   OpenIV can't tell. What clashes stands right there, with the
+//!   OpenWhy can't tell. What clashes stands right there, with the
 //!   other line. A confirmed one becomes one line, one that is left out too. If it
 //!   can't be remembered it says why, and what they typed is still there.
 //!   Leaving (New Interview, closing the window) forgets what isn't confirmed.
@@ -84,8 +84,8 @@
 //! 有些你說的話沒有送出：內容太多，或同一句裡夾著對方說的話。
 //! Lines that looked like a password or private details and weren't sent to the AI: {}
 //! 有 {} 行像密碼或個資，沒有送給 AI。
-//! Please don't remember other people's private details or company secrets. OpenIV can't tell them.
-//! 別人的個資和公司機密請不要記住，OpenIV 判斷不出來。
+//! Please don't remember other people's private details or company secrets. OpenWhy can't tell them.
+//! 別人的個資和公司機密請不要記住，OpenWhy 判斷不出來。
 //! Claude put this in its own words. Compare it with what you said.
 //! 這句是 AI 改寫，請對照你說的話。
 //! Claude didn't finish, so some facts may be missing.
@@ -386,7 +386,7 @@ pub(super) fn after(ui: &mut Ui, d: &mut Desk, agreed: Option<Agreed>, log: &Log
     if !d.items.is_empty() {
         small(ui, t("These are only possible facts. Confirm what really happened: what you read aloud from a suggestion may be here too. What you don't confirm is gone when you leave."));
         ui.add_space(4.0);
-        small(ui, t("Please don't remember other people's private details or company secrets. OpenIV can't tell them."));
+        small(ui, t("Please don't remember other people's private details or company secrets. OpenWhy can't tell them."));
         ui.add_space(6.0);
     }
     let known = d.known(cards);
@@ -770,7 +770,7 @@ mod tests {
             let home = Home::new();
             let (mut d, mut a) = (Desk::new(home.store()), After::new(&p, width));
             let seen = a.found(&mut d);
-            neat_but(&seen, width, &["OpenIV", "AI"]);
+            neat_but(&seen, width, &["OpenWhy", "AI"]);
             let text = all(&seen);
             for m in MINE {
                 assert_eq!(text.matches(&format!("你說的：「{m}」")).count(), 1, "the whole line: {text}");
@@ -830,12 +830,12 @@ mod tests {
         a.found(&mut d);
         a.write(&mut d, "我會潛水和攝影", "找我請打 0912-345-678");
         let seen = a.click(&mut d, YES, 2);
-        neat_but(&seen, 360.0, &["Email", "OpenIV", "AI"]);
+        neat_but(&seen, 360.0, &["Email", "OpenWhy", "AI"]);
         assert!(all(&seen).contains("請先拿掉") && all(&seen).contains("0912-345-678") && count(&seen, YES) == 3, "{}", all(&seen));
         a.write(&mut d, "找我請打 0912-345-678", "我會潛水，也會攝影");
         home.put("{\"version\":1,");
         let seen = a.click(&mut d, YES, 2);
-        neat_but(&seen, 360.0, &["OpenIV", "AI"]);
+        neat_but(&seen, 360.0, &["OpenWhy", "AI"]);
         assert!(all(&seen).contains("記憶檔已損壞") && all(&seen).contains("我會潛水，也會攝影") && count(&seen, YES) == 3, "{}", all(&seen));
         home.store().clear().unwrap();
         let seen = a.click(&mut d, YES, 2);
@@ -897,8 +897,8 @@ mod tests {
             let home = Home::new();
             let (mut d, mut a) = (Desk::new(home.store()), After::new(&p, width));
             let seen = a.found(&mut d);
-            neat_but(&seen, width, &["OpenIV", "AI"]);
-            let (own, others) = ("這句是 AI 改寫，請對照你說的話。", "別人的個資和公司機密請不要記住，OpenIV 判斷不出來。");
+            neat_but(&seen, width, &["OpenWhy", "AI"]);
+            let (own, others) = ("這句是 AI 改寫，請對照你說的話。", "別人的個資和公司機密請不要記住，OpenWhy 判斷不出來。");
             assert_eq!((count(&seen, own), count(&seen, others)), (3, 1), "{}", all(&seen));
             // Before the first button, and each between its text and the line.
             assert!(at(&seen, others, 0).y < at(&seen, YES, 0).y);
@@ -922,13 +922,13 @@ mod tests {
             let home = Home::new();
             let (mut d, mut a) = (Desk::new(home.store()), After::new(&p, width));
             let seen = a.found(&mut d);
-            neat_but(&seen, width, &["OpenIV", "AI", "Mac"]);
+            neat_but(&seen, width, &["OpenWhy", "AI", "Mac"]);
             let text = all(&seen);
             assert!(text.contains(cut) && text.contains(first) && count(&seen, "再試一次") == 0, "{text}");
             assert_eq!(count(&seen, YES), 2);
             a.click(&mut d, YES, 1);
             let seen = a.click(&mut d, NO, 0);
-            neat_but(&seen, width, &["OpenIV", "AI", "Mac"]);
+            neat_but(&seen, width, &["OpenWhy", "AI", "Mac"]);
             let text = all(&seen);
             assert!(text.contains(cut) && !text.contains(first) && count(&seen, "再試一次") == 1, "{text}");
             let says = dollars(&text, "最多再花 US$");
@@ -1113,7 +1113,7 @@ mod tests {
 
     #[test]
     fn a_file_that_cant_be_read_says_so_and_can_be_deleted() {
-        for (bytes, says) in [("{\"version\":1,\"facts\":[{\"text\":\"潛水", "記憶檔已損壞"), ("{\"version\":2,\"facts\":[]}", "較新版的 OpenIV")] {
+        for (bytes, says) in [("{\"version\":1,\"facts\":[{\"text\":\"潛水", "記憶檔已損壞"), ("{\"version\":2,\"facts\":[]}", "較新版的 OpenWhy")] {
             for width in [360.0, 460.0] {
                 let home = Home::new();
                 home.put(bytes);
@@ -1122,10 +1122,10 @@ mod tests {
                 assert!(d.facts.is_empty() && d.trouble.is_some());
                 let mut w = Window::new(width, 9000.0);
                 let seen = w.settled(|ui| body(ui, "row", |ui| row(ui, &mut d)));
-                neat_but(&seen, width, &["OpenIV"]);
+                neat_but(&seen, width, &["OpenWhy"]);
                 assert!(all(&seen).contains(says), "{}", all(&seen));
                 let seen = see(&mut w, &mut d);
-                neat_but(&seen, width, &["OpenIV", "Time Machine", "Mac"]);
+                neat_but(&seen, width, &["OpenWhy", "Time Machine", "Mac"]);
                 assert!(all(&seen).contains(says) && !all(&seen).contains("還沒有記住任何事"), "{}", all(&seen));
                 assert_eq!(std::fs::read(home.store().dir.join("facts.json")).unwrap(), bytes.as_bytes());
                 press(&mut w, &mut d, "全部刪除…", 0);
@@ -1506,7 +1506,7 @@ mod tests {
         let mut st = State::new();
         st.for_test(cards());
         st.facts = desk(&home, &[("我會潛水和攝影", MINE[2])]);
-        // Another OpenIV remembered one meanwhile.
+        // Another OpenWhy remembered one meanwhile.
         home.store().confirm(&new("我帶過 3 個工讀生", MINE[1]), "我帶過 3 個工讀生").unwrap();
         let go = |st: &mut State| {
             st.consent = Consent { told: true, transcript: true, suggestions: true, cloud: false, screen: false, keep: false };

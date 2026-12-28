@@ -91,7 +91,7 @@ struct Ivars {
 
 define_class!(
     #[unsafe(super(NSObject))]
-    #[name = "OpenIVClaudeCalls"]
+    #[name = "OpenWhyClaudeCalls"]
     #[ivars = Ivars]
     struct Delegate;
 
@@ -497,13 +497,13 @@ unsafe extern "C" {
 #[derive(Clone, Copy)]
 pub struct Key(pub &'static str);
 
-pub const KEY: Key = Key("OpenIV Claude API key");
+pub const KEY: Key = Key("OpenWhy Claude API key");
 
 const NOT_FOUND: i32 = -25300;
 
 /// Of the test that writes an entry of its own.
 #[cfg(test)]
-const SELF_TEST: Key = Key("OpenIV self-test");
+const SELF_TEST: Key = Key("OpenWhy self-test");
 
 impl Key {
     /// Every way to the keychain begins here. In a test, the person's own key
@@ -648,7 +648,7 @@ mod tests {
     #[test]
     #[ignore = "ends the process"]
     fn asks_for_the_real_key() {
-        match std::env::var("OPENIV_ASK_THE_KEYCHAIN").as_deref() {
+        match std::env::var("OPENWHY_ASK_THE_KEYCHAIN").as_deref() {
             Ok("exists") => drop(KEY.exists()),
             Ok("read") => drop(std::thread::spawn(|| KEY.read()).join()),
             Ok("save") => drop(KEY.save("x")),
@@ -660,7 +660,7 @@ mod tests {
     #[test]
     fn no_test_gets_to_the_keychain() {
         for how in ["exists", "read", "save", "remove"] {
-            let out = std::process::Command::new(std::env::current_exe().unwrap()).args(["--ignored", "--exact", "--nocapture", "interview::claude::tests::asks_for_the_real_key"]).env("OPENIV_ASK_THE_KEYCHAIN", how).output().unwrap();
+            let out = std::process::Command::new(std::env::current_exe().unwrap()).args(["--ignored", "--exact", "--nocapture", "interview::claude::tests::asks_for_the_real_key"]).env("OPENWHY_ASK_THE_KEYCHAIN", how).output().unwrap();
             assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("asked the keychain"), "{how}");
         }
         // Nobody else calls it by its own functions.

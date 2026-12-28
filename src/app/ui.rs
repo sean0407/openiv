@@ -101,7 +101,7 @@ pub fn main_window(ui: &mut Ui, st: &mut State) {
         .frame(egui::Frame::NONE.fill(p.window).inner_margin(Margin::symmetric(12, 0)))
         .show(ui, |ui| {
             toolbar(ui, |ui| {
-                ui.label(RichText::new(t("OpenIV")).font(theme::semibold(BODY)));
+                ui.label(RichText::new(t("OpenWhy")).font(theme::semibold(BODY)));
                 ui.add_space(6.0);
                 if st.finishing {
                     pill(ui, t("SAVING…"), p.control, p.secondary);
@@ -807,7 +807,7 @@ fn sources(ui: &mut Ui, st: &mut State) {
                 let text = if left < 60.0 { t("Disk full").to_string() } else { tf("{} of recording", &[&crate::disk::duration(left)]) };
                 ui.label(RichText::new(text).color(if low { RED } else { p.secondary }))
             })
-            .on_hover_text(t("At least this long at these settings. A quiet screen takes less room. OpenIV saves the file and stops before the disk is full."));
+            .on_hover_text(t("At least this long at these settings. A quiet screen takes less room. OpenWhy saves the file and stops before the disk is full."));
             w::divider(ui);
         }
         separate_controls(ui, &mut s, idle);
@@ -969,7 +969,7 @@ fn signed(v: f64, decimals: usize, unit: &str) -> String {
     format!("{v:+.decimals$}{unit}")
 }
 
-/// The picture settings of the camera in use (or selected): OpenIV's software
+/// The picture settings of the camera in use (or selected): OpenWhy's software
 /// adjustments, the camera's own hardware controls when it has any, the
 /// preview guides, and presets. Live: also while recording.
 fn camera_adjustments(ui: &mut Ui, st: &State, s: &mut Settings) {
@@ -999,7 +999,7 @@ fn camera_adjustments(ui: &mut Ui, st: &State, s: &mut Settings) {
         resp.changed()
     };
 
-    w::subhead(ui, "Picture", Some(("OpenIV", true, "Adjusted by OpenIV: in the preview and the recording")));
+    w::subhead(ui, "Picture", Some(("OpenWhy", true, "Adjusted by OpenWhy: in the preview and the recording")));
     let a = &mut lk.adjust;
     w::field(ui, "White bal.", LABEL_W, |ui| {
         let t = a.temperature;
@@ -1012,7 +1012,7 @@ fn camera_adjustments(ui: &mut Ui, st: &State, s: &mut Settings) {
     });
     w::field(ui, "Exposure", LABEL_W, |ui| {
         let e = a.exposure;
-        slider(ui, &mut a.exposure, look::EXPOSURE, 0.1, signed(e, 1, " EV"), true, "In stops, applied by OpenIV")
+        slider(ui, &mut a.exposure, look::EXPOSURE, 0.1, signed(e, 1, " EV"), true, "In stops, applied by OpenWhy")
     });
     for (label, v) in [("Brightness", &mut a.brightness), ("Contrast", &mut a.contrast), ("Saturation", &mut a.saturation)] {
         w::field(ui, label, LABEL_W, |ui| {
@@ -1030,7 +1030,7 @@ fn camera_adjustments(ui: &mut Ui, st: &State, s: &mut Settings) {
         slider(ui, &mut a.noise_reduction, look::NOISE, 0.5, text, true, "Noise reduction on top of the camera's own")
     });
     if running && hw.usb {
-        w::hint(ui, "OpenIV can't set shutter speed or ISO over USB. Use Exposure instead.");
+        w::hint(ui, "OpenWhy can't set shutter speed or ISO over USB. Use Exposure instead.");
     }
 
     // Hardware controls the camera answers for.
@@ -1098,7 +1098,7 @@ fn camera_adjustments(ui: &mut Ui, st: &State, s: &mut Settings) {
         let small = 64.0;
         let presets = [("Osmo studio (5600K)", 5600.0, ui.available_width() - small - 6.0), ("5000K", 5000.0, small)];
         for (label, k, width) in presets {
-            let tip = tf("White balance {} K, sharpness -1, autofocus, zebras and grid on; noise reduction off (OpenIV can't lower the camera's own). Zoom and roll stay.", &[&k]);
+            let tip = tf("White balance {} K, sharpness -1, autofocus, zebras and grid on; noise reduction off (OpenWhy can't lower the camera's own). Zoom and roll stay.", &[&k]);
             if ui.add(egui::Button::new(t(label)).min_size(vec2(width, 24.0))).on_hover_text(tip).clicked() {
                 lk = lk.osmo_studio(k);
                 if running && hw.get(Control::FocusAuto).is_some() {
@@ -1109,7 +1109,7 @@ fn camera_adjustments(ui: &mut Ui, st: &State, s: &mut Settings) {
     });
     let can_reset = lk != CameraLook::default() || (running && !hw.controls.is_empty());
     w::row(ui, "Defaults", |ui| {
-        let tip = "Back to the camera's own picture: OpenIV's adjustments off, the camera's controls to their defaults, guides off";
+        let tip = "Back to the camera's own picture: OpenWhy's adjustments off, the camera's controls to their defaults, guides off";
         if ui.add_enabled(can_reset, egui::Button::new(t("Reset"))).on_hover_text(t(tip)).clicked() {
             lk = CameraLook::default();
             if running {
@@ -1249,9 +1249,9 @@ fn updates(ui: &mut Ui, u: &super::updater::Status, cmds: &mut Vec<Cmd>, grid: &
         });
         ui.end_row();
         let state = match (&u.available, &u.last_check) {
-            _ if u.misplaced => t("Move OpenIV to the Applications folder to get updates.").to_string(),
+            _ if u.misplaced => t("Move OpenWhy to the Applications folder to get updates.").to_string(),
             _ if !u.works => t("This build can't update itself. Get new versions from GitHub.").to_string(),
-            (Some(v), _) if u.waiting => tf("{} is downloaded and installs when the Mac is idle or OpenIV quits.", &[v]),
+            (Some(v), _) if u.waiting => tf("{} is downloaded and installs when the Mac is idle or OpenWhy quits.", &[v]),
             (Some(v), _) => tf("{} is available", &[v]),
             (None, Some(at)) => tf("Last checked: {}", &[at]),
             (None, None) => t("Not checked yet").to_string(),
@@ -1277,6 +1277,12 @@ fn settings_form(ui: &mut Ui, st: &mut State) {
             s.localize_cards();
         }
         ui.end_row();
+        // Else it is among the updates.
+        if !st.update.listed {
+            ui.label(t("Version"));
+            ui.label(super::updater::version());
+            ui.end_row();
+        }
     });
 
     if let Some(now) = st.offer() {
@@ -1292,8 +1298,10 @@ fn settings_form(ui: &mut Ui, st: &mut State) {
         }
     }
 
-    section(ui, "UPDATES");
-    updates(ui, &st.update, &mut st.cmds, &grid);
+    if st.update.listed {
+        section(ui, "UPDATES");
+        updates(ui, &st.update, &mut st.cmds, &grid);
+    }
 
     section(ui, "OUTPUT");
     grid(ui, "out", &mut |ui| {

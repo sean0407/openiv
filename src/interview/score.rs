@@ -658,7 +658,7 @@ pub(crate) mod tests {
     /// Gives one reply after the other, the last one again and again.
     pub(crate) fn claude(replies: &[Reply]) -> Place {
         static N: AtomicUsize = AtomicUsize::new(0);
-        let dir = std::env::temp_dir().join(format!("openiv-score-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+        let dir = std::env::temp_dir().join(format!("openwhy-score-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1584,7 +1584,7 @@ pub(crate) mod tests {
     /// The first is skipped before it could be said.
     #[test]
     fn a_question_that_was_never_said_leaves_the_next_ones_answer_alone() {
-        let iv = Interview::with(Ok("/none".into()), Setup { url: String::new(), book: std::env::temp_dir().join("openiv-none.json"), key: Box::new(|| Ok(None)), service: None }, Agreed::practice(), Source::Practice(QUESTIONS.map(String::from).into(), false), Plan::default(), Arc::new(|| {}));
+        let iv = Interview::with(Ok("/none".into()), Setup { url: String::new(), book: std::env::temp_dir().join("openwhy-none.json"), key: Box::new(|| Ok(None)), service: None }, Agreed::practice(), Source::Practice(QUESTIONS.map(String::from).into(), false), Plan::default(), Arc::new(|| {}));
         iv.next();
         let p = iv.log().practice.clone().unwrap();
         assert_eq!(answers(&p.questions, &p.asked, &[line(Who::Me, ANSWERS[1], 5.0)]), ["", ANSWERS[1], ""]);
@@ -1630,8 +1630,8 @@ pub(crate) mod tests {
 
     /// Which of the answers above, and its score.
     fn real(kind: usize) -> Score {
-        let key = std::env::var("OPENIV_SCORE_KEY").expect("OPENIV_SCORE_KEY: an API key; this costs money");
-        let dir = std::env::temp_dir().join(format!("openiv-score-real-{}-{kind}", std::process::id()));
+        let key = std::env::var("OPENWHY_SCORE_KEY").expect("OPENWHY_SCORE_KEY: an API key; this costs money");
+        let dir = std::env::temp_dir().join(format!("openwhy-score-real-{}-{kind}", std::process::id()));
         let book = dir.join("claude.json");
         // For all calls of one of these tests together.
         Book::update(&book, |b| b.limit = 1.0).unwrap();
@@ -1651,14 +1651,14 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[ignore = "asks Claude three times and costs money: needs OPENIV_SCORE_KEY"]
+    #[ignore = "asks Claude three times and costs money: needs OPENWHY_SCORE_KEY"]
     fn real_the_same_practice_gets_much_the_same_score() {
         let all: Vec<u32> = (0..3).map(|_| real(2).total.unwrap()).collect();
         assert!(all.iter().max().unwrap() - all.iter().min().unwrap() <= 10, "{all:?}");
     }
 
     #[test]
-    #[ignore = "asks Claude three times and costs money: needs OPENIV_SCORE_KEY"]
+    #[ignore = "asks Claude three times and costs money: needs OPENWHY_SCORE_KEY"]
     fn real_better_answers_get_more_points() {
         let all: Vec<u32> = (1..=3).map(|kind| real(kind).total.unwrap()).collect();
         assert!(all[0] < all[1] && all[1] < all[2], "beside the point, plain, full: {all:?}");

@@ -30,7 +30,7 @@ fn main() {
     for s in &sources {
         println!("cargo:rerun-if-changed={}", s.display());
     }
-    let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("openiv-transcriber");
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("openwhy-transcriber");
     let ok = Command::new("xcrun")
         .args(["swiftc", "-O", "-parse-as-library", "-target", "arm64-apple-macosx26.0", "-o"])
         .arg(&out)
@@ -38,9 +38,9 @@ fn main() {
         .status()
         .expect("swiftc, from the Xcode Command Line Tools");
     assert!(ok.success(), "the programs in helper/ don't compile");
-    println!("cargo:rustc-env=OPENIV_TRANSCRIBER={}", out.display());
+    println!("cargo:rustc-env=OPENWHY_TRANSCRIBER={}", out.display());
     // OUT_DIR is somewhere in target/PROFILE/build.
     let build = out.ancestors().find(|p| p.file_name().is_some_and(|n| n == "build")).expect("a build folder");
-    let beside = build.with_file_name("openiv-transcriber");
+    let beside = build.with_file_name("openwhy-transcriber");
     std::fs::copy(&out, beside).expect("copy the transcriber");
 }

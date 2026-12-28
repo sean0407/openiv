@@ -610,9 +610,9 @@ fn come_back(listener: &TcpListener, state: &str, end: Instant, stop: &AtomicBoo
 }
 
 /// Neither in the page nor, after it, in the address is anything of the code.
-const PAGE: &str = "<!doctype html><html lang=\"zh-Hant\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><title>OpenIV</title>\
+const PAGE: &str = "<!doctype html><html lang=\"zh-Hant\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><title>OpenWhy</title>\
 <body style=\"font: 17px/1.6 -apple-system, sans-serif; margin: 20vh auto; max-width: 24em; padding: 0 1em; text-align: center; color-scheme: light dark\">\
-<p>請回到 OpenIV，這個分頁可以關閉了。</p><p lang=\"en\">Go back to OpenIV. You can close this tab.</p><script>history.replaceState(null, \"\", \"/\")</script></body></html>";
+<p>請回到 OpenWhy，這個分頁可以關閉了。</p><p lang=\"en\">Go back to OpenWhy. You can close this tab.</p><script>history.replaceState(null, \"\", \"/\")</script></body></html>";
 
 fn answer(to: &mut TcpStream, status: &str, page: &str) {
     let head = format!("HTTP/1.1 {status}\r\ncontent-type: text/html; charset=utf-8\r\ncontent-length: {}\r\ncache-control: no-store\r\nreferrer-policy: no-referrer\r\nconnection: close\r\n\r\n", page.len());

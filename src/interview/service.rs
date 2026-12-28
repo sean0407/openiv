@@ -133,8 +133,8 @@
 //! 沒有剩餘場次；練習和事前準備仍然可以使用。
 //! Too many questions in a short time. Try again in a moment.
 //! 短時間內問了太多題，請稍後再試。
-//! The sign-in can't be read from this Mac's keychain. Allow OpenIV to use it, then try again.
-//! 讀不到這台 Mac 鑰匙圈裡的登入資料，請允許 OpenIV 使用後再試。
+//! The sign-in can't be read from this Mac's keychain. Allow OpenWhy to use it, then try again.
+//! 讀不到這台 Mac 鑰匙圈裡的登入資料，請允許 OpenWhy 使用後再試。
 //! The account may already be deleted. Try again in a moment, or sign in again to see.
 //! 帳號可能已經刪除，目前還無法確認。請稍後再試，或重新登入查看。
 //! The account is deleted.
@@ -280,7 +280,7 @@ impl Trouble {
             Trouble::Keychain => "The sign-in can't be kept in this Mac's keychain, so you aren't signed in.",
             Trouble::Running => "An interview is running. End it before you delete the account.",
             Trouble::NotYours => "That isn't the account's email address.",
-            Trouble::Locked => "The sign-in can't be read from this Mac's keychain. Allow OpenIV to use it, then try again.",
+            Trouble::Locked => "The sign-in can't be read from this Mac's keychain. Allow OpenWhy to use it, then try again.",
             Trouble::Unsure => "The account may already be deleted. Try again in a moment, or sign in again to see.",
             Trouble::Deleted => "The account is deleted.",
         }
@@ -413,7 +413,7 @@ impl Keychain {
     /// Each service has an entry of its own: nobody else's are ever sent to it.
     fn of(service: &Service) -> Keychain {
         // There is one in a program.
-        Keychain(Key(Box::leak(format!("OpenIV account at {}", service.url()).into_boxed_str())))
+        Keychain(Key(Box::leak(format!("OpenWhy account at {}", service.url()).into_boxed_str())))
     }
 }
 
@@ -461,7 +461,7 @@ impl Backend {
     /// For the window's self-test: no service, no keychain.
     pub fn nowhere() -> Backend {
         let account = Account::new(Service("http://127.0.0.1:9".into()), Arc::new(Nowhere), Arc::new(|| 0));
-        Backend::new(account, std::env::temp_dir().join(format!("openiv-nowhere-{}.json", std::process::id())))
+        Backend::new(account, std::env::temp_dir().join(format!("openwhy-nowhere-{}.json", std::process::id())))
     }
 
     /// `file`: where it remembers sessions that aren't over.
@@ -917,7 +917,7 @@ impl Setup {
     }
 
     pub fn through(backend: &Backend, kind: Kind) -> Setup {
-        let book = if cfg!(test) { std::env::temp_dir().join("openiv-claude-test.json") } else { budget::Book::path() };
+        let book = if cfg!(test) { std::env::temp_dir().join("openwhy-claude-test.json") } else { budget::Book::path() };
         Setup { url: String::new(), book, key: Box::new(|| Ok(None)), service: Some((backend.clone(), kind)) }
     }
 
@@ -1905,7 +1905,7 @@ mod tests {
         let built = std::process::Command::new(cargo).current_dir(root).args(["build", "--release", "--locked", "-j", "4"]).env("OPENWHY_API", AT).env("CARGO_TARGET_DIR", &target).status().unwrap();
         assert!(built.success());
         let has = |file: &Path, text: &str| std::fs::read(file).unwrap().windows(text.len()).any(|w| w == text.as_bytes());
-        let mut files = vec![target.join("release/openiv"), target.join("release/openiv-transcriber")];
+        let mut files = vec![target.join("release/openwhy"), target.join("release/openwhy-transcriber")];
         let mut dirs = vec![root.join("support")];
         while let Some(d) = dirs.pop() {
             for e in std::fs::read_dir(d).unwrap().flatten() {

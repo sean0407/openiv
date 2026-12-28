@@ -2,8 +2,8 @@
 // SpeechAnalyzer only has a Swift interface, so it runs as a small program of
 // its own.
 //
-//   openiv-transcriber LOCALE
-//   openiv-transcriber --voice     says a practice's questions: voice.swift
+//   openwhy-transcriber LOCALE
+//   openwhy-transcriber --voice     says a practice's questions: voice.swift
 //
 // Standard input: mono 32-bit float samples at 48 kHz, until it is closed.
 // Standard output: a JSON object a line, with "type":

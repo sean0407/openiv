@@ -1,5 +1,5 @@
 //! What the Mac plays (the other side of a call), apart from any recording:
-//! a capture of its own, that runs only while an interview does. OpenIV's own
+//! a capture of its own, that runs only while an interview does. OpenWhy's own
 //! sounds are left out.
 
 use std::sync::Mutex;
@@ -41,7 +41,7 @@ pub struct Ivars {
 
 define_class!(
     #[unsafe(super(NSObject))]
-    #[name = "OpenIVSystemSound"]
+    #[name = "OpenWhySystemSound"]
     #[ivars = Ivars]
     struct Output;
 
@@ -129,7 +129,7 @@ impl SystemSound {
             let output = Output::alloc().set_ivars(Ivars { to: Mutex::new(to), mic: Mutex::new(None) });
             let output: Retained<Output> = msg_send![super(output), init];
             let stream = SCStream::initWithFilter_configuration_delegate(SCStream::alloc(), &filter, &conf, Some(ProtocolObject::from_ref(&*output)));
-            let queue = DispatchQueue::new("openiv.interview.sound", None);
+            let queue = DispatchQueue::new("openwhy.interview.sound", None);
             for kind in [SCStreamOutputType::Screen].into_iter().chain(mac.then_some(SCStreamOutputType::Audio)).chain(mic.is_some().then_some(SCStreamOutputType::Microphone)) {
                 stream
                     .addStreamOutput_type_sampleHandlerQueue_error(ProtocolObject::from_ref(&*output), kind, Some(&queue))

@@ -1190,7 +1190,7 @@ mod tests {
         fn new(script: &str) -> Helper {
             use std::os::unix::fs::PermissionsExt;
             static N: AtomicU32 = AtomicU32::new(0);
-            let path = std::env::temp_dir().join(format!("openiv-pace-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+            let path = std::env::temp_dir().join(format!("openwhy-pace-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
             std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
             Helper(path)

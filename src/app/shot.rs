@@ -1,4 +1,4 @@
-//! Self-test hook: pictures of OpenIV's own windows without a screen to look
+//! Self-test hook: pictures of OpenWhy's own windows without a screen to look
 //! at. REC_GUI_SHOT=DIR draws every open window into DIR/NAME.ppm after
 //! REC_GUI_SHOT_AT seconds (4), REC_GUI_SHOT_HEIGHT points tall if set, so a
 //! long sidebar fits, at REC_GUI_SHOT_SCALE pixels a point (2; 1 for a display

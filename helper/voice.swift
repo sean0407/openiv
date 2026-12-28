@@ -2,7 +2,7 @@
 // because AVSpeechSynthesizer only calls back on a main run loop, and a voice
 // that hangs can be ended without the app.
 //
-//   openiv-transcriber --voice
+//   openwhy-transcriber --voice
 //
 // Standard output, first: {"type":"voices","voices":[…]}, what this Mac has.
 // Standard input: a JSON object a line, until it is closed:

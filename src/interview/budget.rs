@@ -1,6 +1,6 @@
 //! What Claude may cost a month, and what it has cost. The worst case of a
 //! call is written down before it is sent and corrected after, so neither a
-//! crash nor a second OpenIV can go over the limit. Only OpenIV's own calls
+//! crash nor a second OpenWhy can go over the limit. Only OpenWhy's own calls
 //! are known here: the limit for the whole account is set in Claude Console.
 
 use std::io::Write;
@@ -93,7 +93,7 @@ impl Book {
         Ok(book)
     }
 
-    /// Change the file, one OpenIV at a time.
+    /// Change the file, one OpenWhy at a time.
     pub fn update<T>(path: &Path, change: impl FnOnce(&mut Book) -> T) -> Result<(Book, T)> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
@@ -258,7 +258,7 @@ mod tests {
 
     #[test]
     fn a_broken_book_allows_nothing() {
-        let dir = std::env::temp_dir().join(format!("openiv-book-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("openwhy-book-{}", std::process::id()));
         let path = dir.join("claude.json");
         assert!(reserve(&path, 0.5).unwrap().is_some());
         assert!((Book::load(&path).unwrap().spent() - 0.5).abs() < 1e-9, "written down before the call");

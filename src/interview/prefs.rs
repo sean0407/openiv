@@ -51,7 +51,7 @@ mod tests {
     #[test]
     fn the_voice_is_remembered() {
         use super::super::voice::{Pace, Tone};
-        let path = std::env::temp_dir().join(format!("openiv-prefs-{}.json", std::process::id()));
+        let path = std::env::temp_dir().join(format!("openwhy-prefs-{}.json", std::process::id()));
         let mut p = Prefs { say: Say { pace: Pace::Slower, tone: Tone::Low, ..Say::default() }, ..Prefs::default() };
         *p.say.picked(Lang::English) = Some("com.apple.voice.premium.en-US.Ava".into());
         p.save(&path);

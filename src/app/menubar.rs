@@ -133,7 +133,7 @@ impl MenuBar {
         menu.addItem(&replay);
         fixed.push((replay.clone(), "Save Replay"));
         menu.addItem(&NSMenuItem::separatorItem(mtm));
-        fixed.push((item("Show OpenIV Window", Some(sel!(showWindow:)), ""), "Show OpenIV Window"));
+        fixed.push((item("Show OpenWhy Window", Some(sel!(showWindow:)), ""), "Show OpenWhy Window"));
         menu.addItem(&fixed[fixed.len() - 1].0);
         fixed.push((item("Settings…", Some(sel!(showSettings:)), ","), "Settings…"));
         menu.addItem(&fixed[fixed.len() - 1].0);
@@ -147,7 +147,7 @@ impl MenuBar {
         let hotkey = item("Global hotkey: ⇧⌘R", None, "");
         hotkey.setEnabled(false);
         menu.addItem(&hotkey);
-        fixed.push((item("Quit OpenIV", Some(sel!(quit:)), "q"), "Quit OpenIV"));
+        fixed.push((item("Quit OpenWhy", Some(sel!(quit:)), "q"), "Quit OpenWhy"));
         menu.addItem(&fixed[fixed.len() - 1].0);
         if let Some(status) = &status {
             status.setMenu(Some(&menu));
@@ -236,7 +236,7 @@ impl MenuBar {
         } else {
             ("record.circle", String::new(), false)
         };
-        if let Some(img) = NSImage::imageWithSystemSymbolName_accessibilityDescription(&ns(symbol), Some(&ns("OpenIV"))) {
+        if let Some(img) = NSImage::imageWithSystemSymbolName_accessibilityDescription(&ns(symbol), Some(&ns("OpenWhy"))) {
             img.setTemplate(!red);
             button.setImage(Some(&img));
         }
@@ -254,7 +254,7 @@ pub fn main_titles() -> Vec<String> {
 }
 
 /// The app's main menu (it has a Dock icon, so it needs a menu bar):
-/// OpenIV (About, Check for Updates…, Settings…, Hide, Quit) and Window
+/// OpenWhy (About, Check for Updates… if there are any, Settings…, Hide, Quit) and Window
 /// (Minimize, Close, Show). Settings, Show and Quit go
 /// through `Cmd`s; the rest are standard first-responder actions.
 pub fn install_main_menu(mtm: MainThreadMarker) -> Retained<Target> {
@@ -279,21 +279,23 @@ pub fn install_main_menu(mtm: MainThreadMarker) -> Retained<Target> {
     };
     let hide_others = item("Hide Others", Some(sel!(hideOtherApplications:)), "h", false);
     hide_others.setKeyEquivalentModifierMask(NSEventModifierFlags::Command | NSEventModifierFlags::Option);
+    let mut first = vec![item("About OpenWhy", Some(sel!(orderFrontStandardAboutPanel:)), "", false)];
+    if super::updater::feed().is_some() {
+        first.push(item("Check for Updates…", Some(sel!(checkUpdates:)), "", true));
+    }
+    first.push(NSMenuItem::separatorItem(mtm));
     let (app_item, _) = submenu(
-        "OpenIV",
-        vec![
-            item("About OpenIV", Some(sel!(orderFrontStandardAboutPanel:)), "", false),
-            item("Check for Updates…", Some(sel!(checkUpdates:)), "", true),
-            NSMenuItem::separatorItem(mtm),
+        "OpenWhy",
+        first.into_iter().chain([
             item("Settings…", Some(sel!(showSettings:)), ",", true),
             item("Interview…", Some(sel!(showInterview:)), "i", true),
             NSMenuItem::separatorItem(mtm),
-            item("Hide OpenIV", Some(sel!(hide:)), "h", false),
+            item("Hide OpenWhy", Some(sel!(hide:)), "h", false),
             hide_others,
             item("Show All", Some(sel!(unhideAllApplications:)), "", false),
             NSMenuItem::separatorItem(mtm),
-            item("Quit OpenIV", Some(sel!(quit:)), "q", true),
-        ],
+            item("Quit OpenWhy", Some(sel!(quit:)), "q", true),
+        ]).collect(),
     );
     let (win_item, win_menu) = submenu(
         "Window",
@@ -301,7 +303,7 @@ pub fn install_main_menu(mtm: MainThreadMarker) -> Retained<Target> {
             item("Minimize", Some(sel!(performMiniaturize:)), "m", false),
             item("Close", Some(sel!(performClose:)), "w", false),
             NSMenuItem::separatorItem(mtm),
-            item("Show OpenIV Window", Some(sel!(showWindow:)), "0", true),
+            item("Show OpenWhy Window", Some(sel!(showWindow:)), "0", true),
         ],
     );
     let main = NSMenu::new(mtm);
@@ -319,11 +321,11 @@ mod tests {
 
     #[test]
     fn only_the_app_puts_an_icon_in_the_menu_bar() {
-        assert!(has_icon("/Applications/OpenIV.app"));
-        assert!(has_icon("/Users/me/Applications/OpenIV.app/"));
+        assert!(has_icon("/Applications/OpenWhy.app"));
+        assert!(has_icon("/Users/me/Applications/OpenWhy.app/"));
         // `cargo run`, a check, or a copy beside the app.
-        assert!(!has_icon("/Users/me/openiv/target/release"));
-        assert!(!has_icon("/Users/me/openiv/target/release/deps"));
+        assert!(!has_icon("/Users/me/openwhy/target/release"));
+        assert!(!has_icon("/Users/me/openwhy/target/release/deps"));
         assert!(!has_icon("/Applications"));
         assert!(!has_icon(""));
         // And so none is put there by these checks.

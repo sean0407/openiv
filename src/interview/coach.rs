@@ -159,7 +159,7 @@ impl Setup {
     pub fn real() -> Setup {
         if let Some(url) = stand_in() {
             // Its costs aren't real: not in the person's own book.
-            let book = if std::env::var_os("REC_SETTINGS").is_some() { Book::path() } else { std::env::temp_dir().join("openiv-claude-test.json") };
+            let book = if std::env::var_os("REC_SETTINGS").is_some() { Book::path() } else { std::env::temp_dir().join("openwhy-claude-test.json") };
             return match url {
                 Ok(url) => Setup { url, book, key: Box::new(|| Ok(Some("test".into()))), service: None },
                 Err(e) => Setup { url: String::new(), book, key: Box::new(|| Err(e)), service: None },
@@ -167,7 +167,7 @@ impl Setup {
         }
         // A test never reads the person's key, asks Claude or costs anything.
         if cfg!(test) {
-            return Setup { url: "http://127.0.0.1:9/".into(), book: std::env::temp_dir().join("openiv-claude-test.json"), key: Box::new(|| Ok(None)), service: None };
+            return Setup { url: "http://127.0.0.1:9/".into(), book: std::env::temp_dir().join("openwhy-claude-test.json"), key: Box::new(|| Ok(None)), service: None };
         }
         // Only `Setup::of` is any good in a build for the service.
         if !DIRECT {

@@ -1,4 +1,4 @@
-//! `openiv interview-check --batch FILE --max-cost DOLLARS`: several questions
+//! `openwhy interview-check --batch FILE --max-cost DOLLARS`: several questions
 //! one after the other in one process, so that the key is read only once. Each
 //! is an interview of its own, as `interview-check --claude` makes it.
 //!
@@ -251,7 +251,7 @@ mod tests {
         fn new(heard: &[&str]) -> Folder {
             use std::os::unix::fs::PermissionsExt;
             static N: AtomicU32 = AtomicU32::new(0);
-            let d = std::env::temp_dir().join(format!("openiv batch {} {}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+            let d = std::env::temp_dir().join(format!("openwhy batch {} {}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
             std::fs::create_dir_all(&d).unwrap();
             for (n, h) in heard.iter().enumerate() {
                 std::fs::write(d.join(format!("heard{}", n + 1)), format!("{{\"type\":\"ready\"}}\n{{\"type\":\"final\",\"text\":\"{h}\",\"start\":0,\"end\":1}}\n")).unwrap();

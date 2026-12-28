@@ -231,7 +231,7 @@ mod tests {
 
     /// Five seconds of a tone, in place of a voice.
     fn tone() -> String {
-        let f = std::env::temp_dir().join(format!("openiv-tone-{}.wav", std::process::id()));
+        let f = std::env::temp_dir().join(format!("openwhy-tone-{}.wav", std::process::id()));
         let n = 5 * RATE as u32;
         let mut b = [&b"RIFF"[..], &(36 + n * 2).to_le_bytes(), b"WAVEfmt ", &16u32.to_le_bytes(), &[1, 0, 1, 0], &(RATE as u32).to_le_bytes(), &(RATE as u32 * 2).to_le_bytes(), &[2, 0, 16, 0], b"data", &(n * 2).to_le_bytes()].concat();
         b.extend((0..n).flat_map(|i| (((i as f32 * 0.05).sin() * 9000.0) as i16).to_le_bytes()));
@@ -298,10 +298,10 @@ mod tests {
     /// written or said.
     fn each_job(env: impl Fn(&str) -> Option<String>, url: &str, most: f64) -> std::result::Result<Vec<String>, String> {
         let var = |name: &str, what: &str| env(name).filter(|v| !v.trim().is_empty()).ok_or_else(|| format!("nothing was asked: set {name} to {what}"));
-        let key = var("OPENIV_PRACTICE_KEY", "an API key; this costs money")?.trim().to_string();
+        let key = var("OPENWHY_PRACTICE_KEY", "an API key; this costs money")?.trim().to_string();
         let hide = |text: String| text.replace(&key, "[key]");
-        let cases = std::path::PathBuf::from(var("OPENIV_PRACTICE_CASES", "the folder with a folder for each job")?);
-        let out = std::path::PathBuf::from(var("OPENIV_PRACTICE_OUT", "the folder for what comes out")?);
+        let cases = std::path::PathBuf::from(var("OPENWHY_PRACTICE_CASES", "the folder with a folder for each job")?);
+        let out = std::path::PathBuf::from(var("OPENWHY_PRACTICE_OUT", "the folder for what comes out")?);
         // Everything is there, and nothing is in the way, before the first call.
         let mut jobs = vec![];
         for (name, lang) in SETS {
@@ -322,7 +322,7 @@ mod tests {
         std::fs::create_dir_all(&out).map_err(|e| hide(e.to_string()))?;
 
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        let dir = std::env::temp_dir().join(format!("openiv-practice-real-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+        let dir = std::env::temp_dir().join(format!("openwhy-practice-real-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
         let book = dir.join("claude.json");
         let _ = std::fs::remove_dir_all(&dir);
         Book::update(&book, |b| b.limit = most).map_err(|e| hide(format!("{e:#}")))?;
@@ -369,7 +369,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "asks Claude five times and costs money: needs OPENIV_PRACTICE_KEY, OPENIV_PRACTICE_CASES and OPENIV_PRACTICE_OUT"]
+    #[ignore = "asks Claude five times and costs money: needs OPENWHY_PRACTICE_KEY, OPENWHY_PRACTICE_CASES and OPENWHY_PRACTICE_OUT"]
     fn real_questions_fit_each_job() {
         match each_job(|n| std::env::var(n).ok(), "https://api.anthropic.com/v1/messages", MOST) {
             Ok(said) => println!("{}", said.join("\n")),
@@ -393,7 +393,7 @@ mod tests {
     impl Folder {
         fn new() -> Folder {
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            let d = std::env::temp_dir().join(format!("openiv practice {} {}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+            let d = std::env::temp_dir().join(format!("openwhy practice {} {}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
             for (n, (name, _)) in SETS.iter().enumerate() {
                 let dir = d.join("cases").join(name);
                 std::fs::create_dir_all(&dir).unwrap();
@@ -405,9 +405,9 @@ mod tests {
 
         fn run(&self, s: &Stand, key: Option<&str>, most: f64) -> std::result::Result<Vec<String>, String> {
             let env = |n: &str| match n {
-                "OPENIV_PRACTICE_KEY" => key.map(String::from),
-                "OPENIV_PRACTICE_CASES" => Some(self.0.join("cases").display().to_string()),
-                "OPENIV_PRACTICE_OUT" => Some(self.0.join("out").display().to_string()),
+                "OPENWHY_PRACTICE_KEY" => key.map(String::from),
+                "OPENWHY_PRACTICE_CASES" => Some(self.0.join("cases").display().to_string()),
+                "OPENWHY_PRACTICE_OUT" => Some(self.0.join("out").display().to_string()),
                 _ => None,
             };
             each_job(env, &format!("http://{}/", s.address()), most)
@@ -477,7 +477,7 @@ mod tests {
         let f = Folder::new();
         for key in [None, Some("  ")] {
             let end = f.run(&s, key, MOST).unwrap_err();
-            assert!(end.contains("set OPENIV_PRACTICE_KEY"), "{end}");
+            assert!(end.contains("set OPENWHY_PRACTICE_KEY"), "{end}");
         }
         // The last one's file is there: not even the first is asked.
         std::fs::create_dir_all(f.0.join("out")).unwrap();
@@ -490,8 +490,8 @@ mod tests {
         let cases = g.0.join(KEY);
         std::fs::rename(g.0.join("cases"), &cases).unwrap();
         let env = |n: &str| Some(match n {
-            "OPENIV_PRACTICE_KEY" => KEY.into(),
-            "OPENIV_PRACTICE_CASES" => cases.display().to_string(),
+            "OPENWHY_PRACTICE_KEY" => KEY.into(),
+            "OPENWHY_PRACTICE_CASES" => cases.display().to_string(),
             _ => g.0.join("out").display().to_string(),
         });
         let end = each_job(env, &format!("http://{}/", s.address()), MOST).unwrap_err();

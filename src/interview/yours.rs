@@ -913,7 +913,7 @@ pub(crate) mod stand {
 
         fn start(answers: Vec<(String, String)>, waits: bool) -> Stand {
             static N: AtomicU32 = AtomicU32::new(0);
-            let book = std::env::temp_dir().join(format!("openiv-yours-{}-{}.json", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+            let book = std::env::temp_dir().join(format!("openwhy-yours-{}-{}.json", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
             let s = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let url = format!("http://{}/", s.local_addr().unwrap());
             let (asked, over) = (Arc::<Mutex<Vec<Value>>>::default(), Arc::<AtomicUsize>::default());
@@ -2007,7 +2007,7 @@ mod tests {
 
     #[test]
     fn the_file_is_as_it_always_was() {
-        let dir = std::env::temp_dir().join(format!("openiv-yours-cards-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("openwhy-yours-cards-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("cards.json");
         std::fs::write(&path, r#"[{"title":"甲","keywords":"乙","points":"丙"},{"title":"丁","keywords":"","points":"戊","missing":["己"],"from":"Codex · a.md"}]"#).unwrap();

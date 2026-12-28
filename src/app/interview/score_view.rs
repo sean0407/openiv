@@ -744,7 +744,7 @@ pub(in crate::app::interview) mod tests {
         assert!(text.contains("沒有聽到回答，無法評分。") && !text.contains(NO_KEY), "{text}");
         // A real one after it, with all consents and its text saved.
         st.again();
-        let dir = std::env::temp_dir().join(format!("openiv-score-view-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("openwhy-score-view-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let real = Interview::slow_for_test(dir.clone());
         while real.log().phase != Phase::Listening {
@@ -778,7 +778,7 @@ pub(in crate::app::interview) mod tests {
 
     #[test]
     fn a_saved_practice_shows_its_score_and_an_old_one_none() {
-        let dir = std::env::temp_dir().join(format!("openiv-score-saved-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("openwhy-score-saved-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let mut v = serde_json::json!({"at": 1_700_000_000, "secs": 60, "title": "門市", "practice": true, "lines": [{"who": "Me", "text": "我先說結果", "start": 1.0, "end": 2.0}], "review": null});

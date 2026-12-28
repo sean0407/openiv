@@ -50,7 +50,7 @@ const LANGS: [(Lang, &str, bool, &str); 2] = [(Lang::Chinese, "Chinese", true, "
 const PACES: [(Pace, &str, bool, &str); 3] = [(Pace::Slower, "Slower", true, ""), (Pace::Normal, "Normal", true, ""), (Pace::Faster, "Faster", true, "")];
 const TONES: [(Tone, &str, bool, &str); 3] = [(Tone::Normal, "Normal", true, ""), (Tone::Calm, "Calm and slow", true, ""), (Tone::Low, "Low", true, "")];
 const WATCHING: &str = "● Watching: a picture goes to Claude whenever it changes.";
-const NO_MIC: &str = "OpenIV may not use the microphone. Allow it in System Settings > Privacy & Security > Microphone.";
+const NO_MIC: &str = "OpenWhy may not use the microphone. Allow it in System Settings > Privacy & Security > Microphone.";
 /// Quiet for this long after the start: something may be set up wrong.
 const QUIET: Duration = Duration::from_secs(12);
 
@@ -589,7 +589,7 @@ impl Importing {
             // They went on typing: files are added to what is there now, but
             // only they say that it goes.
             Ok(_) if scan.read.is_some() => m.scan = Some(Scan::start(m, scan.read)),
-            Ok(_) => self.problem = Some("The text changed while OpenIV looked through it, so nothing was sent. Press again.".into()),
+            Ok(_) => self.problem = Some("The text changed while OpenWhy looked through it, so nothing was sent. Press again.".into()),
             Err(_) => self.problem = Some("Looking through the text failed. Nothing was sent, and no file was added. Try again.".into()),
         }
     }
@@ -1100,7 +1100,7 @@ impl State {
     pub fn yours_for_test(&mut self, how: &str, down: f32) {
         self.for_test(vec![]);
         (self.locked, self.unsaved, self.jump) = (false, false, Some(down));
-        self.cards_file = std::env::temp_dir().join(format!("openiv-yours-{}", std::process::id())).join("cards.json");
+        self.cards_file = std::env::temp_dir().join(format!("openwhy-yours-{}", std::process::id())).join("cards.json");
         // "often:1": the second place is open.
         let (how, place) = how.split_once(':').map_or((how, None), |(how, k)| (how, k.parse().ok()));
         self.yours.for_test(how, &mut self.cards);
@@ -1480,7 +1480,7 @@ fn voicing(ui: &mut Ui, st: &mut State) {
         ui.add(Label::new(RichText::new(changed_voice(&c, lang)).size(SECONDARY + 1.0).color(ORANGE)).wrap());
     }
     if st.finding.is_none() && all.first().is_none_or(|v| v.quality() < 2) {
-        w::hint(ui, "This Mac only has a plain voice, which sounds like a machine. For a natural one, open System Settings > Accessibility > Spoken Content > System voice, choose Manage Voices and download one marked Premium or Enhanced. OpenIV can't download it for you, but uses it once it is there: open this window again.");
+        w::hint(ui, "This Mac only has a plain voice, which sounds like a machine. For a natural one, open System Settings > Accessibility > Spoken Content > System voice, choose Manage Voices and download one marked Premium or Enhanced. OpenWhy can't download it for you, but uses it once it is there: open this window again.");
     }
 }
 
@@ -1783,7 +1783,7 @@ fn prepare(ui: &mut Ui, st: &mut State) {
                     st.start(Source::System);
                 }
                 let why = if installing {
-                    "Installing an update; OpenIV reopens in a moment."
+                    "Installing an update; OpenWhy reopens in a moment."
                 } else if !ready {
                     "Turn on the first two to start."
                 } else if !st.consent.suggestions {
@@ -2079,7 +2079,7 @@ fn only_you(ui: &mut Ui, st: &mut State) -> bool {
 /// Has Claude make choices from what they sent, at a price that is said first.
 fn making(ui: &mut Ui, st: &mut State) {
     let Some(most) = st.yours.most() else {
-        w::hint(ui, "To pick from sentences of your own, use “From an AI's Memory…” below first. OpenIV forgets what you sent when it quits: after that, import it again.");
+        w::hint(ui, "To pick from sentences of your own, use “From an AI's Memory…” below first. OpenWhy forgets what you sent when it quits: after that, import it again.");
         return;
     };
     w::card(ui, |ui| {
@@ -2485,7 +2485,7 @@ fn goes(ui: &mut Ui, has_key: bool, free: bool, i: &mut Importing) {
         ui.add_space(6.0);
         ui.add(Label::new(RichText::new(text).size(SECONDARY + 1.0).color(ORANGE)).wrap());
     };
-    let warn = "OpenIV's own check misses things, most of all names and illnesses in ordinary sentences, and details of family, colleagues, customers or patients. Please read it yourself.";
+    let warn = "OpenWhy's own check misses things, most of all names and illnesses in ordinary sentences, and details of family, colleagues, customers or patients. Please read it yourself.";
     let (whole, most) = g.whole();
     let long = whole.chars().count();
     let all: usize = g.parts.iter().filter(|p| !p.empty()).map(|p| p.chunks.len()).sum();
@@ -2544,7 +2544,7 @@ fn goes(ui: &mut Ui, has_key: bool, free: bool, i: &mut Importing) {
     w::hint(ui, &priced(free, ["This is the end of the text. It costs at most US${}.", "This is the end of the text."], &[], || most));
     warning(ui, t(warn));
     if long > import::ROOM {
-        problem(ui, &tf("It is {} letters long, and {} fit. Shorten it or take a file away before you send it: OpenIV doesn't cut anything off.", &[&long.to_string(), &import::ROOM.to_string()]));
+        problem(ui, &tf("It is {} letters long, and {} fit. Shorten it or take a file away before you send it: OpenWhy doesn't cut anything off.", &[&long.to_string(), &import::ROOM.to_string()]));
     }
     if let Some(e) = &i.problem {
         problem(ui, t(e));
@@ -2684,7 +2684,7 @@ fn noted(ui: &mut Ui, m: &mut Memory) {
         }
         let long = m.seen().long;
         if long > import::ROOM {
-            problem(ui, &tf("It is {} letters long, and {} fit. Shorten it or take a file away before you send it: OpenIV doesn't cut anything off.", &[&long.to_string(), &import::ROOM.to_string()]));
+            problem(ui, &tf("It is {} letters long, and {} fit. Shorten it or take a file away before you send it: OpenWhy doesn't cut anything off.", &[&long.to_string(), &import::ROOM.to_string()]));
         }
         if !m.notes.left.is_empty() {
             problem(ui, &tf("There was no room for these, so they weren't read: {}", &[&m.notes.left.join(", ")]));
@@ -2692,7 +2692,7 @@ fn noted(ui: &mut Ui, m: &mut Memory) {
         if !m.notes.failed.is_empty() {
             problem(ui, &tf("These couldn't be read or are empty: {}", &[&m.notes.failed.join(", ")]));
         }
-        warning(ui, t("OpenIV can't tell what is a company secret, and may miss a key. Read it through and delete what must not leave this Mac."));
+        warning(ui, t("OpenWhy can't tell what is a company secret, and may miss a key. Read it through and delete what must not leave this Mac."));
         let masked = m.seen().masked;
         if masked > 0 {
             w::hint(ui, &tf("Taken out: {} (e-mail, phone, birthday, ID number, address, LinkedIn link).", &[&masked.to_string()]));
@@ -2705,7 +2705,7 @@ fn noted(ui: &mut Ui, m: &mut Memory) {
     }
     heading(ui, "Taken out as secret or private");
     w::card(ui, |ui| {
-        w::hint(ui, &tf("{} places. OpenIV takes out whole lines that look like a password, a key or private details. It misses some, so please read the text yourself. What is no secret can be put back, except real keys by their form and addresses with a password.", &[&places.len().to_string()]));
+        w::hint(ui, &tf("{} places. OpenWhy takes out whole lines that look like a password, a key or private details. It misses some, so please read the text yourself. What is no secret can be put back, except real keys by their form and addresses with a password.", &[&places.len().to_string()]));
         if places.iter().any(|p| p.was.is_some()) && ui.button(t(if m.reveal { "Hide What It Was" } else { "Show What It Was" })).clicked() {
             m.reveal = !m.reveal;
         }
@@ -2804,7 +2804,7 @@ fn remembered(ui: &mut Ui, m: &mut Memory) {
     }
     heading(ui, "AI on the web");
     w::card(ui, |ui| {
-        w::hint(ui, "ChatGPT, Claude, Gemini and others keep what they remember on their own sites, where OpenIV can't read it. Copy this prompt, paste it into a new chat there, then copy the answer and paste it into the text below.");
+        w::hint(ui, "ChatGPT, Claude, Gemini and others keep what they remember on their own sites, where OpenWhy can't read it. Copy this prompt, paste it into a new chat there, then copy the answer and paste it into the text below.");
         ui.horizontal_wrapped(|ui| {
             if ui.button(t("Copy the Prompt")).clicked() {
                 ui.ctx().copy_text(t(memory::PROMPT).into());
@@ -3581,8 +3581,8 @@ fn claude(ui: &mut Ui, st: &mut State) {
                 }
             });
         }
-        w::row(ui, "OpenIV used this month", |ui| ui.label(format!("US${:.2}", b.spent())));
-        w::hint(ui, "Only what OpenIV used. Set the limit for the whole account in Claude Console.");
+        w::row(ui, "OpenWhy used this month", |ui| ui.label(format!("US${:.2}", b.spent())));
+        w::hint(ui, "Only what OpenWhy used. Set the limit for the whole account in Claude Console.");
     });
 }
 
@@ -4081,7 +4081,7 @@ mod tests {
     /// Its last words take a moment: quitting, updates and deleting wait.
     #[test]
     fn what_was_agreed_to_is_saved_after_the_window_closes() {
-        let dir = std::env::temp_dir().join(format!("openiv-closing-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("openwhy-closing-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut st = State::new();
         st.for_test(vec![]);
@@ -4173,7 +4173,7 @@ mod tests {
 
     /// A made-up home folder with this many files of memory.
     fn memories(name: &str, files: usize) -> (std::path::PathBuf, Vec<memory::File>) {
-        let home = std::env::temp_dir().join(format!("openiv-memories-{}-{name}", std::process::id()));
+        let home = std::env::temp_dir().join(format!("openwhy-memories-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         for n in 0..files {
             let d = home.join(format!(".claude/projects/a-project-with-a-rather-long-name-{}/memory", n % 7));
@@ -4230,7 +4230,7 @@ mod tests {
         let sent = at(&mut st).sent();
         assert!(sent.contains("第 0 個") && sent.contains("第 1 個") && sent.matches("【Claude Code · a-file").count() == 2 && sent.contains("銷售報表") && !sent.contains("ghp_") && !sent.contains("a-project"), "{sent}");
         let shown = drawn(360.0, |ui| importing(ui, &mut st));
-        for text in ["共 2 處", "看起來像密碼、金鑰或個資的行，OpenIV 會先整行拿掉。它會漏，請自己看過", "可以放回", "不能放回", "第 1 行", "公司機密", "現在還不會送出", "看要送出的全文", "已讀入", "只給你看，不會送出"] {
+        for text in ["共 2 處", "看起來像密碼、金鑰或個資的行，OpenWhy 會先整行拿掉。它會漏，請自己看過", "可以放回", "不能放回", "第 1 行", "公司機密", "現在還不會送出", "看要送出的全文", "已讀入", "只給你看，不會送出"] {
             assert!(shown.contains(text), "{text}\n{shown}");
         }
         assert!(!shown.contains("審查素材"), "no check for an AI's rules");
@@ -4991,7 +4991,7 @@ mod tests {
             found.clear();
             out.shapes.iter().for_each(|s| texts(&s.shape, &mut found));
         }
-        let warning = &found.iter().find(|(_, g)| g.text().starts_with("OpenIV 分不出哪些是公司機密")).unwrap().1;
+        let warning = &found.iter().find(|(_, g)| g.text().starts_with("OpenWhy 分不出哪些是公司機密")).unwrap().1;
         assert!(warning.job.sections.iter().all(|s| [false, true].map(|dark| warning_colors(dark).0).contains(&s.format.color)));
     }
 
@@ -5254,7 +5254,7 @@ mod tests {
         let mut st = State::new();
         st.for_test(vec![Card { title: "帶團隊".into(), points: "帶 25 人".into(), ..Card::default() }]);
         (st.locked, st.unsaved, st.problem, st.has_key) = (false, false, None, true);
-        st.cards_file = std::env::temp_dir().join(format!("openiv-only-you-{}-{}", std::process::id(), memory::fresh())).join("cards.json");
+        st.cards_file = std::env::temp_dir().join(format!("openwhy-only-you-{}-{}", std::process::id(), memory::fresh())).join("cards.json");
         (st.job, st.job_unsaved) = ("職缺裡才有的字".into(), false);
         st.yours = Desk::with(s.setup());
         st
