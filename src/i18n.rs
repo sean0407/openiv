@@ -67,6 +67,15 @@ pub fn set(l: Language) {
     CHINESE.store(l.is_chinese(), Ordering::Relaxed);
 }
 
+/// Whether the app is in Chinese now.
+pub fn chinese() -> bool {
+    #[cfg(test)]
+    if CHINESE_HERE.get() {
+        return true;
+    }
+    CHINESE.load(Ordering::Relaxed)
+}
+
 /// `key` in the current language; text without a translation (a device's
 /// name) comes back as it is.
 pub fn t(key: &str) -> &str {

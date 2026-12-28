@@ -285,6 +285,14 @@ fn how_reopened(text: &str, version: &str) -> Option<Reopen> {
     (before != version).then_some(Reopen { hidden: how == "hidden", front })
 }
 
+/// The choices from the previous version, where the person has made none here.
+pub fn begin_with(choices: &[(String, bool)]) {
+    let d = NSUserDefaults::standardUserDefaults();
+    for (key, on) in choices.iter().filter(|(key, _)| d.objectForKey(&ns(key)).is_none()) {
+        d.setBool_forKey(*on, &ns(key));
+    }
+}
+
 /// Load Sparkle and look for updates, now and then once a day.
 pub fn start() {
     let bundled = NSBundle::mainBundle().bundlePath().to_string().ends_with(".app");

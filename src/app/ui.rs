@@ -12,6 +12,7 @@ use crate::i18n::{Language, t, tf};
 use crate::compose::{self, Corner, Place, Scene, Shape};
 use crate::look;
 use crate::mixer::{MAX_DB, MIN_DB};
+use crate::moving;
 use crate::settings::CameraLook;
 use crate::settings::{FPS, RESOLUTIONS};
 use crate::settings::Settings;
@@ -49,9 +50,8 @@ fn section(ui: &mut Ui, title: &str) {
     ui.add_space(2.0);
 }
 
-/// Toolbar strip: empty space drags the window, a double-click zooms it.
-pub(super) fn toolbar(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
-    let rect = ui.max_rect();
+/// The window moves with this part of it, as with a title bar.
+fn drags(ui: &mut Ui, rect: egui::Rect) {
     let bg = ui.interact(rect, ui.id().with("drag"), Sense::click_and_drag());
     if bg.drag_started() {
         DRAG.store(true, Ordering::Relaxed);
@@ -59,6 +59,18 @@ pub(super) fn toolbar(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     if bg.double_clicked() {
         ZOOM.store(true, Ordering::Relaxed);
     }
+}
+
+/// The same over a page without a toolbar, once the page is there.
+pub(super) fn title_strip(ui: &mut Ui) {
+    let all = ui.ctx().content_rect();
+    drags(ui, all.with_max_y(all.top() + TOOLBAR_H));
+}
+
+/// Toolbar strip: empty space drags the window, a double-click zooms it.
+pub(super) fn toolbar(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    let rect = ui.max_rect();
+    drags(ui, rect);
     ui.horizontal_centered(|ui| {
         ui.add_space(TRAFFIC_LIGHTS_W);
         add(ui);
@@ -75,6 +87,13 @@ fn pill(ui: &mut Ui, text: &str, fill: Color32, fg: Color32) {
 }
 
 pub fn main_window(ui: &mut Ui, st: &mut State) {
+    // What came from the previous version, until they have read it.
+    if matches!(st.arrival.start, moving::Start::Say(_)) {
+        if let Some(a) = moving::show(ui, &st.arrival.start, crate::i18n::chinese()) {
+            st.arrival.answer(a, &moving::Watch::real());
+        }
+        return title_strip(ui);
+    }
     let p = theme::pal(ui);
     let recording = st.recording.is_some();
     egui::Panel::top("toolbar")
@@ -1158,6 +1177,15 @@ fn replay_controls(ui: &mut Ui, st: &mut State, s: &mut Settings) {
 }
 
 pub fn settings_window(ui: &mut Ui, st: &mut State) {
+    if let Some(trouble) = st.arrival.failed {
+        match moving::show_later(ui, trouble, moving::must_quit(), crate::i18n::chinese()) {
+            Some(moving::Answer::Again) => st.cmds.push(Cmd::BringOver),
+            Some(moving::Answer::Quit) => st.cmds.push(Cmd::Quit),
+            Some(_) => st.arrival.failed = None,
+            None => {}
+        }
+        return title_strip(ui);
+    }
     let p = theme::pal(ui);
     let idle = st.recording.is_none() && !st.finishing;
     egui::Panel::top("settings-toolbar")
@@ -1250,6 +1278,19 @@ fn settings_form(ui: &mut Ui, st: &mut State) {
         }
         ui.end_row();
     });
+
+    if let Some(now) = st.offer() {
+        let says = moving::offer(crate::i18n::chinese());
+        section(ui, says.title);
+        w::hint(ui, says.text);
+        ui.add_space(4.0);
+        if ui.add_enabled(now, egui::Button::new(says.button)).clicked() {
+            st.cmds.push(Cmd::BringOver);
+        }
+        if !now {
+            w::hint(ui, says.busy);
+        }
+    }
 
     section(ui, "UPDATES");
     updates(ui, &st.update, &mut st.cmds, &grid);

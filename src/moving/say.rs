@@ -180,6 +180,32 @@ pub fn show_later(ui: &mut Ui, trouble: Trouble, quit: bool, zh: bool) -> Option
     page(ui, &later_words(trouble, quit, zh), &[Answer::Again, if quit { Answer::Quit } else { Answer::Seen }], zh)
 }
 
+/// The part of the settings for data that may still come, and why not now.
+pub struct Offer {
+    pub title: &'static str,
+    pub text: &'static str,
+    pub button: &'static str,
+    pub busy: &'static str,
+}
+
+pub fn offer(zh: bool) -> Offer {
+    if zh {
+        Offer {
+            title: "OpenIV 的資料",
+            text: "這台 Mac 上還有 OpenIV 的資料沒有帶過來。只會補上 OpenWhy 還沒有的，不會蓋掉你在這裡寫的內容，OpenIV 的也不會動到。帶過來以後，OpenWhy 會自動重新打開。",
+            button: "把資料帶過來",
+            busy: "現在還不行：請先停止錄影、關閉即時重播，並關閉面試視窗。面試視窗裡還有沒處理完的草稿或檢查，也要先完成或離開。",
+        }
+    } else {
+        Offer {
+            title: "DATA FROM OPENIV",
+            text: "OpenIV's data on this Mac have not come along yet. Only what OpenWhy doesn't have is added: nothing you wrote here is replaced, and OpenIV's data stay as they are. Afterwards OpenWhy opens again by itself.",
+            button: "Bring the Data Over",
+            busy: "Not possible right now: stop recording, turn off the replay buffer and close the interview window first. If it still has unfinished drafts or a check, finish or leave them before.",
+        }
+    }
+}
+
 /// The first answer is what most want.
 fn page(ui: &mut Ui, text: &str, answers: &[Answer], zh: bool) -> Option<Answer> {
     let mut answer = None;

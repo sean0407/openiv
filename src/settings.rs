@@ -1,4 +1,4 @@
-//! App settings, persisted as JSON in ~/Library/Application Support/OpenIV.
+//! App settings, persisted as JSON in the app's folder (`moving::folder`).
 //! The app turns them into the same `record` arguments the CLI takes, so
 //! both share one code path (`crate::prepare`).
 
@@ -243,39 +243,19 @@ fn value<T: ValueEnum>(v: T) -> String {
     v.to_possible_value().map(|p| p.get_name().to_string()).unwrap_or_default()
 }
 
-/// The text of the first of `files` that is there.
-fn first_file(files: &[PathBuf]) -> Option<String> {
-    files.iter().find(|f| f.exists()).and_then(|f| std::fs::read_to_string(f).ok())
-}
-
 impl Settings {
-    /// $REC_SETTINGS, else ~/Library/Application Support/OpenIV/settings.json.
+    /// $REC_SETTINGS, else `settings.json` in the app's folder.
     pub fn path() -> PathBuf {
         if let Some(p) = std::env::var_os("REC_SETTINGS") {
             return PathBuf::from(p);
         }
-        // A test neither reads nor writes the person's own.
-        if cfg!(test) {
-            return std::env::temp_dir().join(format!("openiv-test-{}/OpenIV/settings.json", std::process::id()));
-        }
-        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-        home.join("Library/Application Support/OpenIV/settings.json")
-    }
-
-    /// The settings file. Until OpenIV has saved its own, that is the one
-    /// from when it was called OpenREC.
-    fn read() -> Option<String> {
-        let path = Self::path();
-        let old = path.parent()?.with_file_name("OpenREC").join("settings.json");
-        let mut files = vec![path];
-        if std::env::var_os("REC_SETTINGS").is_none() {
-            files.push(old);
-        }
-        first_file(&files)
+        // Until data from the previous version have their answer, it is one that
+        // can't be there. In a test it is a made-up one.
+        crate::moving::folder().join("settings.json")
     }
 
     pub fn load() -> Self {
-        let mut s = Self::read().and_then(|t| Self::from_json(&t)).unwrap_or_else(|| {
+        let mut s = std::fs::read_to_string(Self::path()).ok().and_then(|t| Self::from_json(&t)).unwrap_or_else(|| {
             let mut s = Settings::default();
             s.localize_cards();
             s
@@ -587,22 +567,6 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["--webcam", "default"]));
         assert!(args.windows(2).any(|w| w == ["--codec", "prores"]));
         assert!(args.windows(2).any(|w| w == ["--window", "42"]));
-    }
-
-    /// The settings from before the app was renamed count until there are new
-    /// ones.
-    #[test]
-    fn settings_come_along_from_the_old_name() {
-        let dir = std::env::temp_dir().join(format!("openiv-rename-{}", std::process::id()));
-        let (new, old) = (dir.join("OpenIV/settings.json"), dir.join("OpenREC/settings.json"));
-        let files = [new.clone(), old.clone()];
-        assert_eq!(first_file(&files), None);
-        for (f, text) in [(&old, "old"), (&new, "new")] {
-            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
-            std::fs::write(f, text).unwrap();
-            assert_eq!(first_file(&files).as_deref(), Some(text));
-        }
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A window's recording can move to a display: it must know what is

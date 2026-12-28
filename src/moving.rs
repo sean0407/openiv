@@ -87,6 +87,8 @@
 //!   for the password. It is neither read nor looked for: [`key_words`] says so
 //!   where the person needs a key and has none. `claude::KEY` has a new name, so
 //!   that the new version never asks for the old one's.
+//! - Being signed in (`sessions.json`, `account.lock`) isn't either: OpenIV never
+//!   had it, so if such a file is there it is from a test version.
 //! - macOS's permissions (screen, microphone, camera, notifications) belong to
 //!   [`BUNDLE_ID`]: macOS asks again, and the message says it will.
 //! - Of the old app's user defaults only the person's two choices about updates
@@ -154,9 +156,6 @@
 //! Copying takes as long as the disk needs. It asks for no window and no main
 //! thread.
 
-// Until the app uses it.
-#![allow(dead_code)]
-
 mod gate;
 mod say;
 
@@ -173,10 +172,10 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-#[allow(unused_imports)] // As above.
 pub use gate::{Ready, folder, must_quit, ready};
-#[allow(unused_imports)]
-pub use say::{key_words, later_words, show, show_later, trouble_words, words};
+pub use say::{key_words, offer, show, show_later};
+#[cfg(test)]
+use say::{later_words, trouble_words, words};
 
 /// The app's name, everywhere.
 pub const NAME: &str = "OpenWhy";
@@ -395,6 +394,8 @@ struct Found {
 }
 
 const SETTINGS_FILE: &str = "settings.json";
+/// Who is signed in belongs to the app that it was: see the header.
+const SESSIONS: &str = "sessions.json";
 
 /// What is at `p` itself; None if nothing is.
 fn there(p: &Path) -> io::Result<Option<Metadata>> {
@@ -420,7 +421,7 @@ fn look(at: &Places) -> Result<Found, Trouble> {
             if m.is_dir() && m.dev() == disk {
                 found.dirs.insert(path.clone(), m.mode() & 0o777);
                 go(&e.path(), &format!("{path}/"), disk, found)?;
-            } else if name.ends_with(".lock") || name.ends_with(".new") || name == ".DS_Store" {
+            } else if name.ends_with(".lock") || name.ends_with(".new") || name == ".DS_Store" || path == SESSIONS {
                 continue;
             } else if m.is_file() && !path.eq_ignore_ascii_case(NOTE) && !path.starts_with(SWAPPED) {
                 found.files.insert(path, stamp(&m));

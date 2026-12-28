@@ -8,6 +8,7 @@
 //! window is closed.
 
 mod alerts;
+mod arrival;
 mod dock;
 mod interview;
 mod macos;
@@ -57,6 +58,8 @@ pub enum Cmd {
     CheckForUpdates,
     /// Install new versions without asking, or not.
     AutoUpdate(bool),
+    /// Bring the previous version's data over now.
+    BringOver,
     Quit,
 }
 
@@ -269,6 +272,8 @@ pub struct State {
     pub disk_left: Option<f64>,
     pub update: updater::Status,
     pub interview: interview::State,
+    /// The previous version's data.
+    pub arrival: arrival::Arrival,
 }
 
 impl State {
@@ -643,7 +648,7 @@ fn start_error(what: &str, e: &anyhow::Error) -> (String, bool) {
 }
 
 impl App {
-    fn new(start_recording: bool) -> App {
+    fn new(_: crate::moving::Ready, arrival: arrival::Arrival, start_recording: bool) -> App {
         let mut st = State {
             settings: {
                 let s = Settings::load();
@@ -701,6 +706,7 @@ impl App {
             disk_left: None,
             update: Default::default(),
             interview: interview::State::new(),
+            arrival,
         };
         std::thread::spawn(|| crate::interview::voice::tidy(&std::env::temp_dir()));
         // Interviews that the service doesn't know are over.
@@ -757,94 +763,8 @@ impl App {
         }
     }
 
-    fn gpu(&mut self, surface: &wgpu::Surface<'static>) -> &Gpu {
-        if self.gpu.is_none() {
-            let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-            let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                compatible_surface: Some(surface),
-                ..Default::default()
-            }))
-            .expect("no compatible GPU adapter");
-            let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-                label: Some("openiv"),
-                required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
-                ..Default::default()
-            }))
-            .expect("create device");
-            self.gpu = Some(Gpu { instance, adapter, device, queue });
-        }
-        self.gpu.as_ref().unwrap()
-    }
-
     fn open_window(&mut self, el: &ActiveEventLoop, title: &str, size: (f64, f64), min: (f64, f64)) -> Win {
-        use winit::platform::macos::WindowAttributesExtMacOS;
-        let attrs = Window::default_attributes()
-            .with_title(title)
-            .with_inner_size(winit::dpi::LogicalSize::new(size.0, size.1))
-            .with_min_inner_size(winit::dpi::LogicalSize::new(min.0, min.1))
-            .with_titlebar_transparent(true)
-            .with_fullsize_content_view(true)
-            .with_title_hidden(true)
-            // REC_GUI_UNSEEN: for REC_GUI_SHOT while someone uses this Mac.
-            .with_visible(std::env::var_os("REC_GUI_UNSEEN").is_none())
-            .with_active(!background());
-        let window = Arc::new(el.create_window(attrs).expect("create window"));
-        // A throwaway instance creates the first surface; the shared one
-        // after that (surfaces must come from the adapter's instance).
-        let surface = match &self.gpu {
-            Some(g) => g.instance.create_surface(window.clone()).expect("surface"),
-            None => {
-                let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-                let s = instance.create_surface(window.clone()).expect("surface");
-                let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                    compatible_surface: Some(&s),
-                    ..Default::default()
-                }))
-                .expect("no compatible GPU adapter");
-                let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-                    label: Some("openiv"),
-                    required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
-                    ..Default::default()
-                }))
-                .expect("create device");
-                self.gpu = Some(Gpu { instance, adapter, device, queue });
-                s
-            }
-        };
-        let g = self.gpu(&surface);
-        let caps = surface.get_capabilities(&g.adapter);
-        let format = caps.formats.iter().copied().find(|f| !f.is_srgb()).unwrap_or(caps.formats[0]);
-        let px = window.inner_size();
-        let config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            format,
-            width: px.width.max(1),
-            height: px.height.max(1),
-            present_mode: wgpu::PresentMode::AutoVsync,
-            desired_maximum_frame_latency: 2,
-            alpha_mode: caps.alpha_modes[0],
-            view_formats: vec![],
-            color_space: Default::default(),
-        };
-        surface.configure(&g.device, &config);
-        let renderer = egui_wgpu::Renderer::new(&g.device, format, egui_wgpu::RendererOptions::default());
-        let ctx = egui::Context::default();
-        theme::apply(&ctx);
-        let egui = egui_winit::State::new(
-            ctx.clone(),
-            egui::ViewportId::ROOT,
-            &window,
-            Some(window.scale_factor() as f32),
-            window.theme(),
-            Some(g.device.limits().max_texture_dimension_2d as usize),
-        );
-        let (x, y) = theme::TRAFFIC_LIGHTS;
-        macos::inset_traffic_lights(&window, x, y);
-        // egui and the preview are sRGB: let macOS convert them for the
-        // display (wide-gamut panels otherwise show them oversaturated).
-        macos::tag_layers_srgb(&window);
-        window.request_redraw();
-        Win { window, surface, config, egui, ctx, renderer, repaint_at: None, occluded: false }
+        open_window(&mut self.gpu, el, title, size, min)
     }
 
     fn show_main(&mut self, el: &ActiveEventLoop) {
@@ -886,6 +806,7 @@ impl App {
 
     fn show_settings(&mut self, el: &ActiveEventLoop) {
         if self.settings_win.is_none() {
+            self.st.arrival.look();
             let w = self.open_window(el, t("OpenIV Settings"), (520.0, 820.0), (460.0, 480.0));
             self.settings_win = Some(w);
         }
@@ -1613,6 +1534,7 @@ impl App {
             Cmd::Source(p) => self.pick_source(p),
             Cmd::CheckForUpdates => updater::check(),
             Cmd::AutoUpdate(on) => updater::set_auto(on),
+            Cmd::BringOver => self.bring_over(),
             Cmd::Quit => self.quit(),
         }
     }
@@ -1622,6 +1544,9 @@ impl App {
     fn tick(&mut self, el: &ActiveEventLoop) {
         if self.quitting {
             return;
+        }
+        if crate::moving::must_quit() {
+            return self.tick_shut();
         }
         // REC_SHOW_MENU: open the menu bar menu once, 3 s after launch
         // (for screenshots). It tracks modally until dismissed.
@@ -1673,6 +1598,9 @@ impl App {
         let ui_cmds = std::mem::take(&mut self.st.cmds);
         for c in cmds.into_iter().chain(ui_cmds) {
             self.handle(el, c);
+            if crate::moving::must_quit() {
+                return;
+            }
         }
         self.sync_update();
         let (finished, running): (Vec<_>, Vec<_>) = self.st.replay_saves.drain(..).partition(|h| h.is_finished());
@@ -1793,44 +1721,119 @@ impl App {
         let Some((kind, win)) = windows.into_iter().find_map(|(k, w)| w.as_mut().filter(|w| w.window.id() == which).map(|w| (k, w))) else {
             return;
         };
-        let input = win.egui.take_egui_input(&win.window);
         let st = &mut self.st;
-        let out = win.ctx.run_ui(input, |ui| {
-            match kind {
-                Which::Main => ui::main_window(ui, st),
-                Which::Settings => ui::settings_window(ui, st),
-                Which::Interview => interview::window(ui, &mut st.interview),
-            }
+        paint(gpu, win, |ui| match kind {
+            Which::Main => ui::main_window(ui, st),
+            Which::Settings => ui::settings_window(ui, st),
+            Which::Interview => interview::window(ui, &mut st.interview),
         });
-        // Taken here: they are this window's, even if it isn't drawn below.
-        let (drag, zoom) = (ui::take_drag_request(), ui::take_zoom_request());
-        win.egui.handle_platform_output(&win.window, out.platform_output);
-        let delay = out.viewport_output.get(&egui::ViewportId::ROOT).map_or(Duration::MAX, |v| v.repaint_delay);
-        win.repaint_at = if delay < Duration::from_secs(60) { Some(Instant::now() + delay) } else { None };
-        let ppp = out.pixels_per_point;
-        let prims = win.ctx.tessellate(out.shapes, ppp);
-        let frame = match win.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
-            _ => {
-                win.surface.configure(&gpu.device, &win.config);
-                update_textures(gpu, win, &out.textures_delta);
-                return;
-            }
-        };
-        let (x, y) = theme::TRAFFIC_LIGHTS;
-        macos::inset_traffic_lights(&win.window, x, y);
-        let view = frame.texture.create_view(&Default::default());
-        let px = [win.config.width, win.config.height];
-        draw(gpu, win, &view, px, ppp, &prims, &out.textures_delta);
-        win.window.pre_present_notify();
-        gpu.queue.present(frame);
-        // Drag the window by the toolbar (the titlebar is transparent).
-        if drag {
-            let _ = win.window.drag_window();
+    }
+}
+
+/// One more window; the first one brings `gpu` with it.
+fn open_window(gpu: &mut Option<Gpu>, el: &ActiveEventLoop, title: &str, size: (f64, f64), min: (f64, f64)) -> Win {
+    use winit::platform::macos::WindowAttributesExtMacOS;
+    let attrs = Window::default_attributes()
+        .with_title(title)
+        .with_inner_size(winit::dpi::LogicalSize::new(size.0, size.1))
+        .with_min_inner_size(winit::dpi::LogicalSize::new(min.0, min.1))
+        .with_titlebar_transparent(true)
+        .with_fullsize_content_view(true)
+        .with_title_hidden(true)
+        // REC_GUI_UNSEEN: for REC_GUI_SHOT while someone uses this Mac.
+        .with_visible(std::env::var_os("REC_GUI_UNSEEN").is_none())
+        .with_active(!background());
+    let window = Arc::new(el.create_window(attrs).expect("create window"));
+    // A throwaway instance creates the first surface; the shared one
+    // after that (surfaces must come from the adapter's instance).
+    let surface = match gpu.as_ref() {
+        Some(g) => g.instance.create_surface(window.clone()).expect("surface"),
+        None => {
+            let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+            let s = instance.create_surface(window.clone()).expect("surface");
+            let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                compatible_surface: Some(&s),
+                ..Default::default()
+            }))
+            .expect("no compatible GPU adapter");
+            let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some("openiv"),
+                required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
+                ..Default::default()
+            }))
+            .expect("create device");
+            *gpu = Some(Gpu { instance, adapter, device, queue });
+            s
         }
-        if zoom {
-            macos::title_double_clicked(&win.window);
+    };
+    let g = gpu.as_ref().expect("made just now");
+    let caps = surface.get_capabilities(&g.adapter);
+    let format = caps.formats.iter().copied().find(|f| !f.is_srgb()).unwrap_or(caps.formats[0]);
+    let px = window.inner_size();
+    let config = wgpu::SurfaceConfiguration {
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        format,
+        width: px.width.max(1),
+        height: px.height.max(1),
+        present_mode: wgpu::PresentMode::AutoVsync,
+        desired_maximum_frame_latency: 2,
+        alpha_mode: caps.alpha_modes[0],
+        view_formats: vec![],
+        color_space: Default::default(),
+    };
+    surface.configure(&g.device, &config);
+    let renderer = egui_wgpu::Renderer::new(&g.device, format, egui_wgpu::RendererOptions::default());
+    let ctx = egui::Context::default();
+    theme::apply(&ctx);
+    let egui = egui_winit::State::new(
+        ctx.clone(),
+        egui::ViewportId::ROOT,
+        &window,
+        Some(window.scale_factor() as f32),
+        window.theme(),
+        Some(g.device.limits().max_texture_dimension_2d as usize),
+    );
+    let (x, y) = theme::TRAFFIC_LIGHTS;
+    macos::inset_traffic_lights(&window, x, y);
+    // egui and the preview are sRGB: let macOS convert them for the
+    // display (wide-gamut panels otherwise show them oversaturated).
+    macos::tag_layers_srgb(&window);
+    window.request_redraw();
+    Win { window, surface, config, egui, ctx, renderer, repaint_at: None, occluded: false }
+}
+
+/// Draw what `ui` shows into the window.
+fn paint(gpu: &Gpu, win: &mut Win, ui: impl FnMut(&mut egui::Ui)) {
+    let input = win.egui.take_egui_input(&win.window);
+    let out = win.ctx.run_ui(input, ui);
+    // Taken here: they are this window's, even if it isn't drawn below.
+    let (drag, zoom) = (ui::take_drag_request(), ui::take_zoom_request());
+    win.egui.handle_platform_output(&win.window, out.platform_output);
+    let delay = out.viewport_output.get(&egui::ViewportId::ROOT).map_or(Duration::MAX, |v| v.repaint_delay);
+    win.repaint_at = if delay < Duration::from_secs(60) { Some(Instant::now() + delay) } else { None };
+    let ppp = out.pixels_per_point;
+    let prims = win.ctx.tessellate(out.shapes, ppp);
+    let frame = match win.surface.get_current_texture() {
+        wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
+        _ => {
+            win.surface.configure(&gpu.device, &win.config);
+            update_textures(gpu, win, &out.textures_delta);
+            return;
         }
+    };
+    let (x, y) = theme::TRAFFIC_LIGHTS;
+    macos::inset_traffic_lights(&win.window, x, y);
+    let view = frame.texture.create_view(&Default::default());
+    let px = [win.config.width, win.config.height];
+    draw(gpu, win, &view, px, ppp, &prims, &out.textures_delta);
+    win.window.pre_present_notify();
+    gpu.queue.present(frame);
+    // Drag the window by the toolbar (the titlebar is transparent).
+    if drag {
+        let _ = win.window.drag_window();
+    }
+    if zoom {
+        macos::title_double_clicked(&win.window);
     }
 }
 
@@ -1939,7 +1942,12 @@ impl ApplicationHandler for App {
             WindowEvent::CloseRequested => {
                 match which {
                     Which::Main => self.hide_main(),
-                    Which::Settings => self.settings_win = None,
+                    // The app has nothing else to show any more.
+                    Which::Settings if crate::moving::must_quit() => arrival::end(),
+                    Which::Settings => {
+                        self.st.arrival.failed = None;
+                        self.settings_win = None;
+                    }
                     Which::Interview => {
                         self.st.interview.closed();
                         self.interview_win = None;
@@ -2530,13 +2538,17 @@ pub fn run(start_recording: bool, settings: bool, window: Option<u32>) -> Result
         .build()?;
     let _ = PROXY.set(Mutex::new(el.create_proxy()));
     dock::install();
-    let mut app = App::new(start_recording);
-    app.st.settings.window = window;
-    app.reopened = reopened;
-    if settings {
-        push(Cmd::ShowSettings);
-    }
-    el.run_app(&mut app)?;
+    // Before anything is read or saved.
+    let mut shell = arrival::Shell::new(arrival::Arrival::real(), Box::new(move |ready, arrival| {
+        let mut app = App::new(ready, arrival, start_recording);
+        app.st.settings.window = window;
+        app.reopened = reopened;
+        if settings {
+            push(Cmd::ShowSettings);
+        }
+        app
+    }))?;
+    el.run_app(&mut shell)?;
     let _ = std::fs::remove_file(record::pidfile_path());
     Ok(())
 }

@@ -170,6 +170,13 @@ impl MenuBar {
         }
     }
 
+    /// Take the icon away.
+    pub fn remove(self) {
+        if let Some(s) = &self.status {
+            NSStatusBar::systemStatusBar().removeStatusItem(s);
+        }
+    }
+
     pub fn hotkey_unavailable(&mut self) {
         self.hotkey_ok = false;
         self.retitle();

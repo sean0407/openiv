@@ -88,6 +88,11 @@ pub struct State {
     /// anew; None if the file is broken.
     book: Option<Book>,
     has_key: bool,
+    /// That a key saved in the previous version has to be saved here again, in
+    /// English and in Chinese.
+    key_again: [Option<String>; 2],
+    /// The window is open.
+    shown: bool,
     /// The service that this App was built for: see `account_view`.
     #[allow(dead_code)]
     backend: Option<Backend>,
@@ -752,6 +757,8 @@ impl State {
             removing: None,
             book: None,
             has_key: false,
+            key_again: [None, None],
+            shown: false,
             backend: Backend::real(),
             account: account_view::Desk::default(),
             key: String::new(),
@@ -841,6 +848,18 @@ impl State {
             Source::Both(..) => Some(None),
             _ => None,
         }
+    }
+
+    /// The window is open, or something is still there that is saved nowhere:
+    /// drafts, or a check that isn't finished.
+    pub fn holds(&self) -> bool {
+        self.shown || self.open() || self.import.is_some() || self.checking.is_some()
+    }
+
+    /// Everything that can be saved is.
+    pub fn saved(&mut self) -> bool {
+        self.save();
+        self.locked || !(self.unsaved || self.job_unsaved)
     }
 
     fn save(&mut self) {
@@ -968,6 +987,7 @@ impl State {
         self.import = self.import.take().filter(|i| i.drafts.is_some());
         self.checking = self.checking.take().filter(|c| c.running.is_some() || c.typing(&self.cards));
         self.again();
+        self.shown = false;
     }
 
     /// The app quits: what must end first (it may take a moment).
@@ -980,11 +1000,14 @@ impl State {
 
     /// The window opens, or shows the time before an interview again.
     pub fn refresh(&mut self) {
+        self.shown = true;
         self.book = Book::load(&Book::path()).ok();
         self.has_key = match &self.backend {
             Some(b) => self.account.refresh(b),
             None => crate::interview::coach::has_key(),
         };
+        let old = crate::moving::Places::real().filter(|_| self.backend.is_none() && !self.has_key);
+        self.key_again = [false, true].map(|zh| crate::moving::key_words(old.as_ref()?, false, zh));
         self.past = past::list(&self.folder);
         self.facts.refresh();
         // One may have been downloaded meanwhile.
@@ -3528,6 +3551,9 @@ fn claude(ui: &mut Ui, st: &mut State) {
                     ui.add(TextEdit::singleline(&mut st.key).password(true).hint_text(t("Claude API key")).char_limit(300).margin(vec2(8.0, 4.0)).desired_width(ui.available_width()));
                 });
             });
+            if let Some(again) = &st.key_again[crate::i18n::chinese() as usize] {
+                ui.add(Label::new(RichText::new(again).size(SECONDARY + 1.0).color(ORANGE)).wrap());
+            }
             w::hint(ui, "Kept only in this Mac's keychain. Without a key, the cards work by themselves.");
         }
         if let Some(e) = &st.key_problem {

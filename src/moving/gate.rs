@@ -227,7 +227,7 @@ mod tests {
     #[test]
     fn whoever_puts_it_into_the_app_cannot_forget_it() {
         let read = |p: &str| std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(p)).unwrap();
-        let more: String = ["src/app/ui.rs", "src/app/interview.rs"].map(read).concat();
+        let more: String = ["src/app/ui.rs", "src/app/interview.rs", "src/app/arrival.rs"].map(read).concat();
         let calls: String = more.lines().filter(|l| l.contains("moving::") && !l.trim_start().starts_with("//")).map(|l| format!("{l}\n")).collect();
         assert_eq!(forgotten(&read("src/settings.rs"), &format!("{calls}{}", read("src/app/mod.rs"))), [""; 0]);
         // That it would say so.
@@ -388,6 +388,19 @@ mod tests {
         std::fs::write(at.new().join(".DS_Store"), "x").unwrap();
         begin_empty(&at).unwrap();
         assert_eq!(state(&at), State::Later);
+    }
+
+    /// Being signed in belongs to the app that it was.
+    #[test]
+    fn who_is_signed_in_doesnt_come_along() {
+        let (_f, at) = made_up("signed-in");
+        for file in ["sessions.json", "account.lock", "more/sessions.json"] {
+            std::fs::write(at.old().join(file), "[]").unwrap();
+        }
+        let b = carry(&at, &closed()).unwrap();
+        assert_eq!((b.files, b.left.len()), (vec!["more/deep/a.json".to_string(), "more/sessions.json".into(), "settings.json".into()], 0));
+        assert!(!at.new().join("sessions.json").exists() && !at.new().join("account.lock").exists());
+        assert!(at.old().join("sessions.json").exists());
     }
 
     #[test]
