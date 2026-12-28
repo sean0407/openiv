@@ -32,6 +32,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::ValueEnum;
+use interview_audio::Engine;
 
 use super::budget::Purse;
 use super::coach::{Ai, Setup};
@@ -147,10 +148,18 @@ impl Times {
 }
 
 pub fn run(list: &Path, most: f64, times: Option<&Path>) -> Result<()> {
-    all(list, most, times, Setup::real(), super::transcriber, &mut std::io::stdout())
+    each(list, most, times, Setup::real(), &|| Ok(interview_audio::engine::apple()), &mut std::io::stdout())
 }
 
+/// With a program in the transcriber's place.
+#[cfg(test)]
 fn all(list: &Path, most: f64, times: Option<&Path>, setup: Setup, helper: impl Fn() -> Result<PathBuf>, to: &mut dyn Write) -> Result<()> {
+    each(list, most, times, setup, &|| Ok(Arc::new(super::ear::Script(helper()?))), to)
+}
+
+type Engines<'a> = &'a dyn Fn() -> Result<Arc<dyn Engine>>;
+
+fn each(list: &Path, most: f64, times: Option<&Path>, setup: Setup, engine: Engines, to: &mut dyn Write) -> Result<()> {
     ensure!(most.is_finite() && most > 0.0, "--max-cost must be more than 0 dollars");
     let lines = std::fs::read_to_string(list).map_err(Into::into).and_then(|t| lines(&t)).with_context(|| list.display().to_string())?;
     let measure = times.is_some();
@@ -167,7 +176,7 @@ fn all(list: &Path, most: f64, times: Option<&Path>, setup: Setup, helper: impl 
         writeln!(to, "{name}: {}", line.sound.display())?;
         let before = purse.spent();
         let mut marks = Marks::default();
-        let r = one(line, &setup.url, &key, &helper, &purse, &mut marks);
+        let r = one(line, &setup.url, &key, engine, &purse, &mut marks);
         let result = if purse.refused().is_some() { "stopped" } else if r.is_ok() { "done" } else { "failed" };
         times.add(n + 1, &marks, purse.spent() - before, result)?;
         // What there is, even if it stops here.
@@ -195,7 +204,7 @@ fn all(list: &Path, most: f64, times: Option<&Path>, setup: Setup, helper: impl 
 
 /// One question, with nothing of the others but the key and what is left to
 /// spend.
-fn one(line: &Line, url: &str, key: &Arc<str>, helper: &dyn Fn() -> Result<PathBuf>, purse: &Arc<Purse>, marks: &mut Marks) -> Result<()> {
+fn one(line: &Line, url: &str, key: &Arc<str>, engine: Engines, purse: &Arc<Purse>, marks: &mut Marks) -> Result<()> {
     // Without them it would be another question, and perhaps the person's own.
     for file in [&line.sound, &line.cards, &line.settings] {
         ensure!(file.is_file(), "{} is missing", file.display());
@@ -209,7 +218,7 @@ fn one(line: &Line, url: &str, key: &Arc<str>, helper: &dyn Fn() -> Result<PathB
         move || Ok(Some(key))
     }), service: None };
     let agreed = Consent { told: true, transcript: true, suggestions: true, cloud: true, screen: false, keep: false }.agreed().unwrap();
-    let iv = Interview::paid(helper(), setup, agreed, Source::File(line.sound.clone()), plan, Arc::new(|| {}), PathBuf::new(), Some(purse.clone()));
+    let iv = Interview::paid(engine()?, setup, agreed, Source::File(line.sound.clone()), plan, Arc::new(|| {}), PathBuf::new(), Some(purse.clone()));
     let r = tell(iv, line.lang, None, true, &mut out, &|| purse.refused().is_some(), marks);
     *LEFT_OUT.lock().unwrap() = None;
     let r = r.and_then(|ai| match ai {

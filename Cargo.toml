@@ -31,6 +31,10 @@ objc2-quartz-core = "0.3"
 objc2-user-notifications = { version = "0.3", features = ["block2"] }
 objc2-screen-capture-kit = { version = "0.3", features = ["block2", "dispatch2", "objc2-core-media", "objc2-core-graphics", "objc2-core-foundation", "objc2-av-foundation"] }
 
+# Sound and speech to text, shared with the interviewers' app; what this app uses
+# of it is in src/interview/ear.rs. Always one revision, never a folder.
+interview-audio = { git = "https://github.com/sean0407/interview-audio", rev = "afdd9dd4683759da08cb95fdcd881dacb63a1ff3" }
+
 egui = "0.36"
 egui-wgpu = "0.36"
 egui-winit = "0.36"

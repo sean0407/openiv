@@ -574,6 +574,8 @@ const ZH: &[(&str, &str)] = &[
     ("Turn my microphone into text too", "也把我的麥克風轉成文字"),
     ("Ticks off the points you've made. Works without headphones: what your loudspeakers play is left out.", "講過的重點會自動打勾。不戴耳機也能用，會濾掉喇叭播放的聲音。"),
     ("OpenWhy may not use the microphone. Allow it in System Settings > Privacy & Security > Microphone.", "OpenWhy 沒有麥克風權限。請到「系統設定 > 隱私權與安全性 > 麥克風」開啟。"),
+    ("No microphone was found. Connect one, or choose another.", "找不到麥克風。請接上麥克風，或選另一支。"),
+    ("OpenWhy may not listen to what this Mac plays. Allow it in System Settings > Privacy & Security > Screen & System Audio Recording, then open OpenWhy again.", "OpenWhy 沒有權限聽這台 Mac 播放的聲音。請到「系統設定 > 隱私權與安全性 > 螢幕與系統錄音」開啟，再重新打開 OpenWhy。"),
     ("Your microphone isn't heard: {}", "聽不到你的麥克風：{}"),
     ("What do they speak?", "對方說哪種語言？"),
     ("Chinese", "中文"),
