@@ -11,7 +11,7 @@
 //!   other kinds: neither that they fetch nor that they don't. Without `-format` it goes
 //!   by what is in the file, so a page that is called `cv.docx` is read as a page.
 //! - So the kind is said each time (`-format`), by the file's first bytes ([`format_of`]): HTML and
-//!   anything unknown is refused with "The file can't be read.", and `-noload` stays.
+//!   anything unknown is refused with "This can't be read here. Paste the text instead.", and `-noload` stays.
 //! - And it always runs by [`without_network`]: `/usr/bin/sandbox-exec` with a profile that denies
 //!   `network*` to it and to what it starts. If that isn't there or doesn't work, the file
 //!   can't be read; it never runs without. Text can still be pasted.
@@ -88,7 +88,7 @@ pub fn read_file(path: &Path) -> Result<Page> {
         "docx" | "doc" | "rtf" | "odt" => {
             let mut first = vec![];
             std::fs::File::open(path).and_then(|f| f.take(8).read_to_end(&mut first)).context("The file can't be read.")?;
-            let format = format_of(&kind, &first).context("The file can't be read.")?;
+            let format = format_of(&kind, &first).context(NOT_HERE)?;
             textutil(&["-convert", "txt", "-stdout", "-noload", "-format", format], Some(path), None)?
         }
         "txt" | "md" | "text" => words(&std::fs::read(path).context("The file can't be read.")?)?,
@@ -203,6 +203,9 @@ fn without_network(program: &str) -> Command {
     c
 }
 
+/// Whatever is wrong, there is always this way.
+const NOT_HERE: &str = "This can't be read here. Paste the text instead.";
+
 /// A long file takes a few seconds.
 const PATIENCE: Duration = Duration::from_secs(30);
 
@@ -223,7 +226,6 @@ fn textutil(args: &[&str], file: Option<&Path>, input: Option<&Path>) -> Result<
 
 /// What it writes, if it ends well and in time.
 fn read_out(mut c: Command, patience: Duration) -> Result<String> {
-    const NOT_HERE: &str = "This can't be read here. Paste the text instead.";
     let mut child = c.stdout(Stdio::piped()).stderr(Stdio::null()).spawn().context(NOT_HERE)?;
     let mut out = child.stdout.take().context(NOT_HERE)?;
     let (tx, rx) = channel();
@@ -1146,7 +1148,7 @@ mod tests {
         for kind in ["doc", "rtf", "odt", "docx"] {
             let said = reading(kind, page.as_bytes()).map(|p| p.text).map_err(|e| e.to_string());
             assert!(asked.lock().unwrap().is_empty(), "{kind}: {:?}", asked.lock().unwrap());
-            assert_eq!(said, Err("The file can't be read.".into()), "{kind}");
+            assert_eq!(said, Err("This can't be read here. Paste the text instead.".into()), "{kind}");
         }
     }
 
