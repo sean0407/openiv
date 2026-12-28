@@ -142,8 +142,8 @@ fn cause(trouble: Trouble, zh: bool) -> String {
             "The Copy Isn't the Same\nThe copy differed from OpenIV's data, so it was not used. The disk may have a problem. Try again.",
         ),
         Trouble::Stopped => (
-            "帶資料時中途停住了\nOpenWhy 發生錯誤，這次沒有做完。請再試一次，會從還沒完成的地方接著做。",
-            "It Stopped in the Middle\nSomething went wrong in OpenWhy, and it didn't finish. Try again: it goes on with what is left.",
+            "帶資料時中途停住了\nOpenWhy 發生錯誤，這次沒有做完。請再試一次。",
+            "It Stopped in the Middle\nSomething went wrong in OpenWhy, and it didn't finish. Try again.",
         ),
         Trouble::Unsaved => (
             "經歷卡或職缺說明還沒存好\n你在 OpenWhy 寫的經歷卡或職缺說明存不進去。為了不弄丟這些內容，還沒有開始帶資料。請確認磁碟還有空間、OpenWhy 的資料夾可以寫入，再試一次。",
