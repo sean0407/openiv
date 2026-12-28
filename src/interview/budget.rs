@@ -126,6 +126,10 @@ impl Book {
         Some(Reserved { month, dollars })
     }
 
+    fn reserve_extra(&mut self, dollars: f64, after: f64, month: String) -> Option<Reserved> {
+        if self.spent_in(&month) + dollars + after > self.limit { None } else { self.reserve(dollars, month) }
+    }
+
     fn settle(&mut self, r: Reserved, dollars: f64) {
         // A new month began meanwhile: it isn't the old one's file any more.
         if self.month == r.month {
@@ -139,9 +143,67 @@ pub fn reserve(path: &Path, dollars: f64) -> Result<Option<Reserved>> {
     Ok(Book::update(path, |b| b.reserve(dollars, month()))?.1)
 }
 
+/// The same for a call that nobody would miss: only if there is still room for
+/// one of `after` dollars then.
+pub fn reserve_extra(path: &Path, dollars: f64, after: f64) -> Result<Option<Reserved>> {
+    Ok(Book::update(path, |b| b.reserve_extra(dollars, after, month()))?.1)
+}
+
 /// The call is over and cost `dollars`. Returns what the month has cost.
 pub fn settle(path: &Path, r: Reserved, dollars: f64) -> Result<f64> {
     Ok(Book::update(path, |b| b.settle(r, dollars))?.0.spent())
+}
+
+/// What several interviews together may cost, whatever the month's limit is.
+#[derive(Debug)]
+pub struct Purse {
+    most: f64,
+    now: std::sync::Mutex<(f64, Option<f64>)>,
+}
+
+impl Purse {
+    pub fn new(most: f64) -> Purse {
+        Purse { most, now: Default::default() }
+    }
+
+    /// Room for a call that costs at most `dollars`. After one that has none
+    /// there is none for any other.
+    pub fn reserve(&self, dollars: f64) -> bool {
+        let mut n = self.now.lock().unwrap();
+        if n.1.is_none() && n.0 + dollars > self.most {
+            n.1 = Some(dollars);
+        }
+        if n.1.is_none() {
+            n.0 += dollars;
+        }
+        n.1.is_none()
+    }
+
+    /// The same for a call that nobody would miss: only if there is still room
+    /// for one of `after` dollars then. If not, nothing was refused.
+    pub fn reserve_extra(&self, dollars: f64, after: f64) -> bool {
+        let mut n = self.now.lock().unwrap();
+        let room = n.1.is_none() && n.0 + dollars + after <= self.most;
+        if room {
+            n.0 += dollars;
+        }
+        room
+    }
+
+    /// A call that had room for `reserved` is over and cost `dollars`.
+    pub fn settle(&self, reserved: f64, dollars: f64) {
+        self.now.lock().unwrap().0 += dollars - reserved;
+    }
+
+    /// With what is reserved.
+    pub fn spent(&self) -> f64 {
+        self.now.lock().unwrap().0
+    }
+
+    /// What the call would have cost at most that there was no room for.
+    pub fn refused(&self) -> Option<f64> {
+        self.now.lock().unwrap().1
+    }
 }
 
 fn month() -> String {

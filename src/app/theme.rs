@@ -430,6 +430,15 @@ pub mod tests {
         if pingfang("PingFangTC-Regular").is_some() { 1.0 } else { 1.5 }
     }
 
+    /// The fonts as on a Mac without PingFang.
+    pub fn without_pingfang(ctx: &egui::Context) {
+        let mut fonts = fonts();
+        for weight in ["Regular", "Medium", "Semibold"] {
+            fonts.font_data.insert(format!("Chinese-{weight}"), heiti(weight).expect("Heiti TC"));
+        }
+        ctx.set_fonts(fonts);
+    }
+
     /// Chinese next to Latin text: in its own font, level with it and with
     /// its neighbours.
     #[test]
@@ -442,12 +451,7 @@ pub mod tests {
             let ctx = egui::Context::default();
             apply(&ctx);
             if plain {
-                // As on a Mac without PingFang.
-                let mut fonts = fonts();
-                for weight in ["Regular", "Medium", "Semibold"] {
-                    fonts.font_data.insert(format!("Chinese-{weight}"), heiti(weight).expect("Heiti TC"));
-                }
-                ctx.set_fonts(fonts);
+                without_pingfang(&ctx);
             }
             ctx.set_pixels_per_point(scale);
             for _ in 0..2 {

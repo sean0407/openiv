@@ -125,7 +125,7 @@ fn done(ui: &mut Ui, s: &Score) {
             w::divider(ui);
             ui.label(RichText::new(t("Practice next")).font(theme::semibold(BODY)));
             for next in &s.next {
-                bullet(ui, |ui| text(ui, next, BODY, p.text));
+                bullet(ui, 24.0, RichText::new(next).size(BODY).color(p.text), |_| {});
             }
         }
     });

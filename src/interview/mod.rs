@@ -4,6 +4,7 @@
 //! Nothing listens until an [`Interview`] starts, and it only starts with an
 //! [`Agreed`], which only [`Consent::agreed`] makes.
 
+pub mod batch;
 pub mod budget;
 pub mod cards;
 pub mod claude;
@@ -15,6 +16,7 @@ pub mod look;
 pub mod memory;
 pub mod once;
 pub mod own;
+pub mod pace;
 pub mod past;
 pub mod practice;
 pub mod prefs;
@@ -24,6 +26,46 @@ pub mod secrets;
 pub mod terms;
 pub mod vet;
 pub mod voice;
+pub mod yours;
+
+/// For tests: whether work grows with the text and not with its square. Only
+/// what this thread itself had of the processor counts, not how long it waited
+/// for its turn, so a busy Mac changes nothing.
+#[cfg(test)]
+pub(crate) mod work {
+    fn of(what: impl Fn()) -> f64 {
+        let now = || {
+            let mut t: libc::timespec = unsafe { std::mem::zeroed() };
+            assert_eq!(unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) }, 0);
+            t.tv_sec as f64 + t.tv_nsec as f64 / 1e9
+        };
+        let at = now();
+        what();
+        now() - at
+    }
+
+    /// `long` is sixteen times as much as `short`: about as much work as
+    /// sixteen short ones, not as 256. They take turns and about as long as
+    /// each other, so that slower cores hit both alike. The least of each
+    /// counts, and what looks like too much is measured again.
+    pub fn grows(name: &str, short: impl Fn(), long: impl Fn()) {
+        let (mut a, mut b) = (f64::MAX, f64::MAX);
+        for round in 1.. {
+            a = a.min(of(|| (0..16).for_each(|_| short())));
+            b = b.min(of(&long));
+            if b < a * 2.0 + 0.0005 {
+                return;
+            }
+            assert!(round < 12, "{name:?}: {a} {b}");
+        }
+    }
+
+    /// The same for something said over and over, 5,000 and 80,000 letters.
+    pub fn evenly(unit: &str, what: impl Fn(&str)) {
+        let [short, long] = [5_000, 80_000].map(|n: usize| unit.repeat(n / unit.chars().count()));
+        grows(unit, || what(&short), || what(&long));
+    }
+}
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::fd::AsRawFd;
@@ -208,6 +250,11 @@ pub struct Log {
     pub heard_sound: bool,
     /// The last time it was as loud as talk.
     pub loud: Option<Instant>,
+    /// When the sound would have begun, by when it was last that loud; None:
+    /// with the listening.
+    began: Option<Instant>,
+    /// It is a noise that stays the same, and nobody's voice.
+    steady: bool,
     /// The language it listens in, and the one it should.
     pub lang: Lang,
     pub want: Lang,
@@ -222,6 +269,8 @@ pub struct Log {
     /// words were said, in seconds since the listening began.
     base: f64,
     said: Option<(f64, f64)>,
+    /// The words are another transcriber's, for another language.
+    foreign: bool,
     pub coach: coach::Shown,
     /// The text may go to an AI in the cloud.
     pub cloud: bool,
@@ -288,6 +337,7 @@ impl Log {
         }
         (self.ear, self.lang, self.base, self.said) = (ear, self.want, from, Some((from, now)));
         (self.next, self.fetching, self.lang_problem) = (Next::Waiting, false, None);
+        self.foreign = true;
         from
     }
 
@@ -326,6 +376,17 @@ impl Log {
 
     fn heard(&mut self, start: f64, end: f64) {
         self.said = Some((self.base + start, self.base + end));
+        self.foreign = false;
+    }
+
+    /// Whether all the talk so far is in words, and in the language that is
+    /// wanted.
+    fn covered(&self) -> bool {
+        if self.foreign || self.lang != self.want {
+            return false;
+        }
+        let (Some(began), Some(said), Some(loud)) = (self.began.or(self.since), self.said, self.loud) else { return false };
+        began + Duration::from_secs_f64(said.1.max(0.0)) >= loud
     }
 
     /// Words that were never settled are kept as they are.
@@ -505,9 +566,9 @@ impl Recent {
     }
 
     /// The sound since `from`, as far as it is kept.
-    fn since(&self, from: f64) -> Vec<u8> {
+    fn since(&self, from: f64) -> Vec<f32> {
         let count = self.total.saturating_sub((from * RATE).round() as usize).min(self.samples.len());
-        self.samples.range(self.samples.len() - count..).flat_map(|v| v.to_le_bytes()).collect()
+        self.samples.range(self.samples.len() - count..).copied().collect()
     }
 }
 
@@ -574,6 +635,12 @@ impl Interview {
 
     /// `keep_in`: the folder for its text, if that was agreed to.
     fn saving(helper: Result<PathBuf>, setup: coach::Setup, agreed: Agreed, source: Source, plan: Plan, wake: Wake, keep_in: PathBuf) -> Interview {
+        Interview::paid(helper, setup, agreed, source, plan, wake, keep_in, None)
+    }
+
+    /// `purse`: what Claude may cost together with other interviews.
+    #[allow(clippy::too_many_arguments)]
+    fn paid(helper: Result<PathBuf>, setup: coach::Setup, agreed: Agreed, source: Source, plan: Plan, wake: Wake, keep_in: PathBuf, purse: Option<Arc<budget::Purse>>) -> Interview {
         let Plan { cards, job, lang, mic, say } = plan;
         let terms = Arc::new(Terms::new(&cards, &job));
         let mine = Mine { on: mic.is_some(), ..Mine::default() };
@@ -589,7 +656,7 @@ impl Interview {
         // read the key, and the interview doesn't.
         let coach = agreed.cloud().then(|| {
             let (cards, log, stop, wake) = (cards.clone(), log.clone(), stop.clone(), wake.clone());
-            std::thread::spawn(move || coach::run(setup, cards, job, log, stop, wake))
+            std::thread::spawn(move || coach::run(setup, cards, job, log, stop, wake, purse))
         });
         if agreed.screen() {
             let (log, stop, wake) = (log.clone(), stop.clone(), wake.clone());
@@ -777,6 +844,7 @@ pub(crate) struct Ear {
     lang: Lang,
     helper: Option<Helper>,
     sound: Option<SyncSender<Vec<u8>>>,
+    ahead: Arc<Mutex<pace::Ahead>>,
     threads: Vec<std::thread::JoinHandle<()>>,
 }
 
@@ -793,8 +861,12 @@ impl Ear {
         let output = child.stdout.take().unwrap();
         let helper = Helper(child);
         no_sigpipe(&input).context("starting the transcriber")?;
+        let ahead = Arc::new(Mutex::new(pace::Ahead::default()));
+        let sent = ahead.clone();
         let reader = std::thread::spawn(move || {
             for line in BufReader::new(output).lines().map_while(Result::ok) {
+                // Its times are those of what it was sent.
+                let line = sent.lock().unwrap().line(&line);
                 hear(&line);
             }
         });
@@ -802,7 +874,7 @@ impl Ear {
         // stops the capture. About ten seconds of sound.
         let (tx, rx) = sync_channel::<Vec<u8>>(512);
         let writer = std::thread::spawn(move || write(input, rx));
-        Ok(Ear { id, lang, helper: Some(helper), sound: Some(tx), threads: vec![writer, reader] })
+        Ok(Ear { id, lang, helper: Some(helper), sound: Some(tx), ahead, threads: vec![writer, reader] })
     }
 
     /// Why it stopped, if it did.
@@ -815,7 +887,11 @@ impl Ear {
         Ok(())
     }
 
-    fn send(&self, bytes: Vec<u8>) -> Result<()> {
+    fn send(&self, sound: &[f32]) -> Result<()> {
+        let bytes: Vec<u8> = self.ahead.lock().unwrap().pass(sound).iter().flat_map(|v| v.to_le_bytes()).collect();
+        if bytes.is_empty() {
+            return Ok(());
+        }
         match self.sound.as_ref().map(|s| s.try_send(bytes)) {
             Some(Err(TrySendError::Full(_))) => bail!("the transcriber doesn't keep up"),
             Some(Err(TrySendError::Disconnected(_))) => bail!("the transcriber stopped"),
@@ -927,7 +1003,7 @@ fn change_language(ear: &mut Ear, next: &mut Option<Ear>, start: &dyn Fn(usize, 
         let from = log.lock().unwrap().hand_over(n.id, recent.secs());
         // The other one ends here.
         *ear = next.take().unwrap();
-        ear.send(recent.since(from))?;
+        ear.send(&recent.since(from))?;
     } else {
         return Ok(());
     }
@@ -1007,7 +1083,7 @@ fn feed(source: Source, mic: Option<Option<String>>, ear: &mut Ear, start: &dyn 
             None
         }
     };
-    let (mut recent, mut next) = (Recent::default(), None);
+    let (mut recent, mut next, mut level) = (Recent::default(), None, pace::Level::default());
     while !stop.load(Ordering::SeqCst) {
         // Its last words may say why.
         if matches!(log.lock().unwrap().phase, Phase::Ended(_)) {
@@ -1029,20 +1105,22 @@ fn feed(source: Source, mic: Option<Option<String>>, ear: &mut Ear, start: &dyn 
         }
         match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(Sound::Samples(s)) => {
+                recent.add(&s);
                 let peak = s.iter().fold(0.0f32, |m, v| m.max(v.abs()));
-                if peak > 0.001 {
+                log.lock().unwrap().steady = level.steady(&s);
+                if peak > pace::FAINT {
                     let mut log = log.lock().unwrap();
                     log.heard_sound = true;
                     // Above a call's background noise.
-                    if peak > 0.01 {
-                        log.loud = Some(Instant::now());
+                    if peak > pace::TALK {
+                        let now = Instant::now();
+                        (log.loud, log.began) = (Some(now), now.checked_sub(Duration::from_secs_f64(recent.secs())));
                     }
                 }
                 if let Some(o) = own {
                     o.gate.plays(&s);
                 }
-                recent.add(&s);
-                ear.send(s.iter().flat_map(|v| v.to_le_bytes()).collect())?;
+                ear.send(&s)?;
             }
             Ok(Sound::Mine(s)) => {
                 if let Some(o) = own {
@@ -1121,57 +1199,119 @@ pub fn check(file: PathBuf, mic: Option<PathBuf>, cards: Vec<Card>, lang: Lang, 
     let agreed = Consent { told: true, transcript: true, suggestions: true, cloud, screen: false, keep: false }.agreed().unwrap();
     let plan = Plan { cards, job: cards::load_job(&cards::job_path()).unwrap_or_default(), lang, mic: mic.is_some().then_some(None), say: voice::Say::default() };
     let source = if let Some(m) = mic { Source::Both(file, m) } else { Source::File(file) };
-    let mut iv = Interview::start(agreed, source, plan, Arc::new(|| {}));
-    let mut switch = switch;
-    let mut now = lang;
-    let mut last = None;
-    let mut coach = coach::Shown::default();
-    while !iv.is_over() {
-        std::thread::sleep(Duration::from_millis(10));
-        let log = iv.log();
-        let at = log.since.map_or(0.0, |s| s.elapsed().as_secs_f64());
-        if log.lang != now {
-            now = log.lang;
-            println!("{at:6.2} s  now {now:?}");
+    let iv = Interview::start(agreed, source, plan, Arc::new(|| {}));
+    tell(iv, lang, switch, cloud, &mut std::io::stdout(), &|| false, &mut Marks::default()).map(|_| ())
+}
+
+/// When things were on the screen first.
+#[derive(Default)]
+struct Marks {
+    /// The card that is there now.
+    card: Option<Instant>,
+    /// The last letters of what was said.
+    words: Option<Instant>,
+    /// The first sentence of each answer: of what to say, or that nothing is
+    /// on the cards for it.
+    first: Vec<Instant>,
+    /// They were last heard.
+    loud: Option<Instant>,
+}
+
+impl Marks {
+    fn see(&mut self, was: (&Option<Shown>, &coach::Shown, usize), log: &Log) {
+        let now = Instant::now();
+        let title = |s: &Option<Shown>| s.as_ref().map(|s| s.card.title.clone());
+        if title(was.0) != title(&log.shown) {
+            self.card = log.shown.is_some().then_some(now);
         }
-        if switch.is_some_and(|s| at >= s) {
-            switch = None;
-            drop(log);
-            iv.speak(if lang == Lang::Chinese { Lang::English } else { Lang::Chinese });
-            println!("{at:6.2} s  switch");
-            continue;
+        if was.2 != coach::letters(&log.text()) {
+            self.words = Some(now);
         }
-        if log.shown != last {
-            last = log.shown.clone();
-            if let Some(s) = &last {
-                println!("{:6.2} s  card: {}", s.at.as_secs_f64(), s.card.title);
-            }
+        // An answer's own time tells it from the one before.
+        let told = |s: &coach::Shown| s.answer.as_ref().filter(|a| !a.points.is_empty() || !a.gap.is_empty() || a.nothing).map(|a| (a.took, a.from));
+        if told(&log.coach).is_some() && told(was.1) != told(&log.coach) {
+            self.first.push(now);
         }
-        if log.coach != coach {
-            if log.coach.ai != coach.ai || log.coach.answer != coach.answer || log.coach.cost != coach.cost {
-                println!("Claude: {:?} ${:.5} {:?}", log.coach.ai, log.coach.cost, log.coach.answer);
-            }
-            coach = log.coach.clone();
-        }
+        self.loud = log.loud;
+    }
+
+    /// The seconds from the last that was heard of them to the card, the last
+    /// words and the first sentence. Before it is less than 0.
+    fn after(&self) -> [Option<f64>; 3] {
+        let secs = |t: Instant| self.loud.map(|l| t.saturating_duration_since(l).as_secs_f64() - l.saturating_duration_since(t).as_secs_f64());
+        // What answered only half of the question isn't it.
+        let first = self.first.iter().find(|t| self.loud.is_some_and(|l| **t >= l)).or(self.first.last());
+        [self.card.and_then(secs), self.words.and_then(secs), first.copied().and_then(secs)]
+    }
+}
+
+/// Writes down what comes out of an interview, and when, until it is over;
+/// before that if there is `enough`. Returns how Claude did.
+fn tell(mut iv: Interview, lang: Lang, switch: Option<f64>, cloud: bool, to: &mut dyn Write, enough: &dyn Fn() -> bool, marks: &mut Marks) -> Result<coach::Ai> {
+    let r = told(&iv, lang, switch, to, enough, marks);
+    if r.is_err() {
+        iv.stop();
     }
     // The cost of a call that was cut short.
     if let Some(c) = iv.coach.take() {
         let _ = c.join();
     }
+    r?;
     let log = iv.log();
     if cloud {
-        println!("Claude: {:?} ${:.5}, ${:.2} this month", log.coach.ai, log.coach.cost, log.coach.month);
+        writeln!(to, "Claude: {:?} ${:.5}, ${:.2} this month", log.coach.ai, log.coach.cost, log.coach.month)?;
     }
     for l in &log.lines {
-        println!("{:6.2} s  {}{}", l.start, if l.who == Who::Me { "ME " } else { "" }, l.text);
+        writeln!(to, "{:6.2} s  {}{}", l.start, if l.who == Who::Me { "ME " } else { "" }, l.text)?;
     }
     if let Some(p) = &log.mine.problem {
-        println!("microphone: {p}");
+        writeln!(to, "microphone: {p}")?;
     }
     match &log.phase {
         Phase::Ended(Some(why)) => bail!("{why}"),
-        _ => Ok(()),
+        _ => Ok(log.coach.ai.clone()),
     }
+}
+
+fn told(iv: &Interview, lang: Lang, mut switch: Option<f64>, to: &mut dyn Write, enough: &dyn Fn() -> bool, marks: &mut Marks) -> Result<()> {
+    let mut now = lang;
+    let mut letters = 0;
+    let mut last = None;
+    let mut coach = coach::Shown::default();
+    while !iv.is_over() {
+        std::thread::sleep(Duration::from_millis(10));
+        if enough() {
+            iv.stop();
+        }
+        let log = iv.log();
+        let at = log.since.map_or(0.0, |s| s.elapsed().as_secs_f64());
+        marks.see((&last, &coach, letters), &log);
+        letters = coach::letters(&log.text());
+        if log.lang != now {
+            now = log.lang;
+            writeln!(to, "{at:6.2} s  now {now:?}")?;
+        }
+        if switch.is_some_and(|s| at >= s) {
+            switch = None;
+            drop(log);
+            iv.speak(if lang == Lang::Chinese { Lang::English } else { Lang::Chinese });
+            writeln!(to, "{at:6.2} s  switch")?;
+            continue;
+        }
+        if log.shown != last {
+            last = log.shown.clone();
+            if let Some(s) = &last {
+                writeln!(to, "{:6.2} s  card: {}", s.at.as_secs_f64(), s.card.title)?;
+            }
+        }
+        if log.coach != coach {
+            if log.coach.ai != coach.ai || log.coach.answer != coach.answer || log.coach.cost != coach.cost {
+                writeln!(to, "Claude: {:?} ${:.5} {:?}", log.coach.ai, log.coach.cost, log.coach.answer)?;
+            }
+            coach = log.coach.clone();
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1288,9 +1428,24 @@ mod tests {
         }
         assert_eq!((r.secs(), r.samples.len()), (40.0, (KEPT * RATE) as usize));
         let from = r.since(38.0);
-        assert_eq!((from.len(), &from[..4]), (2 * RATE as usize * 4, &38f32.to_le_bytes()[..]));
-        assert_eq!(r.since(0.0).len(), (KEPT * RATE) as usize * 4, "no more than there is");
+        assert_eq!((from.len(), from[0]), (2 * RATE as usize, 38.0));
+        assert_eq!(r.since(0.0).len(), (KEPT * RATE) as usize, "no more than there is");
         assert!(r.since(40.0).is_empty() && r.since(50.0).is_empty());
+    }
+
+    #[test]
+    fn words_of_another_language_dont_cover_the_talk() {
+        let t = Instant::now();
+        let mut log = Log { since: Some(t), loud: Some(t + Duration::from_secs(2)), ..Log::default() };
+        log.take(r#"{"type":"partial","text":"hao du yu","start":0,"end":2}"#, None);
+        assert!(log.covered());
+        log.want = Lang::English;
+        assert!(!log.covered(), "they will be heard again");
+        log.hand_over(1, 2.5);
+        log.loud = Some(t + Duration::from_secs(2));
+        assert!(!log.covered(), "nobody has yet");
+        log.hear(1, r#"{"type":"partial","text":"How do you","start":0.3,"end":2.3}"#, None);
+        assert!(log.covered());
     }
 
     #[test]
@@ -1433,7 +1588,8 @@ mod tests {
     fn serve(server: std::net::TcpListener, reply: String, tx: std::sync::mpsc::Sender<String>) {
         use std::io::Read;
         std::thread::spawn(move || {
-            for (i, s) in server.incoming().enumerate() {
+            let mut i = 0;
+            for s in server.incoming() {
                 let reply = reply.split('\0').nth(i).or(reply.split('\0').last()).unwrap();
                 let mut s = s.unwrap();
                 let (mut got, mut b) = (vec![], [0; 4096]);
@@ -1448,6 +1604,13 @@ mod tests {
                         break t;
                     }
                 };
+                // One that only warms up (see `pace`) is no question.
+                if sent.contains(r#""max_tokens":0"#) {
+                    let said = r#"{"type":"message","content":[],"stop_reason":"max_tokens","usage":{"input_tokens":0,"output_tokens":0}}"#;
+                    let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{said}", said.len()).as_bytes());
+                    continue;
+                }
+                i += 1;
                 let _ = tx.send(sent);
                 let _ = s.write_all(reply.as_bytes());
             }

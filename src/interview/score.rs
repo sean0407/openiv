@@ -663,10 +663,11 @@ pub(crate) mod tests {
         let replies = replies.to_vec();
         std::thread::spawn(move || {
             let mut open = vec![];
-            for (i, s) in server.incoming().enumerate() {
+            let mut i = 0;
+            for s in server.incoming() {
                 let mut s = s.unwrap();
                 let (mut got, mut b) = (vec![], [0; 4096]);
-                let body = loop {
+                let body: Value = loop {
                     let n = s.read(&mut b).unwrap_or(0);
                     got.extend(&b[..n]);
                     if let Some(h) = got.windows(4).position(|w| w == b"\r\n\r\n") {
@@ -680,8 +681,15 @@ pub(crate) mod tests {
                         break Value::Null;
                     }
                 };
+                // The call without words (`pace`) takes no reply, and is no question.
+                if body["max_tokens"] == 0 {
+                    let said = json!({"type": "message", "content": [], "stop_reason": "max_tokens", "usage": {"input_tokens": 0, "output_tokens": 0}}).to_string();
+                    let _ = s.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{said}", said.len()).as_bytes());
+                    continue;
+                }
                 let _ = tx.send(body);
-                let text = match replies.get(i).or(replies.last()).unwrap() {
+                i += 1;
+                let text = match replies.get(i - 1).or(replies.last()).unwrap() {
                     Says(t) => stream(t, "end_turn"),
                     Cut(t) => stream(t, "max_tokens"),
                     No(head) => format!("HTTP/1.1 {head}\r\nconnection: close\r\n\r\n{{\"type\":\"error\",\"error\":{{\"message\":\"no\"}}}}"),

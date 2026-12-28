@@ -15,6 +15,7 @@ use super::cards::Card;
 use super::coach::{Setup, about, letters};
 use super::listen::{RATE, Sound};
 use super::once::{self, Running};
+use super::yours::NO_MERITS;
 use super::{Lang, Log, Wake, voice};
 
 pub const QUESTIONS: usize = 5;
@@ -55,6 +56,7 @@ fn request(cards: &[Card], job: &str, lang: Lang) -> Value {
 - 至少一題請對方舉過去的實例，至少一題是這個職位的專業情境題，至少一題追問經歷卡裡沒說清楚的地方。
 - 題目會直接唸出來，要像真人面試官當面說話：每題一到三個短句，每句 25 個字以內，一句只說一件事，用句號或問號斷句。唸出來 20 秒以內。不要一次問三件以上的事。
 - 用平常說話的詞，不用「請闡述」「針對」「有鑑於」這種書面語，也不用括號、斜線、條列和表情符號。
+- {NO_MERITS}
 
 輸出格式，每行一題，不加編號或其他文字：
 - 題目"
@@ -195,6 +197,11 @@ pub fn ask(log: &Mutex<Log>, ready: Ready, to: SyncSender<Sound>, stop: &AtomicB
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
+
+    use super::super::budget::Book;
+    use super::super::import::State;
+    use super::super::yours::stand::Stand;
     use super::*;
 
     /// A practice with these questions and a stand-in for the voice; `on` is
@@ -271,6 +278,224 @@ mod tests {
         assert!(!b.contains("照顧 8 床</"), "a card can't close its tag");
         let rules = request(&[], "", Lang::English)["system"].to_string();
         assert!(rules.contains("英文") && !["AI", "架構", "業務", "護理"].iter().any(|w| rules.contains(w)), "no line of work is written into it");
+        assert!(rules.contains(NO_MERITS), "a weakness is no merit here either");
         assert!(rules.contains("短句") && rules.contains("真人面試官"), "they are said aloud");
+    }
+
+    // With the real Claude: it costs money, so only by hand and with a key that
+    // is meant for it. Nothing is ever read from the keychain.
+
+    /// The jobs to practise for: a folder each, with job.json and cards.json.
+    /// They aren't in the repository.
+    const SETS: [(&str, Lang); 5] = [("account0", Lang::Chinese), ("buyer0", Lang::Chinese), ("dental0", Lang::Chinese), ("event0", Lang::Chinese), ("hotel0", Lang::English)];
+
+    /// Dollars, for all of them together.
+    const MOST: f64 = 0.50;
+
+    /// Asks for the questions of every job, as a practice does, and writes a
+    /// file for each. All of them share one book with `most` as its limit, and
+    /// after one that fails no other is asked. The key is in nothing that is
+    /// written or said.
+    fn each_job(env: impl Fn(&str) -> Option<String>, url: &str, most: f64) -> std::result::Result<Vec<String>, String> {
+        let var = |name: &str, what: &str| env(name).filter(|v| !v.trim().is_empty()).ok_or_else(|| format!("nothing was asked: set {name} to {what}"));
+        let key = var("OPENIV_PRACTICE_KEY", "an API key; this costs money")?.trim().to_string();
+        let hide = |text: String| text.replace(&key, "[key]");
+        let cases = std::path::PathBuf::from(var("OPENIV_PRACTICE_CASES", "the folder with a folder for each job")?);
+        let out = std::path::PathBuf::from(var("OPENIV_PRACTICE_OUT", "the folder for what comes out")?);
+        // Everything is there, and nothing is in the way, before the first call.
+        let mut jobs = vec![];
+        for (name, lang) in SETS {
+            let to = out.join(format!("{name}.json"));
+            let load = || -> Result<(Vec<Card>, String)> {
+                ensure!(to.symlink_metadata().is_err(), "{} is there already", to.display());
+                let dir = cases.join(name);
+                for f in ["cards.json", "job.json"] {
+                    ensure!(dir.join(f).is_file(), "{} is missing", dir.join(f).display());
+                }
+                let (cards, job) = (super::super::cards::load(&dir.join("cards.json"))?, super::super::cards::load_job(&dir.join("job.json"))?);
+                ensure!(!cards.is_empty() && !job.trim().is_empty(), "{name}: no card or no job");
+                Ok((cards, job))
+            };
+            let (cards, job) = load().map_err(|e| hide(format!("nothing was asked: {e:#}")))?;
+            jobs.push((name, lang, cards, job, to));
+        }
+        std::fs::create_dir_all(&out).map_err(|e| hide(e.to_string()))?;
+
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!("openiv-practice-real-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+        let book = dir.join("claude.json");
+        let _ = std::fs::remove_dir_all(&dir);
+        Book::update(&book, |b| b.limit = most).map_err(|e| hide(format!("{e:#}")))?;
+        let spent = || Book::load(&book).map(|b| b.spent()).map_err(|e| hide(format!("{e:#}")));
+        let mut said = vec![];
+        let end = (|| {
+            for (name, lang, cards, job, to) in &jobs {
+                let (before, k) = (spent()?, key.clone());
+                let setup = Setup { url: url.into(), book: book.clone(), key: Box::new(move || Ok(Some(k))) };
+                let running = questions(setup, cards, job, *lang, Arc::new(|| {}));
+                let (t, (questions, state)) = (Instant::now(), loop {
+                    let now = running.now();
+                    // A call gives up by itself after five minutes.
+                    if now.1 != State::Working {
+                        break now;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                });
+                let cost = spent()? - before;
+                if let State::Failed(why) = &state {
+                    return Err(hide(format!("{name}: {why}. US${:.5} of US${most:.2} is spent, and no other is asked", spent()?)));
+                }
+                let result = json!({
+                    "job": job,
+                    "cards": cards.iter().map(|c| &c.title).collect::<Vec<_>>(),
+                    "questions": questions,
+                    "cost_usd": cost,
+                });
+                let text = hide(serde_json::to_string_pretty(&result).unwrap());
+                std::fs::OpenOptions::new().write(true).create_new(true).open(to).and_then(|mut f| f.write_all(text.as_bytes())).map_err(|e| hide(format!("{}: {e}", to.display())))?;
+                said.push(hide(format!("{name}: {} questions, US${cost:.5}, {:.0} s", questions.len(), t.elapsed().as_secs_f64())));
+                if questions.len() != QUESTIONS || state != State::Done(true) {
+                    return Err(format!("{name}: not {QUESTIONS} whole questions, and no other is asked"));
+                }
+            }
+            said.push(format!("US${:.5} of US${most:.2} in all", spent()?));
+            Ok(())
+        })();
+        let _ = std::fs::remove_dir_all(&dir);
+        match end {
+            Ok(()) => Ok(said),
+            Err(e) => Err([said, vec![e]].concat().join("\n")),
+        }
+    }
+
+    #[test]
+    #[ignore = "asks Claude five times and costs money: needs OPENIV_PRACTICE_KEY, OPENIV_PRACTICE_CASES and OPENIV_PRACTICE_OUT"]
+    fn real_questions_fit_each_job() {
+        match each_job(|n| std::env::var(n).ok(), "https://api.anthropic.com/v1/messages", MOST) {
+            Ok(said) => println!("{}", said.join("\n")),
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    // The same with a stand-in for Claude and made-up jobs: it costs nothing.
+
+    const KEY: &str = "sk-made-up-4711";
+    const FIVE: &str = "- 第一題請介紹自己\n- 第二題說一次實例\n- 第三題遇到狀況怎麼辦\n- 第四題數字怎麼來的\n- 第五題為什麼想來\n- 第六題是多出來的\n";
+
+    struct Folder(std::path::PathBuf);
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    impl Folder {
+        fn new() -> Folder {
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let d = std::env::temp_dir().join(format!("openiv practice {} {}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+            for (n, (name, _)) in SETS.iter().enumerate() {
+                let dir = d.join("cases").join(name);
+                std::fs::create_dir_all(&dir).unwrap();
+                super::super::cards::save(&dir.join("cards.json"), &[Card { title: format!("卡{n}號"), points: format!("做法{n}號"), ..Card::default() }]).unwrap();
+                super::super::cards::save_job(&dir.join("job.json"), &format!("職缺{n}號")).unwrap();
+            }
+            Folder(d)
+        }
+
+        fn run(&self, s: &Stand, key: Option<&str>, most: f64) -> std::result::Result<Vec<String>, String> {
+            let env = |n: &str| match n {
+                "OPENIV_PRACTICE_KEY" => key.map(String::from),
+                "OPENIV_PRACTICE_CASES" => Some(self.0.join("cases").display().to_string()),
+                "OPENIV_PRACTICE_OUT" => Some(self.0.join("out").display().to_string()),
+                _ => None,
+            };
+            each_job(env, &format!("http://{}/", s.address()), most)
+        }
+
+        fn out(&self, n: usize) -> Option<String> {
+            std::fs::read_to_string(self.0.join("out").join(format!("{}.json", SETS[n].0))).ok()
+        }
+
+        /// The most the call for this job can cost.
+        fn worst(&self, n: usize) -> f64 {
+            let dir = self.0.join("cases").join(SETS[n].0);
+            most(&super::super::cards::load(&dir.join("cards.json")).unwrap(), &super::super::cards::load_job(&dir.join("job.json")).unwrap(), SETS[n].1)
+        }
+    }
+
+    #[test]
+    fn each_job_is_asked_once_and_knows_of_no_other() {
+        let f = Folder::new();
+        let answer = FIVE.replace("介紹自己", &format!("介紹自己 {KEY}"));
+        let s = Stand::new(&[&answer]);
+        let said = f.run(&s, Some(&format!(" {KEY}\n")), MOST).unwrap().join("\n");
+        let asked: Vec<String> = s.asked().iter().map(|a| a.to_string()).collect();
+        assert_eq!(asked.len(), 5, "{said}");
+        for (n, text) in asked.iter().enumerate() {
+            for other in 0..5 {
+                for of in ["職缺", "卡", "做法"] {
+                    assert_eq!(text.contains(&format!("{of}{other}號")), other == n, "{of}{other} in call {n}");
+                }
+            }
+            assert_eq!(text.contains("用英文"), n == 4, "{n}");
+        }
+        for n in 0..5 {
+            let out = f.out(n).unwrap();
+            let v: Value = serde_json::from_str(&out).unwrap();
+            assert_eq!((v["job"].as_str().unwrap(), v["cards"][0].as_str().unwrap()), (&*format!("職缺{n}號"), &*format!("卡{n}號")));
+            assert_eq!(v["questions"].as_array().unwrap().len(), 5);
+            assert!((v["cost_usd"].as_f64().unwrap() - 0.003).abs() < 1e-9, "{out}");
+            assert!(out.contains("[key]") && !out.contains(KEY), "{out}");
+        }
+        assert!(said.contains("US$0.01500 of US$0.50") && !said.contains(KEY), "{said}");
+    }
+
+    #[test]
+    fn no_call_is_made_that_could_be_too_much() {
+        let s = Stand::new(&[FIVE]);
+        let f = Folder::new();
+        let end = f.run(&s, Some(KEY), 0.001).unwrap_err();
+        assert!(end.contains("limit") && s.met() == 0 && f.out(0).is_none(), "{end}");
+        // Room for two: after them the third could be too much.
+        let end = f.run(&s, Some(KEY), f.worst(0) + 0.0031).unwrap_err();
+        assert!(end.contains("dental0") && end.contains("limit") && end.contains("US$0.00600"), "{end}");
+        assert_eq!((s.asked().len(), f.out(1).is_some(), f.out(2)), (2, true, None));
+    }
+
+    #[test]
+    fn fewer_than_five_questions_stop_it() {
+        let f = Folder::new();
+        let s = Stand::new(&["- 只有這一題嗎\n"]);
+        let end = f.run(&s, Some(KEY), MOST).unwrap_err();
+        assert!(end.contains("not 5 whole questions") && s.asked().len() == 1 && f.out(0).is_some(), "{end}");
+    }
+
+    #[test]
+    fn nothing_is_asked_without_a_key_or_with_something_in_the_way() {
+        let s = Stand::new(&[FIVE]);
+        let f = Folder::new();
+        for key in [None, Some("  ")] {
+            let end = f.run(&s, key, MOST).unwrap_err();
+            assert!(end.contains("set OPENIV_PRACTICE_KEY"), "{end}");
+        }
+        // The last one's file is there: not even the first is asked.
+        std::fs::create_dir_all(f.0.join("out")).unwrap();
+        std::fs::write(f.0.join("out/hotel0.json"), "kept").unwrap();
+        let end = f.run(&s, Some(KEY), MOST).unwrap_err();
+        assert!(end.contains("is there already") && f.out(4).as_deref() == Some("kept"), "{end}");
+        // A path with the key in it is said without it.
+        let g = Folder::new();
+        std::fs::rename(g.0.join("cases/buyer0/job.json"), g.0.join("cases/buyer0/other")).unwrap();
+        let cases = g.0.join(KEY);
+        std::fs::rename(g.0.join("cases"), &cases).unwrap();
+        let env = |n: &str| Some(match n {
+            "OPENIV_PRACTICE_KEY" => KEY.into(),
+            "OPENIV_PRACTICE_CASES" => cases.display().to_string(),
+            _ => g.0.join("out").display().to_string(),
+        });
+        let end = each_job(env, &format!("http://{}/", s.address()), MOST).unwrap_err();
+        assert!(end.contains("job.json is missing") && end.contains("[key]") && !end.contains(KEY), "{end}");
+        assert_eq!(s.met(), 0);
     }
 }

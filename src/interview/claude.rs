@@ -158,7 +158,7 @@ impl Client {
         let (tx, rx) = channel();
         self.calls.lock().unwrap().insert(task.taskIdentifier(), tx);
         task.resume();
-        Call { task, rx, buf: vec![], usage: None, reached: false, stop: None }
+        Call { task, rx, buf: vec![], streamed: body["stream"] == true, usage: None, reached: false, stop: None }
     }
 }
 
@@ -173,6 +173,8 @@ pub struct Call {
     task: Retained<NSURLSessionDataTask>,
     rx: Receiver<Raw>,
     buf: Vec<u8>,
+    /// It comes bit by bit, and not all at once in the end.
+    streamed: bool,
     /// As far as the API has said.
     pub usage: Option<Usage>,
     /// It may have reached the API, so it may cost something.
@@ -195,7 +197,9 @@ impl Call {
                 Raw::Bytes(200, b) => {
                     self.reached = true;
                     self.buf.extend(b);
-                    while let Some(n) = self.buf.iter().position(|b| *b == b'\n') {
+                    while self.streamed
+                        && let Some(n) = self.buf.iter().position(|b| *b == b'\n')
+                    {
                         let line: Vec<u8> = self.buf.drain(..=n).collect();
                         if let Some(o) = self.line(&String::from_utf8_lossy(&line)) {
                             let last = matches!(o, Out::Done(_) | Out::Failed(_));
@@ -208,6 +212,7 @@ impl Call {
                 }
                 // The body of an error.
                 Raw::Bytes(_, b) => self.buf.extend(b),
+                Raw::End(200, _, None) if !self.streamed => out.push(self.whole()),
                 Raw::End(200, _, None) => out.push(Out::Failed(later(NO_CONNECTION))),
                 Raw::End(status, wait, None) => out.push(Out::Failed(refused(status, wait, &self.buf))),
                 Raw::End(status, _, Some((code, words))) => {
@@ -219,6 +224,16 @@ impl Call {
             }
         }
         out
+    }
+
+    /// An answer that wasn't streamed. Its text is of no use to anybody yet.
+    fn whole(&mut self) -> Out {
+        let v: Value = serde_json::from_slice(&self.buf).unwrap_or_default();
+        if v["type"] != "message" {
+            return Out::Failed(later(NO_CONNECTION));
+        }
+        self.count(&v["usage"]);
+        Out::Done(v["stop_reason"].as_str().unwrap_or_default().into())
     }
 
     /// A line of the event stream; "event:" lines say nothing more.
