@@ -20,7 +20,6 @@ pub mod listen;
 pub mod look;
 pub mod memory;
 pub mod once;
-pub mod own;
 pub mod pace;
 pub mod past;
 pub mod practice;
@@ -73,20 +72,19 @@ pub(crate) mod work {
     }
 }
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::Write;
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
 use cards::Card;
-use listen::{RATE, Sound, SystemSound};
-use own::Own;
+use interview_audio::Engine;
+use listen::RATE;
 use service::Kind;
 use terms::Terms;
 
@@ -269,11 +267,8 @@ pub struct Log {
     pub lang_problem: Option<String>,
     /// Apple's model for the wanted language is on its way.
     pub fetching: bool,
-    /// The transcriber whose words count, and the next one's state.
-    ear: usize,
-    next: Next,
-    /// When this transcriber's sound began, and from when to when the last
-    /// words were said, in seconds since the listening began.
+    /// When the sound that the words' times count from began, and from when to
+    /// when the last words were said, in seconds since the listening began.
     base: f64,
     said: Option<(f64, f64)>,
     /// The words are another transcriber's, for another language.
@@ -291,16 +286,8 @@ pub struct Log {
     terms: Arc<Terms>,
 }
 
-/// A transcriber for another language, until it takes over.
-#[derive(Clone, Debug, Default, PartialEq)]
-enum Next {
-    #[default]
-    Waiting,
-    Ready,
-    Failed(String),
-}
-
-/// What the transcriber writes, a line each.
+/// What a transcriber writes, a line each.
+#[cfg(test)]
 #[derive(serde::Deserialize)]
 struct Event {
     r#type: String,
@@ -313,48 +300,32 @@ struct Event {
 }
 
 impl Log {
-    /// A line of transcriber number `ear`.
-    fn hear(&mut self, ear: usize, line: &str, cards: Option<&[Card]>) {
-        if ear == self.ear {
-            self.take(line, cards);
-        } else if ear > self.ear
-            && self.next == Next::Waiting
-            && let Ok(e) = serde_json::from_str::<Event>(line)
-        {
-            match e.r#type.as_str() {
-                "downloading" => self.fetching = true,
-                "ready" => self.next = Next::Ready,
-                "error" => self.next = Next::Failed(e.text),
-                _ => {}
-            }
-        }
+    /// A line of theirs, as a transcriber writes it.
+    #[cfg(test)]
+    fn hear(&mut self, _ear: usize, line: &str, cards: Option<&[Card]>) {
+        self.take(line, cards);
     }
 
-    /// Transcriber `ear` takes over, `now` seconds in. Returns from when on it
-    /// should hear the sound: the last words once more, if they are recent,
-    /// or a moment, for words that weren't written down yet.
-    /// What the other one made of them stays.
-    fn hand_over(&mut self, ear: usize, now: f64) -> f64 {
-        self.settle(now);
-        let from = self.said.filter(|s| now - s.1 < AGAIN).map_or(now - UNWRITTEN, |s| (s.0 - 0.3).max(now - KEPT)).max(0.0);
-        if from < now {
-            // Give it a moment to write down the words before they count as
-            // a whole question.
-            self.loud = Some(Instant::now());
+    /// Their words are in `lang` from now on. What the language before made of
+    /// them stays.
+    fn hand_over(&mut self, lang: Lang) {
+        self.settle(self.since.map_or(0.0, |s| s.elapsed().as_secs_f64()));
+        // Give it a moment to write down the words before they count as a whole
+        // question.
+        self.loud = Some(Instant::now());
+        (self.lang, self.foreign) = (lang, true);
+        if self.want == lang {
+            (self.fetching, self.lang_problem) = (false, None);
         }
-        (self.ear, self.lang, self.base, self.said) = (ear, self.want, from, Some((from, now)));
-        (self.next, self.fetching, self.lang_problem) = (Next::Waiting, false, None);
-        self.foreign = true;
-        from
     }
 
     /// The other language isn't to be had: go on in this one.
     fn stay(&mut self, why: Option<String>) {
-        (self.want, self.next, self.fetching, self.lang_problem) = (self.lang, Next::Waiting, false, why);
+        (self.want, self.fetching, self.lang_problem) = (self.lang, false, why);
     }
 
-    /// Take in a line of the transcriber's. `cards` is None without consent to
-    /// suggestions.
+    /// Take in a line of a transcriber's.
+    #[cfg(test)]
     fn take(&mut self, line: &str, cards: Option<&[Card]>) {
         let Ok(e) = serde_json::from_str::<Event>(line) else { return };
         match e.r#type.as_str() {
@@ -363,22 +334,25 @@ impl Log {
                 self.phase = Phase::Listening;
                 self.since = Some(Instant::now());
             }
-            "partial" => {
-                self.partial = self.terms.fix(&e.text);
-                self.heard(e.start, e.end);
-                self.suggest(cards);
-            }
-            "final" => {
-                self.partial.clear();
-                if !e.text.trim().is_empty() {
-                    self.heard(e.start, e.end);
-                    self.they_said(self.terms.fix(e.text.trim()), self.base + e.start, self.base + e.end);
-                }
-                self.suggest(cards);
-            }
+            kind @ ("partial" | "final") => self.they(kind == "final", &e.text, e.start, e.end, cards),
             "error" => self.end(Some(e.text)),
             _ => {}
         }
+    }
+
+    /// Their words; `settled`: they won't change any more. `cards` is None
+    /// without consent to suggestions.
+    fn they(&mut self, settled: bool, text: &str, start: f64, end: f64, cards: Option<&[Card]>) {
+        self.partial.clear();
+        if !text.trim().is_empty() {
+            self.heard(start, end);
+            if settled {
+                self.they_said(self.terms.fix(text.trim()), self.base + start, self.base + end);
+            } else {
+                self.partial = self.terms.fix(text);
+            }
+        }
+        self.suggest(cards);
     }
 
     fn heard(&mut self, start: f64, end: f64) {
@@ -431,35 +405,38 @@ impl Log {
     }
 
     /// A line of the microphone's transcriber number `id`.
+    #[cfg(test)]
     fn own(&mut self, id: usize, line: &str) {
         let Ok(e) = serde_json::from_str::<Event>(line) else { return };
         match e.r#type.as_str() {
             "ready" => self.mine.ready = Some(id),
             "error" => self.mine.problem = Some(e.text),
-            "partial" | "final" => {
-                let Some(base) = self.mine.bases.get(id).copied() else { return };
-                let text = self.terms.fix(e.text.trim());
-                let new = Line { who: Who::Me, text, start: base + e.start, end: base + e.end };
-                let mut theirs: Vec<Line> = self.lines.iter().filter(|l| l.who == Who::Them).cloned().collect();
-                if let Some((start, end)) = self.said {
-                    theirs.push(Line { text: self.partial.clone(), start, end, ..Line::default() });
-                }
-                let new = Some(new).filter(|l| !l.text.is_empty() && !echo(&theirs, l));
-                if e.r#type == "final" {
-                    if let Some(l) = new {
-                        let at = self.lines.iter().rposition(|x| x.start <= l.start).map_or(0, |i| i + 1);
-                        self.lines.insert(at, l);
-                    }
-                    if id == self.mine.ear {
-                        self.mine.partial.clear();
-                    }
-                } else if id == self.mine.ear {
-                    self.mine.partial = new.map(|l| l.text).unwrap_or_default();
-                }
-                self.tick_off();
-            }
+            kind @ ("partial" | "final") => self.me(id, kind == "final", &e.text, e.start, e.end),
             _ => {}
         }
+    }
+
+    /// The person's words, from the microphone's transcriber number `id`.
+    fn me(&mut self, id: usize, settled: bool, text: &str, start: f64, end: f64) {
+        let Some(base) = self.mine.bases.get(id).copied() else { return };
+        let new = Line { who: Who::Me, text: self.terms.fix(text.trim()), start: base + start, end: base + end };
+        let mut theirs: Vec<Line> = self.lines.iter().filter(|l| l.who == Who::Them).cloned().collect();
+        if let Some((start, end)) = self.said {
+            theirs.push(Line { text: self.partial.clone(), start, end, ..Line::default() });
+        }
+        let new = Some(new).filter(|l| !l.text.is_empty() && !echo(&theirs, l));
+        if settled {
+            if let Some(l) = new {
+                let at = self.lines.iter().rposition(|x| x.start <= l.start).map_or(0, |i| i + 1);
+                self.lines.insert(at, l);
+            }
+            if id == self.mine.ear {
+                self.mine.partial.clear();
+            }
+        } else if id == self.mine.ear {
+            self.mine.partial = new.map(|l| l.text).unwrap_or_default();
+        }
+        self.tick_off();
     }
 
     /// Mark the points that the person has made since they came up.
@@ -544,41 +521,6 @@ fn echo(theirs: &[Line], line: &Line) -> bool {
     cards::same(&line.text, &text) || (word.chars().count() <= 6 && plain(&text).contains(&word))
 }
 
-/// After a change of language, words said up to this many seconds ago are
-/// heard once more: they are why it was changed.
-const AGAIN: f64 = 10.0;
-/// Words show up at most this many seconds after they are said.
-const UNWRITTEN: f64 = 2.0;
-/// Seconds of sound that are kept for that, in memory only.
-const KEPT: f64 = 30.0;
-
-/// The last seconds of sound.
-#[derive(Default)]
-struct Recent {
-    samples: std::collections::VecDeque<f32>,
-    /// All that ever came.
-    total: usize,
-}
-
-impl Recent {
-    fn add(&mut self, s: &[f32]) {
-        self.samples.extend(s);
-        self.total += s.len();
-        let over = self.samples.len().saturating_sub((KEPT * RATE) as usize);
-        self.samples.drain(..over);
-    }
-
-    fn secs(&self) -> f64 {
-        self.total as f64 / RATE
-    }
-
-    /// The sound since `from`, as far as it is kept.
-    fn since(&self, from: f64) -> Vec<f32> {
-        let count = self.total.saturating_sub((from * RATE).round() as usize).min(self.samples.len());
-        self.samples.range(self.samples.len() - count..).copied().collect()
-    }
-}
-
 type Wake = Arc<dyn Fn() + Send + Sync>;
 
 /// A running interview. Dropping it ends it.
@@ -598,7 +540,7 @@ impl Interview {
         if agreed.cloud() {
             service::warm(&setup, &plan.cards, &plan.job);
         }
-        Interview::saving(transcriber(), setup, agreed, source, plan, wake, past::dir())
+        Interview::paid(interview_audio::engine::apple(), setup, agreed, source, plan, wake, past::dir(), None)
     }
 
     /// One whose last words come a second after it was told to stop.
@@ -644,14 +586,16 @@ impl Interview {
         Interview::saving(helper, setup, agreed, source, plan, wake, std::env::temp_dir().join("openwhy-none"))
     }
 
-    /// `keep_in`: the folder for its text, if that was agreed to.
+    /// `helper`: a program in the transcriber's place.
+    #[cfg(test)]
     fn saving(helper: Result<PathBuf>, setup: coach::Setup, agreed: Agreed, source: Source, plan: Plan, wake: Wake, keep_in: PathBuf) -> Interview {
-        Interview::paid(helper, setup, agreed, source, plan, wake, keep_in, None)
+        Interview::paid(Arc::new(ear::Script(helper.unwrap())), setup, agreed, source, plan, wake, keep_in, None)
     }
 
-    /// `purse`: what Claude may cost together with other interviews.
+    /// `keep_in`: the folder for its text, if that was agreed to. `purse`: what
+    /// Claude may cost together with other interviews.
     #[allow(clippy::too_many_arguments)]
-    fn paid(helper: Result<PathBuf>, setup: coach::Setup, agreed: Agreed, source: Source, plan: Plan, wake: Wake, keep_in: PathBuf, purse: Option<Arc<budget::Purse>>) -> Interview {
+    fn paid(engine: Arc<dyn Engine>, setup: coach::Setup, agreed: Agreed, source: Source, plan: Plan, wake: Wake, keep_in: PathBuf, purse: Option<Arc<budget::Purse>>) -> Interview {
         let Plan { cards, job, lang, mic, say } = plan;
         let terms = Arc::new(Terms::new(&cards, &job));
         let mine = Mine { on: mic.is_some(), ..Mine::default() };
@@ -682,7 +626,9 @@ impl Interview {
         let worker = std::thread::spawn({
             let (log, stop) = (log.clone(), stop.clone());
             move || {
-                let r = objc2::rc::autoreleasepool(|_| run(&helper?, source, mic, cards, &log, &stop, &wake));
+                // The first question is made while the model is loaded.
+                let ready = matches!(source, Source::Practice(..)).then(|| practice::prepare(&log, lang, &stop));
+                let r = objc2::rc::autoreleasepool(|_| ear::run(&ear::Real, engine, source, ready, mic, cards, &log, &stop, &wake));
                 // For the coach too.
                 stop.store(true, Ordering::SeqCst);
                 log.lock().unwrap().end(r.err().map(|e| format!("{e:#}")));
@@ -811,7 +757,8 @@ impl Drop for Interview {
     }
 }
 
-/// The transcriber: next to the app's program, or where the build put it.
+/// The program with the practice's voice: next to the app's program, or where
+/// the build put it.
 fn transcriber() -> Result<PathBuf> {
     let beside = std::env::current_exe().ok().and_then(|p| p.canonicalize().ok()).map(|p| p.with_file_name("openwhy-transcriber"));
     [beside, Some(PathBuf::from(env!("OPENWHY_TRANSCRIBER")))]
@@ -830,360 +777,14 @@ fn no_sigpipe(input: &impl AsRawFd) -> std::io::Result<()> {
     if unsafe { libc::fcntl(input.as_raw_fd(), F_SETNOSIGPIPE, 1) } == -1 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
 }
 
-/// Ends the transcriber whatever happens.
+/// Ends the program whatever happens.
 struct Helper(Child);
-
-impl Helper {
-    /// Its input is closed: it writes the last words and ends.
-    fn finish(&mut self) -> Result<()> {
-        let until = Instant::now() + Duration::from_secs(4);
-        while Instant::now() < until {
-            if let Some(s) = self.0.try_wait()? {
-                if s.success() {
-                    return Ok(());
-                }
-                bail!("the transcriber stopped ({s})");
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        bail!("the transcriber didn't finish in time")
-    }
-}
 
 impl Drop for Helper {
     fn drop(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
-}
-
-/// A transcriber for one language, with its sound and its words.
-pub(crate) struct Ear {
-    id: usize,
-    lang: Lang,
-    helper: Option<Helper>,
-    sound: Option<SyncSender<Vec<u8>>>,
-    ahead: Arc<Mutex<pace::Ahead>>,
-    threads: Vec<std::thread::JoinHandle<()>>,
-}
-
-impl Ear {
-    /// `hear` gets each line it writes.
-    fn start(program: &std::path::Path, id: usize, lang: Lang, mut hear: impl FnMut(&str) + Send + 'static) -> Result<Ear> {
-        let mut child = Command::new(program)
-            .arg(lang.locale())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .context("starting the transcriber")?;
-        let input = child.stdin.take().unwrap();
-        let output = child.stdout.take().unwrap();
-        let helper = Helper(child);
-        no_sigpipe(&input).context("starting the transcriber")?;
-        let ahead = Arc::new(Mutex::new(pace::Ahead::default()));
-        let sent = ahead.clone();
-        let reader = std::thread::spawn(move || {
-            for line in BufReader::new(output).lines().map_while(Result::ok) {
-                // Its times are those of what it was sent.
-                let line = sent.lock().unwrap().line(&line);
-                hear(&line);
-            }
-        });
-        // Writing waits when the transcriber does: not on the thread that
-        // stops the capture. About ten seconds of sound.
-        let (tx, rx) = sync_channel::<Vec<u8>>(512);
-        let writer = std::thread::spawn(move || write(input, rx));
-        Ok(Ear { id, lang, helper: Some(helper), sound: Some(tx), ahead, threads: vec![writer, reader] })
-    }
-
-    /// Why it stopped, if it did.
-    fn check(&mut self) -> Result<()> {
-        if let Some(h) = &mut self.helper
-            && let Some(s) = h.0.try_wait()?
-        {
-            bail!("the transcriber stopped ({s})");
-        }
-        Ok(())
-    }
-
-    fn send(&self, sound: &[f32]) -> Result<()> {
-        let bytes: Vec<u8> = self.ahead.lock().unwrap().pass(sound).iter().flat_map(|v| v.to_le_bytes()).collect();
-        if bytes.is_empty() {
-            return Ok(());
-        }
-        match self.sound.as_ref().map(|s| s.try_send(bytes)) {
-            Some(Err(TrySendError::Full(_))) => bail!("the transcriber doesn't keep up"),
-            Some(Err(TrySendError::Disconnected(_))) => bail!("the transcriber stopped"),
-            _ => Ok(()),
-        }
-    }
-
-    /// No more sound: wait for the last words.
-    fn finish(&mut self) -> Result<()> {
-        self.sound = None;
-        self.helper.as_mut().map_or(Ok(()), Helper::finish)
-    }
-}
-
-impl Drop for Ear {
-    fn drop(&mut self) {
-        self.sound = None;
-        // This also ends a write that waits.
-        self.helper = None;
-        for t in self.threads.drain(..) {
-            let _ = t.join();
-        }
-    }
-}
-
-fn run(program: &std::path::Path, source: Source, mic: Option<Option<String>>, cards: Option<Vec<Card>>, log: &Arc<Mutex<Log>>, stop: &Arc<AtomicBool>, wake: &Wake) -> Result<()> {
-    let start = |id, lang| {
-        let (cards, log, wake) = (cards.clone(), log.clone(), wake.clone());
-        Ear::start(program, id, lang, move |line| {
-            log.lock().unwrap().hear(id, line, cards.as_deref());
-            wake();
-        })
-    };
-    let lang = log.lock().unwrap().lang;
-    let mut ear = start(0, lang)?;
-    let start_own = |program: &std::path::Path, id, lang| {
-        let (log, wake) = (log.clone(), wake.clone());
-        Ear::start(program, id, lang, move |line| {
-            log.lock().unwrap().own(id, line);
-            wake();
-        })
-    };
-    let mut own = mic.is_some().then(Own::new);
-    let r = feed(source, mic, &mut ear, &start, &mut own, &|own, lang| own.step(program, lang, &start_own, log), log, stop, wake);
-    // The capture is over, whatever the reason.
-    {
-        let mut log = log.lock().unwrap();
-        log.stay(None);
-        if !matches!(log.phase, Phase::Ended(_)) {
-            log.phase = Phase::Stopping;
-        }
-    }
-    wake();
-    // Both at once: each may take a moment.
-    let own = own.map(|o| std::thread::spawn(move || o.finish()));
-    let finished = ear.finish();
-    drop(ear);
-    if let Some(o) = own {
-        let _ = o.join();
-    }
-    // Stopped before it was ready: nothing went wrong.
-    if stop.load(Ordering::SeqCst) { r } else { r.and(finished) }
-}
-
-/// Until `from` or the transcriber ends; then its input is closed.
-fn write(mut input: ChildStdin, from: Receiver<Vec<u8>>) {
-    while let Ok(b) = from.recv() {
-        if input.write_all(&b).is_err() {
-            return;
-        }
-    }
-}
-
-/// The wanted language, step by step: `next` is started, and takes over from
-/// `ear` once it is ready. Whatever happens to it, `ear` goes on.
-fn change_language(ear: &mut Ear, next: &mut Option<Ear>, start: &dyn Fn(usize, Lang) -> Result<Ear>, recent: &Recent, log: &Mutex<Log>, wake: &Wake) -> Result<()> {
-    let (want, state) = {
-        let log = log.lock().unwrap();
-        (log.want, log.next.clone())
-    };
-    let Some(n) = next else {
-        if want != ear.lang {
-            {
-                let mut log = log.lock().unwrap();
-                (log.next, log.fetching, log.lang_problem) = (Next::Waiting, false, None);
-            }
-            match start(ear.id + 1, want) {
-                Ok(n) => *next = Some(n),
-                Err(e) => log.lock().unwrap().stay(Some(format!("{e:#}"))),
-            }
-            wake();
-        }
-        return Ok(());
-    };
-    if want != n.lang {
-        // Changed back before it was ready.
-        *next = None;
-        log.lock().unwrap().stay(None);
-    } else if let Next::Failed(why) = state {
-        *next = None;
-        log.lock().unwrap().stay(Some(why));
-    } else if let Err(e) = n.check() {
-        // All it wrote has been read then; it may have said why.
-        *next = None;
-        let mut log = log.lock().unwrap();
-        let why = if let Next::Failed(why) = &log.next { why.clone() } else { format!("{e:#}") };
-        log.stay(Some(why));
-    } else if state == Next::Ready {
-        let from = log.lock().unwrap().hand_over(n.id, recent.secs());
-        // The other one ends here.
-        *ear = next.take().unwrap();
-        ear.send(&recent.since(from))?;
-    } else {
-        return Ok(());
-    }
-    wake();
-    Ok(())
-}
-
-/// Sound from `source` to `ear` until it ends or is stopped.
-#[allow(clippy::too_many_arguments)]
-fn feed(source: Source, mic: Option<Option<String>>, ear: &mut Ear, start: &dyn Fn(usize, Lang) -> Result<Ear>, own: &mut Option<Own>, step: &dyn Fn(&mut Own, Lang) -> Result<()>, log: &Arc<Mutex<Log>>, stop: &Arc<AtomicBool>, wake: &Wake) -> Result<()> {
-    // Meanwhile the first question is made.
-    let mut ready = matches!(source, Source::Practice(..)).then(|| practice::prepare(log, ear.lang, stop));
-    // Loading the model takes a moment, fetching it for the first time longer.
-    loop {
-        if stop.load(Ordering::SeqCst) {
-            return Ok(());
-        }
-        match &log.lock().unwrap().phase {
-            Phase::Starting | Phase::Downloading => {}
-            Phase::Listening => break,
-            // It said why, or the person stopped it: don't begin to listen.
-            Phase::Stopping | Phase::Ended(_) => return Ok(()),
-        }
-        ear.check()?;
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    // About ten seconds of sound.
-    let (tx, rx) = sync_channel(512);
-    let ours = matches!(source, Source::System);
-    // The capture has the microphone in it, or is only that.
-    let mut with_mic = mic.is_some() && (ours || matches!(source, Source::Practice(..)));
-    let again = tx.clone();
-    let mut _system = match source {
-        Source::System => match SystemSound::start(tx.clone(), mic.clone()) {
-            // Better their words alone than nothing.
-            Err(e) if mic.is_some() => {
-                let s = SystemSound::start(tx, None)?;
-                log.lock().unwrap().mine.problem = Some(format!("{e:#}"));
-                Some(s)
-            }
-            r => Some(r?),
-        },
-        Source::Practice(..) => {
-            let (theirs, stop, to, ready) = (Arc::clone(log), stop.clone(), tx.clone(), ready.take().context("no practice")?);
-            std::thread::spawn(move || {
-                if let Err(e) = objc2::rc::autoreleasepool(|_| practice::ask(&theirs, ready, to.clone(), &stop)) {
-                    let _ = to.send(Sound::Stopped(format!("{e:#}")));
-                }
-            });
-            match mic.map(|m| SystemSound::microphone(tx, m)) {
-                Some(Err(e)) => {
-                    log.lock().unwrap().mine.problem = Some(format!("{e:#}"));
-                    None
-                }
-                r => r.transpose()?,
-            }
-        }
-        Source::File(path) => {
-            let mut samples = read_file(&path)?;
-            // The other side listens for a while after the last question.
-            samples.extend(vec![0.0; RATE as usize * 6]);
-            let stop = stop.clone();
-            std::thread::spawn(move || play(samples, vec![], tx, &stop));
-            None
-        }
-        Source::Both(path, mine) => {
-            let (mut samples, mine) = (read_file(&path)?, read_file(&mine)?);
-            samples.resize(samples.len().max(mine.len()) + RATE as usize * 6, 0.0);
-            let stop = stop.clone();
-            std::thread::spawn(move || play(samples, mine, tx, &stop));
-            None
-        }
-        #[cfg(test)]
-        Source::Silence => {
-            let stop = stop.clone();
-            std::thread::spawn(move || play(vec![0.0; RATE as usize * 60], vec![], tx, &stop));
-            None
-        }
-    };
-    let (mut recent, mut next, mut level) = (Recent::default(), None, pace::Level::default());
-    while !stop.load(Ordering::SeqCst) {
-        // Its last words may say why.
-        if matches!(log.lock().unwrap().phase, Phase::Ended(_)) {
-            return Ok(());
-        }
-        ear.check()?;
-        change_language(ear, &mut next, start, &recent, log, wake)?;
-        // The microphone's side never ends the interview.
-        let without = |own: &mut Option<Own>, r: Result<()>| {
-            if let Err(e) = r {
-                *own = None;
-                log.lock().unwrap().mine.problem.get_or_insert(format!("{e:#}"));
-                wake();
-            }
-        };
-        if let Some(o) = own {
-            let r = step(o, ear.lang);
-            without(own, r);
-        }
-        match rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(Sound::Samples(s)) => {
-                recent.add(&s);
-                let peak = s.iter().fold(0.0f32, |m, v| m.max(v.abs()));
-                log.lock().unwrap().steady = level.steady(&s);
-                if peak > pace::FAINT {
-                    let mut log = log.lock().unwrap();
-                    log.heard_sound = true;
-                    // Above a call's background noise.
-                    if peak > pace::TALK {
-                        let now = Instant::now();
-                        (log.loud, log.began) = (Some(now), now.checked_sub(Duration::from_secs_f64(recent.secs())));
-                    }
-                }
-                if let Some(o) = own {
-                    o.gate.plays(&s);
-                }
-                ear.send(&s)?;
-            }
-            Ok(Sound::Mine(s)) => {
-                if let Some(o) = own {
-                    let r = o.hear(&s);
-                    without(own, r);
-                }
-            }
-            Ok(Sound::Stopped(why)) => bail!("{why}"),
-            // Perhaps the microphone was unplugged: go on with their words.
-            Ok(Sound::Lost(why)) if with_mic => {
-                with_mic = false;
-                without(own, Err(anyhow::anyhow!(why)));
-                drop(_system.take());
-                if ours {
-                    _system = Some(SystemSound::start(again.clone(), None)?);
-                }
-            }
-            Ok(Sound::Lost(why)) => bail!("{why}"),
-            Ok(Sound::End) => break,
-            Err(RecvTimeoutError::Timeout) => {}
-            // Told to stop, the source may be the first to go.
-            // (Only if nothing can be started again.)
-            Err(RecvTimeoutError::Disconnected) if stop.load(Ordering::SeqCst) => break,
-            Err(RecvTimeoutError::Disconnected) => bail!("the sound ended"),
-        }
-    }
-    Ok(())
-}
-
-/// `samples`, and `mine` as the microphone's, in pieces of 20 ms, each when it
-/// would be heard.
-fn play(samples: Vec<f32>, mine: Vec<f32>, to: SyncSender<Sound>, stop: &AtomicBool) {
-    let t0 = Instant::now();
-    let mut mine = mine.chunks((RATE / 50.0) as usize);
-    for (i, s) in samples.chunks((RATE / 50.0) as usize).enumerate() {
-        std::thread::sleep((t0 + Duration::from_millis(20 * i as u64)).saturating_duration_since(Instant::now()));
-        if stop.load(Ordering::SeqCst) || to.send(Sound::Samples(s.to_vec())).is_err() {
-            return;
-        }
-        if let Some(m) = mine.next() {
-            let _ = to.send(Sound::Mine(m.to_vec()));
-        }
-    }
-    let _ = to.send(Sound::End);
 }
 
 /// An audio file as mono samples at `RATE`, by macOS's own converter.
@@ -1439,52 +1040,6 @@ mod tests {
         assert!(log.partial.is_empty());
     }
 
-    #[test]
-    fn the_last_seconds_of_sound_are_kept() {
-        let mut r = Recent::default();
-        for i in 0..40 {
-            r.add(&vec![i as f32; RATE as usize]);
-        }
-        assert_eq!((r.secs(), r.samples.len()), (40.0, (KEPT * RATE) as usize));
-        let from = r.since(38.0);
-        assert_eq!((from.len(), from[0]), (2 * RATE as usize, 38.0));
-        assert_eq!(r.since(0.0).len(), (KEPT * RATE) as usize, "no more than there is");
-        assert!(r.since(40.0).is_empty() && r.since(50.0).is_empty());
-    }
-
-    #[test]
-    fn words_of_another_language_dont_cover_the_talk() {
-        let t = Instant::now();
-        let mut log = Log { since: Some(t), loud: Some(t + Duration::from_secs(2)), ..Log::default() };
-        log.take(r#"{"type":"partial","text":"hao du yu","start":0,"end":2}"#, None);
-        assert!(log.covered());
-        log.want = Lang::English;
-        assert!(!log.covered(), "they will be heard again");
-        log.hand_over(1, 2.5);
-        log.loud = Some(t + Duration::from_secs(2));
-        assert!(!log.covered(), "nobody has yet");
-        log.hear(1, r#"{"type":"partial","text":"How do you","start":0.3,"end":2.3}"#, None);
-        assert!(log.covered());
-    }
-
-    #[test]
-    fn only_recent_words_are_heard_again() {
-        let mut log = Log { want: Lang::English, ..Log::default() };
-        log.take(r#"{"type":"partial","text":"hao du yu","start":4,"end":6}"#, None);
-        assert_eq!(log.hand_over(1, 7.0), 3.7);
-        assert_eq!((log.lang, log.lines[0].text.as_str(), log.partial.as_str()), (Lang::English, "hao du yu", ""), "nothing is lost");
-        // Its own seconds begin there; the other one doesn't count any more.
-        log.hear(0, r#"{"type":"partial","text":"late"}"#, None);
-        log.hear(1, r#"{"type":"final","text":"How do you","start":0.3,"end":2.3}"#, None);
-        assert_eq!((log.lines.len(), log.lines[1].start), (2, 4.0));
-        log.want = Lang::Chinese;
-        assert_eq!(log.hand_over(2, 60.0), 58.0, "long ago: only what may not be written down yet");
-        // Changed back before it wrote anything: nothing is skipped.
-        assert_eq!(log.hand_over(3, 63.0), 57.7);
-        log.take(r#"{"type":"partial","text":"…","start":0,"end":59}"#, None);
-        assert_eq!(log.hand_over(4, 120.0), 90.0, "as far as it is kept");
-    }
-
     /// Two languages, `en` being the script for English.
     fn with_languages(en: &str) -> Interview {
         with_script(&format!(
@@ -1504,7 +1059,7 @@ mod tests {
     #[test]
     fn the_language_changes_while_it_listens() {
         // It only answers once a second of sound is there: the old one.
-        let iv = with_languages(r#"echo '{"type":"ready"}'; head -c 192000 >/dev/null; echo '{"type":"partial","text":"How do you"}'; exec sleep 30"#);
+        let iv = with_languages(r#"echo '{"type":"ready"}'; head -c 192000 >/dev/null; echo '{"type":"partial","text":"How do you","start":0,"end":1}'; exec sleep 30"#);
         std::thread::sleep(Duration::from_millis(1500));
         iv.speak(Lang::English);
         let log = wait(&iv, |l| l.partial == "How do you");

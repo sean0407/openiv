@@ -603,7 +603,7 @@ fn apple() -> Arc<dyn Engine> {
 /// engine, this only compiles with `apple()`; the measurements stay as they are.
 pub fn as_the_app(setup: super::super::coach::Setup, source: Source, plan: Plan) -> Interview {
     let agreed = Consent { told: true, transcript: true, suggestions: true, cloud: true, ..Consent::default() }.agreed().unwrap();
-    Interview::paid(super::super::transcriber(), setup, agreed, source, plan, Arc::new(|| {}), PathBuf::new(), None)
+    Interview::paid(apple(), setup, agreed, source, plan, Arc::new(|| {}), PathBuf::new(), None)
 }
 
 fn plan(lang: Lang) -> Plan {
