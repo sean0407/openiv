@@ -90,7 +90,25 @@
 //! - No more than that. A talk has no paragraphs: that someone says "安全性問題" may
 //!   take out the five lines below, never the rest of the interview, and "我帶三個人"
 //!   after "密碼重設的流程" stays.
-//! - It takes a while (some hundredths of a second for two hours of talk). Never in
+//! - Some words are also what people talk about: 登入, 帳號, 帳戶, 戶頭, 使用者名稱, the
+//!   cards (信用卡, 提款卡, 駕照, 護照, 身分證 …), 序號, 門禁, 保險箱, the doors and locks,
+//!   警報, 兩階段 and the like; login, account, username, card, session, cookie, token,
+//!   key, secret, wallet, license, passport, serial. A line that ends in one is a
+//!   *heading* only if it is nothing else, but for a sign, a number or a bullet
+//!   ("登入：", "1. 帳號", "• login"). "你做過會員登入", "我們的帳號" and "tell me about your
+//!   biggest account" are sentences, with or without a question mark, and stay.
+//! - Below such a word, heading or sentence, only the lines go, of the next five,
+//!   that look like a password, code, key, or the number of a document, card or
+//!   account. Talk stays ("登入" / "我當時負責改版"), and so does a name of plain
+//!   letters below a sentence ("你做過哪一家的登入" / "Facebook"). In doubt: what looks
+//!   like a value goes, what is only talk stays.
+//! - Not so if the line also has a word that is only used for a secret: 密碼, 口令,
+//!   驗證碼, 金鑰, 助記詞, password, PIN, "API key", "access token" and so on. There all
+//!   is as before, and "密碼重設流程怎麼設計" stays as before. So it is with 地址 and
+//!   緊急聯絡人: an address or a name doesn't look like a value.
+//! - This is for a talk. What is imported (`secrets::lines`) has headings and
+//!   paragraphs, and stays as it is.
+//! - It takes a while, though less than 20 ms for two hours of talk. Never in
 //!   every frame of the window (`review::most` is called in each), and in the live
 //!   interview only when something is sent, not at each look at the text.
 //!
@@ -1445,6 +1463,146 @@ pub(crate) mod tests {
                 assert!(after[6..].iter().all(|a| sent.contains(a.as_str())), "after {ask}: {sent}");
             }
         }
+    }
+
+    type Said = &'static [(Who, &'static str)];
+
+    /// Talk about a login, an account and the like; the last two are about
+    /// passwords. Broken off and without signs, as speech comes.
+    const ABOUT: &[Said] = &[
+        &[(T, "你做過會員登入"), (M, "有，我做過三種登入方式"), (M, "最後選了簡訊驗證")],
+        &[(T, "我們的帳號"), (M, "都是由總部開的"), (M, "離職當天就停用")],
+        &[(T, "你會怎麼設計登入"), (M, "先畫流程再問使用者")],
+        &[(T, "你做過"), (M, "會員登入"), (M, "那時候改版改了兩次")],
+        &[(T, "你做過哪一家的登入"), (M, "Facebook")],
+        &[(T, "那客人忘記帳號"), (M, "我會請他用電話驗證身分")],
+        &[(T, "你有沒有辦過信用卡"), (M, "我在銀行賣過兩年信用卡"), (M, "每個月大概六十張")],
+        &[(T, "新店開門"), (M, "我都提早半小時到")],
+        &[(T, "你有沒有駕照"), (M, "機車和汽車都有")],
+        &[(T, "你怎麼帶新人處理帳戶"), (M, "我會先示範一次")],
+        &[(T, "那台機器的序號"), (M, "我會先拍照再報修")],
+        &[(T, "如果他要改使用者名稱"), (M, "我會先查有沒有重複")],
+        &[(T, "did you design the login"), (M, "yes with two other people"), (M, "it took us three weeks")],
+        &[(T, "tell me about your biggest account"), (M, "it was a hotel chain"), (M, "we grew it every year")],
+        &[(T, "how do you handle the serial"), (M, "we scan it twice")],
+        &[(T, "你怎麼處理 user 的 login"), (M, "我用 SSO 然後加上通知")],
+        &[(T, "你最重要的 account"), (M, "是一家連鎖飯店")],
+        &[(T, "他們的 session"), (M, "一次大概四十分鐘")],
+        &[(T, "你有做過 cookie"), (M, "我負責同意視窗")],
+        &[(T, "你怎麼管 token"), (M, "我們每天看用量")],
+        &[(M, "登入"), (M, "我當時負責改版"), (M, "轉換率從 12% 升到 30%")],
+        &[(M, "1. 帳號"), (M, "以前是人工開的"), (M, "後來我改成自動")],
+        &[(M, "account"), (M, "I looked after six of them")],
+        &[(M, "login:"), (M, "we rebuilt it in 2023")],
+        &[(T, "密碼重設流程怎麼設計"), (M, "先確認身分再寄連結"), (M, "三天就上線了")],
+        &[(T, "how would you design the password reset flow"), (M, "I would verify the person first")],
+    ];
+
+    /// The same words with something secret, what may not go of it and what does.
+    const WITH: &[(Said, &[&str], &[&str])] = &[
+        (&[(M, "帳號"), (M, "sunflower2024")], &["sunflower2024"], &[]),
+        (&[(M, "登入："), (M, "admin sunflower2024"), (M, "我當時負責改版")], &["sunflower2024"], &["我當時負責改版"]),
+        (&[(M, "1. 帳號"), (M, "以前是人工開的"), (M, "maple9lake")], &["maple9lake"], &["以前是人工開的"]),
+        (&[(M, "• login"), (M, "maple9lake"), (M, "we rebuilt it twice")], &["maple9lake"], &["we rebuilt it twice"]),
+        (&[(M, "account"), (M, "8866123456")], &["8866123456"], &[]),
+        (&[(T, "你們的登入"), (M, "maple9lake")], &["maple9lake"], &["你們的登入"]),
+        (&[(T, "我們的帳號"), (M, "我唸給你聽"), (M, "sunflower2024"), (M, "都是由總部開的")], &["sunflower2024"], &["我們的帳號", "我唸給你聽", "都是由總部開的"]),
+        (&[(T, "你們的登入"), (M, "我唸給你聽"), (M, "你先記一下"), (M, "等我一下"), (M, "好了"), (M, "maple9lake")], &["maple9lake"], &["你們的登入", "你先記一下"]),
+        (&[(M, "會員登入"), (M, "帳號 amy88"), (M, "密碼 maple9lake")], &["maple9lake"], &[]),
+        (&[(M, "我的戶頭"), (M, "八八六六一二三四五五")], &["八八六六", "一二三四"], &["我的戶頭"]),
+        (&[(M, "銀行帳號"), (M, "嗯"), (M, "8866 1234 5567")], &["8866", "5567"], &[]),
+        (&[(M, "信用卡"), (M, "4111 1111 1111 1111")], &["4111"], &[]),
+        (&[(M, "護照"), (M, "A123456789")], &["A123456789"], &[]),
+        (&[(M, "提款卡"), (M, "七七三九")], &["七七三九"], &[]),
+        (&[(M, "our login"), (M, "user amy88 password maple9lake")], &["maple9lake"], &["our login"]),
+        (&[(T, "tell me about my account"), (M, "maple9lake"), (M, "we grew it every year")], &["maple9lake"], &["tell me about my account", "we grew it every year"]),
+        (&[(M, "我的 session"), (M, "9f8e7d6c5b4a3f2e1d0c9b8a")], &["9f8e7d6c"], &[]),
+        (&[(M, "登入帳號是 sunflower2024")], &["sunflower2024"], &[]),
+        (&[(M, "公司 wifi 密碼"), (M, "maple9lake")], &["maple9lake"], &[]),
+        (&[(M, "我的 PIN"), (M, "7739")], &["7739"], &[]),
+        (&[(M, "我們的 API key"), (M, "sk-test-9f8e7d6c5b4a3f2e1d0c9b8a")], &["9f8e7d6c"], &[]),
+        (&[(M, "我們的 access token"), (M, "apple river stone candle")], &["river"], &[]),
+        (&[(M, "會員登入的密碼"), (M, "阿嬤的生日")], &["阿嬤"], &[]),
+        (&[(M, "我的助記詞"), (M, "apple river stone candle")], &["river"], &[]),
+    ];
+
+    #[test]
+    fn talk_about_logins_and_accounts_is_no_heading() {
+        let mut bad = vec![];
+        let all = ABOUT.concat();
+        for said in ABOUT.iter().copied().chain([&all[..]]) {
+            // Whoever says it.
+            for said in [said.to_vec(), said.iter().map(|l| (M, l.1)).collect()] {
+                let out = secrets::talk(&said);
+                bad.extend(said.iter().zip(&out).filter(|(l, o)| l.1 != o.as_str()).map(|(l, o)| format!("{} of {:?}: {o}", l.1, said[0].1)));
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    #[test]
+    fn what_looks_like_a_secret_goes_below_a_heading_and_talk_stays() {
+        let mut bad = vec![];
+        for (said, secrets, stays) in WITH {
+            for said in [said.to_vec(), said.iter().map(|l| (M, l.1)).collect()] {
+                let out = secrets::talk(&said);
+                if secrets.iter().any(|s| out.join("\n").contains(s)) || !stays.iter().all(|s| out.iter().any(|o| o == s)) {
+                    bad.push(format!("{said:?}: {out:?}"));
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    /// Each way out of a talk, and not only the function.
+    #[test]
+    fn all_that_goes_out_keeps_the_talk_and_not_the_secrets() {
+        let with: Vec<Said> = WITH.iter().map(|w| w.0).collect();
+        // The live suggestions get only the end of a talk.
+        let some: Vec<Vec<(Who, &str)>> = ABOUT.chunks(9).chain(with.chunks(7)).map(|c| c.concat()).collect();
+        let live: Vec<_> = some
+            .iter()
+            .map(|said| {
+                let p = claude(&[Never]);
+                let iv = interview(&p, vec![card("門市", "帶領 8 位正職")], r#"echo '{"type":"ready"}'; exec sleep 30"#);
+                {
+                    let mut l = iv.log();
+                    l.mine.on = true;
+                    l.lines = talk(said).lines;
+                    l.lines.push(line(T, "你帶過多大的團隊？", 900.0));
+                }
+                (iv, p)
+            })
+            .collect();
+        let mut bad = vec![];
+        for (n, (said, (_iv, live))) in some.iter().zip(&live).enumerate() {
+            let log = talk(said);
+            let p = claude(&[Says("".into()), Says("".into()), Never]);
+            let sent = |p: &Place| p.sent.recv_timeout(SOON).unwrap()["messages"].to_string();
+            searched(&p, Agreed::practice(), &log, &[]);
+            let search = sent(&p);
+            let _r = crate::interview::review::start(p.setup(), &log.lines, vec![], "", Arc::new(|| {}));
+            let review = sent(&p);
+            let mut a = crate::interview::score::Auto::default();
+            a.step(crate::interview::score::Over { agreed: Agreed::practice(), log: &log, job: "" }, || p.setup(), Arc::new(|| {}));
+            for (to, sent, both) in [("memory", search, false), ("review", review, true), ("score", sent(&p), false), ("live", sent(live), true)] {
+                let stays: Vec<(Who, &str)> = if n < ABOUT.chunks(9).len() { said.clone() } else { WITH.iter().flat_map(|w| w.0.iter().filter(|l| w.2.contains(&l.1))).filter(|l| said.contains(l)).copied().collect() };
+                bad.extend(stays.iter().filter(|l| (both || l.0 == M) && !sent.contains(l.1)).map(|l| format!("not to the {to}: {}", l.1)));
+                bad.extend(WITH.iter().flat_map(|w| w.1).filter(|s| sent.contains(**s)).map(|s| format!("to the {to}: {s}")));
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    /// Two hours, with such words again and again.
+    #[test]
+    fn a_long_talk_is_gone_over_quickly() {
+        const REST: &str = "那時候我負責三家門市的排班，每週一早上開會，把上週的問題一件一件講清楚，再決定誰去處理";
+        let all: Vec<(Who, &str)> = ABOUT.concat().into_iter().flat_map(|l| [l, (M, REST), (T, MINE[3]), (M, REST), (T, MINE[2]), (M, REST), (T, REST), (M, MINE[3])]).cycle().take(900).collect();
+        let once = (0..15).map(|_| { let t = worked(); assert_eq!(secrets::talk(&all).len(), all.len()); worked() - t }).min().unwrap();
+        // The Macs that GitHub lends are slower.
+        let most = if std::env::var_os("CI").is_some() { 40 } else { 20 };
+        assert!(once < Duration::from_millis(most), "{once:?}");
     }
 
     #[test]
