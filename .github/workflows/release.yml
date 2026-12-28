@@ -83,4 +83,8 @@ jobs:
           # A draft until every file is there: the latest release must have the feed.
           gh release create "$TAG" --draft --verify-tag --title "OpenWhy ${TAG#v}" \
             --notes-file "release-notes/${TAG#v}.txt" "${files[@]}"
-          gh release edit "$TAG" --draft=false --latest
+          # Without a feed it isn't the latest one: copies of the version before
+          # look for theirs at the latest release of this project.
+          latest=true
+          [ -e dist/appcast.xml ] || latest=false
+          gh release edit "$TAG" --draft=false --latest="$latest"

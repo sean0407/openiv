@@ -5,7 +5,8 @@
 #
 # Where that will be follows from SUFeedURL in Info.plist. While that is empty
 # the app has no updates, and only the zip is made: no list, and no key is
-# read. REC_DOWNLOAD_URL gives another place.
+# read. The app has none either with an address that isn't taken here (`list` in
+# src/app/updater.rs). REC_DOWNLOAD_URL gives another place.
 #
 #   scripts/package-release.sh NOTES.txt < sparkle-private-key
 set -eu
@@ -16,7 +17,7 @@ APP=dist/OpenWhy.app
 FEED="$(plutil -extract SUFeedURL raw "$APP/Contents/Info.plist" 2>/dev/null || true)"
 case "$FEED" in
 "") PLACE= ;;
-*/releases/latest/download/appcast.xml) PLACE="${FEED%/latest/download/appcast.xml}/download" ;;
+https://?*/releases/latest/download/appcast.xml) PLACE="${FEED%/latest/download/appcast.xml}/download" ;;
 *) echo "SUFeedURL isn't the list of a GitHub project's latest release: $FEED" >&2; exit 1 ;;
 esac
 URL="${REC_DOWNLOAD_URL:-$PLACE}"

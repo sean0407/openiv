@@ -30,19 +30,29 @@ use crate::util::ns;
 
 /// The list of versions that Info.plist names; None while there is none.
 pub fn feed() -> Option<String> {
+    static WRONG: std::sync::Once = std::sync::Once::new();
     let v = NSBundle::mainBundle().objectForInfoDictionaryKey(&ns("SUFeedURL"));
-    list(&v?.downcast::<NSString>().ok()?.to_string())
+    let text = v?.downcast::<NSString>().ok()?.to_string();
+    let list = list(&text);
+    if list.is_none() && !text.is_empty() {
+        WRONG.call_once(|| eprintln!("rec: updates are off: SUFeedURL isn't the list of a GitHub project's latest release: {text}"));
+    }
+    list
 }
 
-/// Only over https.
+/// Where the list of a project is, after the project's own address.
+const LIST: &str = "/releases/latest/download/appcast.xml";
+
+/// Only what `scripts/package-release.sh` takes as well: the list of a project's
+/// latest release, over https.
 fn list(text: &str) -> Option<String> {
-    let text = text.trim();
-    (text.get(..6)?.eq_ignore_ascii_case("https:") && text.len() > 8).then(|| text.into())
+    let project = text.strip_suffix(LIST)?.strip_prefix("https:")?.strip_prefix("//")?;
+    (!project.is_empty()).then(|| text.into())
 }
 
 /// The page of the latest version, of a project whose list is at `feed`.
 fn page(feed: &str) -> Option<String> {
-    feed.split_once("/releases/").map(|(project, _)| format!("{project}/releases/latest"))
+    feed.strip_suffix(LIST).map(|project| format!("{project}/releases/latest"))
 }
 
 /// This version, as macOS and Sparkle see it.
@@ -517,11 +527,24 @@ mod tests {
     /// One address turns everything on, and without it there is nothing.
     #[test]
     fn without_a_list_there_are_no_updates() {
-        for none in ["", "  ", "http://example.com/appcast.xml", "https://", "file:///appcast.xml", "é"] {
-            assert_eq!(list(none), None, "{none:?}");
-        }
         let there = "https://github.com/someone/app/releases/latest/download/appcast.xml";
-        assert_eq!(list(&format!(" {there}\n")).as_deref(), Some(there));
+        // The packing script says the same of each.
+        let script = include_str!("../../scripts/package-release.sh");
+        let part = script.split_once("case \"$FEED\" in\n").unwrap().1.split_once("\nesac\n").unwrap().0;
+        let packs = |feed: &str| {
+            let out = std::process::Command::new("/bin/sh").args(["-euc", &format!("case \"$FEED\" in\n{part}\nesac\nprintf %s \"$PLACE\"")]).env("FEED", feed).output().unwrap();
+            (out.status.success(), String::from_utf8(out.stdout).unwrap())
+        };
+        for none in [
+            "  ", "https://", "file:///appcast.xml", "é", "https://example.com/appcast.xml", "https:///releases/latest/download/appcast.xml",
+            "http://github.com/someone/app/releases/latest/download/appcast.xml", "HTTPS://github.com/someone/app/releases/latest/download/appcast.xml",
+            "https://github.com/someone/app/releases/download/v1/appcast.xml", "https://github.com/someone/app/releases/latest/download/appcast.xml?a", " https://github.com/someone/app/releases/latest/download/appcast.xml",
+        ] {
+            assert_eq!((list(none), packs(none)), (None, (false, String::new())), "{none:?}");
+        }
+        assert_eq!((list(""), packs("")), (None, (true, String::new())));
+        assert_eq!(list(there).as_deref(), Some(there));
+        assert_eq!(packs(there), (true, "https://github.com/someone/app/releases/download".into()));
         assert_eq!(page(there).as_deref(), Some("https://github.com/someone/app/releases/latest"));
         assert_eq!(page("https://example.com/appcast.xml"), None);
         // As it is now, or as it will be: whatever the plist in this program says.
@@ -535,6 +558,33 @@ mod tests {
             let body = code.split(&format!("fn {name}(")).nth(1).unwrap().split("\n}\n").next().unwrap();
             assert!(body.find("feed()").unwrap() < body.find(before).unwrap(), "{name}");
         }
+    }
+
+    /// Without a list the release isn't the project's latest one: there copies of
+    /// the version before look for theirs. By the step itself, with another `gh`.
+    #[test]
+    fn a_release_without_a_list_isnt_the_latest() {
+        use std::os::unix::fs::PermissionsExt;
+        let steps = include_str!("../../.github/workflows/release.yml");
+        let step = steps.split_once("- name: Publish\n").unwrap().1.split_once("run: |\n").unwrap().1;
+        let dir = std::env::temp_dir().join(format!("openwhy-publish-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("dist")).unwrap();
+        std::fs::write(dir.join("gh"), "#!/bin/sh\necho \"$@\"\n").unwrap();
+        std::fs::set_permissions(dir.join("gh"), std::fs::Permissions::from_mode(0o700)).unwrap();
+        for f in ["OpenWhy.dmg", "OpenWhy-1.2.3.zip"] {
+            std::fs::write(dir.join("dist").join(f), "").unwrap();
+        }
+        let publish = || {
+            let out = std::process::Command::new("/bin/bash").args(["-ec", step]).current_dir(&dir).env("PATH", format!("{}:/usr/bin:/bin", dir.display())).env("TAG", "v1.2.3").output().unwrap();
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let without = publish();
+        std::fs::write(dir.join("dist/appcast.xml"), "").unwrap();
+        let with = publish();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(without.contains("dist/OpenWhy.dmg dist/OpenWhy-1.2.3.zip\n") && without.ends_with("release edit v1.2.3 --draft=false --latest=false\n"), "{without}");
+        assert!(with.contains("dist/OpenWhy-1.2.3.zip dist/appcast.xml\n") && with.ends_with("release edit v1.2.3 --draft=false --latest=true\n"), "{with}");
     }
 
     /// The version is in two files, and macOS and Sparkle go by Info.plist.
