@@ -16,6 +16,20 @@
 //!   Then what was left out, that it is for practice only, and the cost.
 //!   With no answer at all: one line that says so, and no total.
 //!   A mark without words of theirs behind it isn't shown; it says why.
+//!   A question whose answer was held back (`Item::held`) says so where another
+//!   says "Not answered, not scored". It counts as answered in "Answered 4 of 5",
+//!   but not for the rough guide, which goes by those that were scored. If none was
+//!   scored but one was held, it isn't "No answer was heard": each question stands
+//!   there with why, and there is no total. New texts, and the last one instead of
+//!   "Few questions were answered, …":
+//!
+//! ```text
+//! Something in this answer looked like a password or private details, so it wasn't sent to be scored.
+//! 這一題有內容像密碼或個資，沒有送去評分。
+//! Few questions were scored, so the score is only a rough guide.
+//! 評分的題數不多，分數僅供參考。
+//! ```
+//!
 //! - `Failed`: why, a button to try again, and what that costs at most.
 //!
 //! Every text is wrapped, none cut short, and each has its place in `i18n`.
@@ -280,7 +294,7 @@ pub(in crate::app::interview) mod tests {
         let points = [88, 64, 40, 72, 56];
         let note = |a: &str| Note { text: format!("{a}這一項可以先用一句話講出結論，再說明當時的情況、你做了哪些事，最後補上可以比較的結果，讓對方很快聽懂你的判斷。"), quote: "我先請每一班的同事把盤點的時間寫下來，後來發現是交班的時候少登記了一次進貨".into() };
         let items = (0..5).map(|i| if i < answered {
-            Item { question: question(i), points: Some(points[i]), gist: "先說明庫存為什麼對不起來，再說怎麼請各班一起找出原因，最後改了交班的做法。".into(), marks: ASPECTS.iter().map(|a| (3, Some(note(a)))).collect() }
+            Item { question: question(i), points: Some(points[i]), gist: "先說明庫存為什麼對不起來，再說怎麼請各班一起找出原因，最後改了交班的做法。".into(), marks: ASPECTS.iter().map(|a| (3, Some(note(a)))).collect(), ..Item::default() }
         } else {
             Item { question: question(i), ..Item::default() }
         });
@@ -362,7 +376,7 @@ pub(in crate::app::interview) mod tests {
                 let state = Now::Done(score(answered));
                 let text = view(width, &state);
                 let count = format!("答了 {answered}／共 5 題");
-                assert_eq!(text.contains("回答的題數不多，分數僅供參考。"), few, "{answered}: {text}");
+                assert_eq!(text.contains("評分的題數不多，分數僅供參考。"), few, "{answered}: {text}");
                 assert_eq!(text.matches("沒有回答，不計分").count(), 5 - answered);
                 assert_eq!(text.contains("最好：") && text.contains("最弱："), answered > 1, "{text}");
                 let seen = Window::new(width, 9000.0).settled(|ui| body(ui, "score", |ui| _ = show(ui, &state, Some(0.03), MORE)));
@@ -373,6 +387,30 @@ pub(in crate::app::interview) mod tests {
             let text = view(width, &Now::Done(Score { dropped: 0, cut: false, ..score(0) }));
             assert!(text.contains("沒有聽到回答，無法評分。") && !text.contains("滿分") && !text.contains("0 分"), "{text}");
         }
+    }
+
+    #[test]
+    fn an_answer_that_was_held_back_says_why_and_not_that_there_was_none() {
+        const HELD: &str = "這一題有內容像密碼或個資，沒有送去評分。";
+        let held = |answered: usize, held: usize| {
+            let mut s = score(answered);
+            s.items[answered..answered + held].iter_mut().for_each(|i| i.held = true);
+            Now::Done(Score { dropped: 0, cut: false, ..s })
+        };
+        for width in [360.0, 460.0] {
+            for (scored, back) in [(3, 1), (1, 4), (2, 2), (4, 1)] {
+                let text = view(width, &held(scored, back));
+                assert_eq!((text.matches(HELD).count(), text.matches("沒有回答，不計分").count()), (back, 5 - scored - back), "{text}");
+                assert!(text.contains(&format!("答了 {}／共 5 題", scored + back)) && text.contains("滿分 100"), "{text}");
+                assert_eq!(text.contains("評分的題數不多，分數僅供參考。"), scored * 2 < 5, "{text}");
+                assert!(!text.contains("回答的題數不多"), "{text}");
+            }
+            // None was scored.
+            let text = view(width, &held(0, 2));
+            assert_eq!((text.matches(HELD).count(), text.matches("沒有回答，不計分").count()), (2, 3), "{text}");
+            assert!(!text.contains("沒有聽到回答") && !text.contains("滿分") && !text.contains("0 分") && !text.contains("沒有評語對得上"), "{text}");
+        }
+        assert!(english(&held(3, 1)).contains("Something in this answer looked like a password or private details, so it wasn't sent to be scored."));
     }
 
     /// The smallest window: with the wheel to the very end.
@@ -672,7 +710,7 @@ pub(in crate::app::interview) mod tests {
             all(&seen)
         };
         let (new, old) = (open(0), open(1));
-        assert!(new.contains("76 分（滿分 100）") && new.contains("答了 2／共 5 題") && new.contains("回答的題數不多，分數僅供參考。") && new.contains("我先說結果"), "{new}");
+        assert!(new.contains("76 分（滿分 100）") && new.contains("答了 2／共 5 題") && new.contains("評分的題數不多，分數僅供參考。") && new.contains("我先說結果"), "{new}");
         assert!(!new.contains("花費") && !new.contains(t("Try Again")), "{new}");
         assert!(old.contains("我先說結果") && !old.contains("評分") && !old.contains("滿分"), "{old}");
         std::fs::remove_dir_all(&dir).unwrap();

@@ -54,7 +54,10 @@
 //! "cannot" or a word in "n't" (also with ’): "我沒有帶過人" can't be quoted as "帶過
 //! 人", nor "I have never led a team" as "led a team", however much is between them.
 //! It is none in "不只", "不但", "不僅", "不錯", "不斷", "差不多", "特別", "未來", "無論",
-//! "非常" and "not only". With the no inside, the words are fine.
+//! "非常" and "not only", nor in 分別, 類別, 級別, 性別, 個別, 識別, 辨別, 區別, 差別, 別人,
+//! 非同步, 非營利, 不同 (but in 不同意), 不少, 不久, 不分, 無線, 無人機, 無人店, and 不到 with a number
+//! after it (but in 做不到). Only this rule decides here: `score::spoken` must not turn
+//! down "我分別帶過兩個團隊" either. With the no inside, the words are fine.
 //!
 //! A [`New`] holds the *whole* line, not only the words that Claude picked. The
 //! fact is in Claude's words, and may say what the person didn't: no rule here can
@@ -103,9 +106,38 @@
 //!   letters below a sentence ("你做過哪一家的登入" / "Facebook"). In doubt: what looks
 //!   like a value goes, what is only talk stays.
 //! - Not so if the line also has a word that is only used for a secret: 密碼, 口令,
-//!   驗證碼, 金鑰, 助記詞, password, PIN, "API key", "access token" and so on. There all
-//!   is as before, and "密碼重設流程怎麼設計" stays as before. So it is with 地址 and
-//!   緊急聯絡人: an address or a name doesn't look like a value.
+//!   驗證碼, 金鑰, 助記詞, password, PIN, "API key", "access token" and so on, nor with
+//!   地址 and 緊急聯絡人: an address or a name doesn't look like a value. There what is
+//!   below may go whatever it is, *unless the line asks*:
+//! - **A question** about how, what they think, with which tool, if they know it or
+//!   have done it is talk, whatever the word: 怎麼, 如何, 為什麼, 什麼是, 多久, 什麼工具,
+//!   哪, 看法, 覺得, 熟不熟, 熟悉, 了解, 有沒有, 會不會, 用過, 做過, 經驗; how, why, which, "what do", "have
+//!   you", "do you", "are you", familiar, experience, "tell me about" and so on. It
+//!   stays, and of the next five lines only what looks like a value goes ("我都用
+//!   maple9lake", ten digits, a street address after 地址). Plain words don't, nor
+//!   the names of methods and tools that `secrets::known` has: bcrypt, SHA256,
+//!   argon2id, OAuth2, 1Password, also with words ("SHA-256 and a salt").
+//!   "1Password" on a line isn't about a password either. It is the same if speech broke it: "你們怎麼儲存" / "密碼" by one speaker.
+//!   Asking for the thing itself is no such question: "密碼是什麼", "是多少", "what is
+//!   the password".
+//! - **Telling it**: "密碼是", "密碼如下", "密碼：", "my password is", also as a question for
+//!   it. Then the first line after it that has more than "嗯" goes whatever it is
+//!   ("correct horse battery staple", "我家小狗的名字"), and so does the first of the
+//!   same speaker, but not after a question for it: their next question is no answer.
+//!   And on the same line and the next five so does what is read out: single letters and digits with spaces or 、
+//!   between them, and words mixed with digits in figures, Chinese or English ("S u
+//!   n 2 0 2 4", "sun flower 二零二四", "zero nine one two", "twenty twenty four"). English
+//!   words that make no sentence go as well: after "my password is" on the same line,
+//!   and on the lines right after the first ("助記詞是" / "apple river" / "stone candle").
+//!   "密碼是每三個月強制換一次" is talk and stays.
+//! - 么 and 幺 are digits as well, and so are the English number words where digits are
+//!   read out.
+//! - The last four or the three on the back ("末四碼", "後四碼", "背面三碼", "last four
+//!   digits", "code on the back") go if the number is there, on this line or by
+//!   itself on the next five. "只顯示卡號末四碼就好" stays.
+//! - Known limits: a password of plain words below a question ("你怎麼記密碼" / "correct
+//!   horse"), or on the same line as "密碼是" without a digit; "the code is nine three
+//!   seven", as a code may be anything; and "3500" below "你管幾個帳號", which goes.
 //! - This is for a talk. What is imported (`secrets::lines`) has headings and
 //!   paragraphs, and stays as it is.
 //! - It takes a while, though less than 20 ms for two hours of talk. Never in
@@ -1498,6 +1530,52 @@ pub(crate) mod tests {
         &[(T, "how would you design the password reset flow"), (M, "I would verify the person first")],
     ];
 
+    /// Questions about secrets, and talk that only looks like telling one.
+    const ASKED: &[Said] = &[
+        &[(T, "你們怎麼儲存密碼"), (M, "我們用 bcrypt（加鹽）")],
+        &[(T, "你怎麼看密碼"), (M, "加鹽雜湊"), (M, "然後每年稽核一次")],
+        &[(T, "你用什麼工具管理密碼"), (M, "1Password"), (M, "全公司都用同一套")],
+        &[(T, "你熟不熟 API key"), (M, "Kubernetes"), (M, "兩個我都用過")],
+        &[(T, "你怎麼處理使用者的地址"), (M, "我們分開存"), (M, "只有客服主管看得到"), (M, "三個月清一次")],
+        &[(T, "你們怎麼儲存"), (T, "密碼"), (M, "我們用 argon2id")],
+        &[(T, "你有沒有管理過 API key"), (M, "有，放在 Vault"), (M, "九十天換一次")],
+        &[(T, "你會怎麼保護使用者的密碼"), (M, "SHA256 加鹽")],
+        &[(T, "密碼你們怎麼存"), (M, "bcrypt")],
+        &[(T, "你怎麼教同事設定密碼"), (M, "至少十二碼"), (M, "不可以和舊的一樣")],
+        &[(T, "你熟悉金鑰嗎"), (M, "熟，我用 AWS KMS")],
+        &[(T, "你有沒有碰過助記詞"), (M, "沒有，我們不做錢包")],
+        &[(T, "為什麼不要共用帳密"), (M, "出事的時候查不到是誰")],
+        &[(T, "你怎麼處理驗證碼"), (M, "五分鐘內有效"), (M, "錯三次就鎖住")],
+        &[(T, "你怎麼看安全性問題"), (M, "我們每季做一次弱點掃描"), (M, "三天內補完")],
+        &[(T, "你怎麼整理緊急聯絡人"), (M, "放在人資系統"), (M, "半年更新一次")],
+        &[(T, "你怎麼管門市的保險箱密碼"), (M, "只有店長知道"), (M, "每個月換")],
+        &[(T, "你覺得好的密碼是什麼"), (M, "夠長而且不重複")],
+        &[(T, "你會怎麼設計地址"), (M, "縣市和路名分開填")],
+        &[(T, "你怎麼跟客人核對末四碼"), (M, "請他自己唸一遍")],
+        &[(T, "how do you store passwords"), (M, "we use bcrypt with a salt")],
+        &[(T, "what do you think about passwords"), (M, "passkeys are better"), (M, "nobody can phish them")],
+        &[(T, "which tool do you use for passwords"), (M, "Bitwarden"), (M, "the whole team is on it")],
+        &[(T, "are you familiar with API keys"), (M, "yes we rotate them every quarter")],
+        &[(T, "have you ever leaked an API key"), (M, "once and we revoked it in ten minutes")],
+        &[(T, "how would you handle a customer address"), (M, "I would encrypt it"), (M, "only support can see it")],
+        &[(T, "tell me about a time you lost a password"), (M, "I called the help desk")],
+        &[(T, "你怎麼 rotate access token"), (M, "OAuth2 的 refresh 流程")],
+        &[(T, "你會怎麼 review private key"), (M, "先看誰有權限")],
+        &[(T, "你們怎麼測 PIN"), (M, "四碼全部試一遍")],
+        &[(T, "你怎麼存 client secret"), (M, "HashiCorp Vault")],
+        &[(M, "我們那時候要決定怎麼存密碼"), (M, "後來選了 PBKDF2")],
+        &[(M, "密碼是每三個月強制換一次"), (M, "大家都抱怨")],
+        &[(M, "the password is required on every page"), (M, "so we built single sign on")],
+        &[(M, "只顯示卡號末四碼就好"), (M, "其他都遮起來")],
+        &[(T, "你們多久換一次密碼"), (M, "90 天")],
+        &[(T, "你管過幾組密碼"), (M, "大概 30 組")],
+        &[(T, "什麼是助記詞"), (M, "就是錢包的備份")],
+        &[(T, "how do you hash passwords"), (M, "SHA-256 and a salt")],
+        &[(M, "my password manager is Bitwarden"), (M, "it works well")],
+        &[(M, "the last four are my favorites"), (M, "I kept 200 of them")],
+        &[(M, "one two three testing"), (M, "can you hear me")],
+    ];
+
     /// The same words with something secret, what may not go of it and what does.
     const WITH: &[(Said, &[&str], &[&str])] = &[
         (&[(M, "帳號"), (M, "sunflower2024")], &["sunflower2024"], &[]),
@@ -1526,11 +1604,63 @@ pub(crate) mod tests {
         (&[(M, "我的助記詞"), (M, "apple river stone candle")], &["river"], &[]),
     ];
 
+    /// Below a question, and as they are read out.
+    const TOLD: &[(Said, &[&str], &[&str])] = &[
+        (&[(T, "你們怎麼記密碼"), (M, "我唸給你聽"), (M, "sunflower2024"), (M, "大家都知道")], &["sunflower2024"], &["你們怎麼記密碼", "我唸給你聽", "大家都知道"]),
+        (&[(T, "你怎麼看密碼"), (M, "8866123456")], &["8866123456"], &["你怎麼看密碼"]),
+        (&[(T, "你用什麼工具管理密碼"), (M, "1Password"), (M, "主密碼是 maple9lake"), (M, "全公司都用同一套")], &["maple9lake"], &["你用什麼工具管理密碼", "1Password", "全公司都用同一套"]),
+        (&[(T, "你熟不熟 API key"), (M, "sk-test-9f8e7d6c5b4a3f2e1d0c9b8a"), (M, "啊我貼錯了")], &["9f8e7d6c"], &["你熟不熟 API key", "啊我貼錯了"]),
+        (&[(T, "你怎麼處理使用者的地址"), (M, "台北市中山區南京東路三段五號")], &["南京東路"], &["你怎麼處理使用者的地址"]),
+        (&[(T, "how do you remember your password"), (M, "maple9lake"), (M, "I never changed it")], &["maple9lake"], &["how do you remember your password", "I never changed it"]),
+        (&[(T, "你會怎麼存密碼"), (M, "我都用 maple9lake")], &["maple9lake"], &["你會怎麼存密碼"]),
+        (&[(T, "你怎麼記密碼"), (M, "S U N 2 0 2 4")], &["U N 2"], &["你怎麼記密碼"]),
+        (&[(M, "密碼是 S u n f l o w e r 2 0 2 4")], &["u n f", "2 0 2 4"], &[]),
+        (&[(M, "密碼是 S、U、N、2、0、2、4")], &["U、N", "2、0"], &[]),
+        (&[(M, "密碼是 sun flower 二零二四")], &["flower", "二零二四"], &[]),
+        (&[(M, "WiFi 密碼是 zero nine one two")], &["nine one"], &[]),
+        (&[(M, "my password is s u n 2 0 2 4")], &["u n 2"], &[]),
+        (&[(M, "the password is sun flower two zero two four")], &["flower", "two zero"], &[]),
+        (&[(M, "API key 是 a b 七 九 c d")], &["b 七"], &[]),
+        (&[(M, "帳號是 a m y 八 八")], &["m y 八"], &[]),
+        (&[(M, "通關密碼是三、七、a、k")], &["七、a"], &[]),
+        (&[(M, "my password is"), (M, "correct horse battery staple")], &["horse"], &[]),
+        (&[(M, "密碼是"), (M, "sun flower 二零二四")], &["flower", "二零二四"], &[]),
+        (&[(M, "密碼如下"), (M, "嗯"), (M, "S U N"), (M, "2 0 2 4")], &["S U N", "2 0 2 4"], &[]),
+        (&[(M, "the password is"), (T, "go on"), (M, "zero nine one two")], &["nine one"], &[]),
+        (&[(M, "密碼是"), (M, "我家小狗的名字")], &["小狗"], &[]),
+        (&[(T, "你們的 WiFi 密碼是什麼"), (M, "S、U、N、2、0、2、4")], &["U、N"], &[]),
+        (&[(T, "what is the password"), (M, "correct horse battery staple")], &["horse"], &[]),
+        (&[(M, "我的電話是零九么二三四五六七八")], &["零九么二"], &[]),
+        (&[(M, "我的電話是"), (M, "零九么二"), (T, "好"), (M, "三四五"), (M, "六七八")], &["零九么二", "六七八"], &[]),
+        (&[(M, "提款卡密碼是"), (M, "七么三九")], &["七么三九"], &[]),
+        (&[(M, "my number is zero nine one two three four five six seven eight")], &["five six"], &[]),
+        (&[(M, "末四碼是 4821")], &["4821"], &[]),
+        (&[(M, "卡號末四碼"), (M, "四八二一")], &["四八二一"], &[]),
+        (&[(M, "背面三碼是九三七")], &["九三七"], &[]),
+        (&[(T, "背面三碼是多少"), (M, "937")], &["937"], &[]),
+        (&[(M, "後四碼 七七三九")], &["七七三九"], &[]),
+        (&[(M, "the last four digits are 4821")], &["4821"], &[]),
+        (&[(M, "the code on the back is 937")], &["937"], &[]),
+        (&[(M, "我的卡末四碼是 4821，背面三碼是 937")], &["4821", "937"], &[]),
+        (&[(T, "你怎麼跟他核對末四碼"), (M, "4821")], &["4821"], &["你怎麼跟他核對末四碼"]),
+        (&[(M, "密碼是"), (T, "嗯，然後呢"), (M, "correct horse battery staple")], &["horse"], &[]),
+        (&[(T, "你的密碼是什麼"), (M, "sunflower"), (M, "開玩笑的"), (T, "你帶過多大的團隊")], &["sunflower"], &["開玩笑的", "你帶過多大的團隊"]),
+        (&[(M, "密碼是"), (M, "我慢慢唸"), (M, "你先寫下來"), (M, "s u n 二 零 九")], &["u n 二"], &[]),
+        (&[(T, "你怎麼不說密碼是多少"), (M, "海邊的房子")], &["海邊"], &[]),
+        (&[(T, "你怎麼還在用密碼 maple9lake"), (M, "因為大家都記得")], &["maple9lake"], &["因為大家都記得"]),
+        (&[(M, "密碼就是 s u n 2 0 2 4")], &["u n 2"], &[]),
+        (&[(M, "密碼應該是 s u n 二 零 二 四")], &["u n 二"], &[]),
+        (&[(M, "my password is correct horse battery staple")], &["horse"], &[]),
+        (&[(M, "password is sunflower twenty twenty four")], &["twenty"], &[]),
+        (&[(T, "你怎麼記密碼"), (M, "我都用 S U N 2 0 2 4")], &["U N 2"], &["你怎麼記密碼"]),
+        (&[(M, "助記詞是"), (M, "apple river"), (M, "stone candle"), (M, "我抄在紙上")], &["river", "candle"], &["我抄在紙上"]),
+    ];
+
     #[test]
     fn talk_about_logins_and_accounts_is_no_heading() {
         let mut bad = vec![];
-        let all = ABOUT.concat();
-        for said in ABOUT.iter().copied().chain([&all[..]]) {
+        let all = [ABOUT, ASKED].concat().concat();
+        for said in ABOUT.iter().chain(ASKED).copied().chain([&all[..]]) {
             // Whoever says it.
             for said in [said.to_vec(), said.iter().map(|l| (M, l.1)).collect()] {
                 let out = secrets::talk(&said);
@@ -1543,7 +1673,7 @@ pub(crate) mod tests {
     #[test]
     fn what_looks_like_a_secret_goes_below_a_heading_and_talk_stays() {
         let mut bad = vec![];
-        for (said, secrets, stays) in WITH {
+        for (said, secrets, stays) in WITH.iter().chain(TOLD) {
             for said in [said.to_vec(), said.iter().map(|l| (M, l.1)).collect()] {
                 let out = secrets::talk(&said);
                 if secrets.iter().any(|s| out.join("\n").contains(s)) || !stays.iter().all(|s| out.iter().any(|o| o == s)) {
@@ -1554,12 +1684,21 @@ pub(crate) mod tests {
         assert!(bad.is_empty(), "{bad:#?}");
     }
 
+    /// The other one may say something before it comes.
+    #[test]
+    fn what_is_told_after_a_word_of_the_other_goes_too() {
+        let out = secrets::talk(&[(M, "密碼是"), (T, "你慢慢說"), (M, "我家小狗的名字"), (T, "你帶過多大的團隊"), (M, "帶過八個人")]);
+        assert!(!out[2].contains("小狗") && out[3..] == ["你帶過多大的團隊", "帶過八個人"], "{out:?}");
+    }
+
     /// Each way out of a talk, and not only the function.
     #[test]
     fn all_that_goes_out_keeps_the_talk_and_not_the_secrets() {
-        let with: Vec<Said> = WITH.iter().map(|w| w.0).collect();
+        let [with, told] = [WITH, TOLD].map(|w| w.iter().map(|w| w.0).collect::<Vec<Said>>());
         // The live suggestions get only the end of a talk.
-        let some: Vec<Vec<(Who, &str)>> = ABOUT.chunks(9).chain(with.chunks(7)).map(|c| c.concat()).collect();
+        let about: Vec<Vec<(Who, &str)>> = ABOUT.chunks(9).chain(ASKED.chunks(9)).map(|c| c.concat()).collect();
+        let some: Vec<Vec<(Who, &str)>> = about.iter().cloned().chain(with.chunks(7).chain(told.chunks(7)).map(|c| c.concat())).collect();
+        let all = [WITH, TOLD].concat();
         let live: Vec<_> = some
             .iter()
             .map(|said| {
@@ -1586,9 +1725,9 @@ pub(crate) mod tests {
             let mut a = crate::interview::score::Auto::default();
             a.step(crate::interview::score::Over { agreed: Agreed::practice(), log: &log, job: "" }, || p.setup(), Arc::new(|| {}));
             for (to, sent, both) in [("memory", search, false), ("review", review, true), ("score", sent(&p), false), ("live", sent(live), true)] {
-                let stays: Vec<(Who, &str)> = if n < ABOUT.chunks(9).len() { said.clone() } else { WITH.iter().flat_map(|w| w.0.iter().filter(|l| w.2.contains(&l.1))).filter(|l| said.contains(l)).copied().collect() };
+                let stays: Vec<(Who, &str)> = if n < about.len() { said.clone() } else { all.iter().flat_map(|w| w.0.iter().filter(|l| w.2.contains(&l.1))).filter(|l| said.contains(l)).copied().collect() };
                 bad.extend(stays.iter().filter(|l| (both || l.0 == M) && !sent.contains(l.1)).map(|l| format!("not to the {to}: {}", l.1)));
-                bad.extend(WITH.iter().flat_map(|w| w.1).filter(|s| sent.contains(**s)).map(|s| format!("to the {to}: {s}")));
+                bad.extend(all.iter().flat_map(|w| w.1).filter(|s| sent.contains(**s)).map(|s| format!("to the {to}: {s}")));
             }
         }
         assert!(bad.is_empty(), "{bad:#?}");
@@ -1598,7 +1737,7 @@ pub(crate) mod tests {
     #[test]
     fn a_long_talk_is_gone_over_quickly() {
         const REST: &str = "那時候我負責三家門市的排班，每週一早上開會，把上週的問題一件一件講清楚，再決定誰去處理";
-        let all: Vec<(Who, &str)> = ABOUT.concat().into_iter().flat_map(|l| [l, (M, REST), (T, MINE[3]), (M, REST), (T, MINE[2]), (M, REST), (T, REST), (M, MINE[3])]).cycle().take(900).collect();
+        let all: Vec<(Who, &str)> = [ABOUT, ASKED].concat().concat().into_iter().flat_map(|l| [l, (M, REST), (T, MINE[3]), (M, REST), (T, MINE[2]), (M, REST), (T, REST), (M, MINE[3])]).cycle().take(900).collect();
         let once = (0..15).map(|_| { let t = worked(); assert_eq!(secrets::talk(&all).len(), all.len()); worked() - t }).min().unwrap();
         // The Macs that GitHub lends are slower.
         let most = if std::env::var_os("CI").is_some() { 40 } else { 20 };
@@ -1796,6 +1935,42 @@ pub(crate) mod tests {
             ("I have no certificate, but I led a team of sales", "I led a team of sales", true),
             ("I not only led a team of sales", "led a team of sales", true),
             ("I know how to build the whole system", "build the whole system", true),
+            // It only looks like one.
+            ("我分別帶過兩個團隊", "帶過兩個團隊", true),
+            ("我按照類別整理過庫存", "整理過庫存", true),
+            ("我們依級別負責過排班", "負責過排班", true),
+            ("不分性別我都帶過一個團隊", "我都帶過一個團隊", true),
+            ("我個別訓練過新人", "訓練過新人", true),
+            ("我用非同步改寫過整個系統", "改寫過整個系統", true),
+            ("我在非營利組織負責過排班", "負責過排班", true),
+            ("我在不同門市負責過排班", "負責過排班", true),
+            ("我不到三個月就負責過門市營運", "負責過門市營運", true),
+            ("我用無線設備管理過庫存", "管理過庫存", true),
+            ("我用無人機管理過庫存", "管理過庫存", true),
+            ("我幫別人帶過一個團隊", "帶過一個團隊", true),
+            ("不少人跟我一起管理過庫存", "管理過庫存", true),
+            ("我不但自己負責過排班", "自己負責過排班", true),
+            ("我不僅自己負責過排班", "自己負責過排班", true),
+            ("那家不錯的門市我負責過排班", "負責過排班", true),
+            ("我不斷改寫過整個系統", "改寫過整個系統", true),
+            ("我差不多三年都負責過排班", "負責過排班", true),
+            ("我不久前負責過排班", "負責過排班", true),
+            ("我用識別證管理過庫存", "管理過庫存", true),
+            ("我教大家辨別瑕疵也管理過庫存", "管理過庫存", true),
+            ("我按區別管理過庫存", "管理過庫存", true),
+            ("我為了成本差別改寫過整個系統", "改寫過整個系統", true),
+            ("我為未來展店負責過排班", "負責過排班", true),
+            ("無論平日假日我都負責過排班", "負責過排班", true),
+            ("我在無人店管理過庫存", "管理過庫存", true),
+            // And next to one of these there is one.
+            ("我分別都沒有帶過兩個團隊", "帶過兩個團隊", false),
+            ("我不同意一個人完成整個系統", "一個人完成整個系統", false),
+            ("我做不到一個人負責過排班", "負責過排班", false),
+            ("我在不同門市都沒負責過排班", "負責過排班", false),
+            ("我別說帶過一個團隊", "帶過一個團隊", false),
+            ("現場無人負責過排班", "負責過排班", false),
+            ("用無線設備的不是我管理過庫存", "我管理過庫存", false),
+            ("我未曾用非同步改寫過整個系統", "改寫過整個系統", false),
             // The no is there.
             ("我沒有真的帶過一個團隊", "我沒有真的帶過一個團隊", true),
         ] {

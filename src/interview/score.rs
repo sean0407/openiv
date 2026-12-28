@@ -18,6 +18,13 @@
 //!   talk together and before they are cut (`facts`, "What never leaves").
 //!   All of it is data: `<` and `>` are replaced as everywhere, and the rules
 //!   ("system") hold nothing of it.
+//! - If that leaves no answer where there was one, the question isn't sent and is
+//!   [`Item::held`]: neither scored nor silent. It has no points and doesn't count
+//!   in the total. "［已移除］" and "［已遮］" are no letters of an answer, however many
+//!   of them there are. If all are held there is no call, and the score says so. Of
+//!   an answer that still is one the rest goes, and the rules say that a gap with
+//!   such a mark costs no points. It is kept with the score in the file; one from
+//!   before has none.
 //! - At most [`TRIES`] calls, all of them within [`WITHIN`]. A second one only
 //!   after `Trouble::Later` or an answer that can't be read, and only with
 //!   twenty seconds left. Each is written into the month's book before it is
@@ -49,8 +56,7 @@
 //! if its quote has fewer than [`QUOTE`] letters or more than forty; if it isn't
 //! in that very answer, letter for letter apart from signs and spaces, or
 //! leaves out a 不, 沒, 無, 未 or 別 right before it or a part of an English word
-//! ("特別" is no 別, but other words that end in one are taken for it: rather
-//! a comment too few than one that turns what they said around);
+//! (特別, 分別, 類別 and the others that `facts` names are no 別);
 //! if the comment has numbers that are neither in the answer nor in the job,
 //! apart from up to five things to list ("兩個例子", "第二題"); if it says what
 //! will become of them; or if it puts down in words that aren't their own. The
@@ -120,6 +126,9 @@ pub struct Item {
     /// In the order of `ASPECTS`; empty without an answer. One without a note
     /// doesn't count.
     pub marks: Vec<(u8, Option<Note>)>,
+    /// There was an answer, but nothing of it was left to send.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub held: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -818,6 +827,50 @@ pub(crate) mod tests {
         assert_eq!((p.calls(), done(a.now())), (1, s), "once");
         assert!((p.spent() - ONE).abs() < 1e-9 && (a.cost() - ONE).abs() < 1e-9, "{} {}", p.spent(), a.cost());
         assert!(WITHIN <= Duration::from_secs(60) && WITHIN >= Duration::from_secs(30));
+    }
+
+    /// It isn't their silence, and must not cost them anything.
+    #[test]
+    fn an_answer_that_was_taken_out_is_not_a_missing_one() {
+        for secret in [vec!["密碼是 sunflower2024"], vec!["我的密碼是 sunflower2024", "提款卡密碼是 7739", "密碼是 maple9lake"], vec!["0912-345-678"]] {
+            let (p, mut log) = (claude(&[Says(good())]), practice_of(&[ANSWERS[0], "", ANSWERS[2]]));
+            log.lines.extend(secret.iter().enumerate().map(|(i, s)| line(Who::Me, s, 120.0 + i as f64 * 6.0)));
+            log.lines.sort_by(|a, b| a.start.total_cmp(&b.start));
+            let s = done(end(&mut Auto::default(), &log, &p));
+            let sent = p.sent.recv_timeout(SOON).unwrap()["messages"].to_string();
+            assert!(!sent.contains(QUESTIONS[1]) && sent.contains(ANSWERS[0]) && sent.contains(ANSWERS[2]), "{sent}");
+            assert_eq!(s.items.iter().map(|i| i.held).collect::<Vec<_>>(), [false, true, false], "{secret:?}");
+            assert_eq!((s.items[1].points, s.items[1].answered(), s.items[1].question.as_str()), (None, false, QUESTIONS[1]));
+            // 64 and 40, and nothing for the one between them.
+            assert_eq!((s.items[0].points, s.items[2].points, s.total), (Some(64), Some(40), Some(52)));
+            // It stays so in the file, and an older one can still be read.
+            let json = serde_json::to_string(&s).unwrap();
+            assert_eq!(serde_json::from_str::<Score>(&json).unwrap(), s);
+            assert_eq!(serde_json::from_str::<Item>(r#"{"question":"a","points":null,"gist":"","marks":[]}"#).unwrap(), Item { question: "a".into(), ..Item::default() });
+        }
+        // Silence is silence.
+        for a in ["", "嗯，好，下一題"] {
+            let p = claude(&[Says(good())]);
+            let s = done(end(&mut Auto::default(), &practice_of(&[ANSWERS[0], a, ANSWERS[2]]), &p));
+            assert!(s.items.iter().all(|i| !i.held), "{a}");
+        }
+        // Nothing else: no call.
+        let p = claude(&[Says(good())]);
+        let s = done(end(&mut Auto::default(), &practice_of(&["密碼是 sunflower2024", "", "我的密碼是 maple9lake"]), &p));
+        assert_eq!((s.items.iter().map(|i| i.held).collect::<Vec<_>>(), s.total, p.calls()), (vec![true, false, true], None, 0));
+    }
+
+    #[test]
+    fn what_is_left_of_an_answer_is_scored_without_a_fault_for_the_gap() {
+        let (p, mut log) = (claude(&[Says(good())]), practice_of(&ANSWERS));
+        log.lines.push(line(Who::Me, "我的密碼是 sunflower2024", 230.0));
+        let s = done(end(&mut Auto::default(), &log, &p));
+        let sent = p.sent.recv_timeout(SOON).unwrap();
+        assert!(sent["messages"].to_string().contains(ANSWERS[2]) && !sent.to_string().contains("sunflower"));
+        let rules = sent["system"].as_str().unwrap();
+        let rule = rules.lines().find(|l| l.contains("［已移除］")).expect("a rule for it");
+        assert!(rule.contains("不扣分") && rule.contains("［已遮］"), "{rule}");
+        assert!(s.items.iter().all(|i| !i.held && i.points.is_some()));
     }
 
     /// With the real thing: the end comes when it comes.
