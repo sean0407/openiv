@@ -638,9 +638,10 @@ fn plan(lang: Lang) -> Plan {
 /// M-series Mac: the middle and the slowest of the twelve.
 /// Of three rounds; their middles were 0.313 to 0.318 and 0.342 to 0.346.
 const BEFORE: [(f64, f64); 2] = [(0.318, 0.333), (0.345, 0.390)];
-/// What two such measurements may differ by: the middle, and the slowest. `coach`
-/// looks every 50 ms, so a call may be one look later by chance.
-const SAME: [(f64, f64); 2] = [(0.02, 0.06), (0.05, 0.06)];
+/// How much later the middle may be, and any single question than the slowest was.
+/// `coach` looks every 50 ms, so a call may be one look later by chance; more than
+/// that is slower, for however few questions. Agreed for now, not for good.
+const LATER: [(f64, f64); 2] = [(0.02, 0.05), (0.05, 0.05)];
 
 /// Alone on the Mac: `heavy.py --alone`.
 #[test]
@@ -674,15 +675,20 @@ fn from_the_end_of_a_question_to_the_call() {
         iv.stop();
     }
     let mut slower = vec![];
-    for (((name, all), before), same) in ["last words", "call"].iter().zip(&mut took).zip(BEFORE).zip(SAME) {
+    for (((name, all), before), later) in ["last words", "call"].iter().zip(&mut took).zip(BEFORE).zip(LATER) {
+        for (took, (_, text)) in all.iter().zip(ASKED) {
+            if *took > before.1 + later.1 {
+                slower.push(format!("{name}: {took:.3} s for {text}"));
+            }
+        }
         all.sort_by(f64::total_cmp);
         let (middle, most) = ((all[5] + all[6]) / 2.0, all[11]);
         println!("{name}: middle {middle:.3} s, slowest {most:.3} s; before {:.3} and {:.3}", before.0, before.1);
-        if middle > before.0 + same.0 || most > before.1 + same.1 {
-            slower.push(name);
+        if middle > before.0 + later.0 {
+            slower.push(format!("{name}: {middle:.3} s in the middle"));
         }
     }
-    assert!(slower.is_empty(), "slower than before: {slower:?}");
+    assert!(slower.is_empty(), "slower than before: {slower:#?}");
 }
 
 /// Everything that an ear with `engine` writes down of `sound`, as fast as it

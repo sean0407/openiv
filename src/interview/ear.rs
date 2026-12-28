@@ -5,8 +5,9 @@
 //! # What the App does today, and who does it from now on
 //!
 //! "Ear": this file, on the shared part's `Engine` and `Hearing`. "Stays": the
-//! App's own code, unchanged. "Later": can move once the shared part has what
-//! is listed under "Before the capture can move".
+//! App's own code. "Later": moves with the capture. Both change in one go, once
+//! the shared part has what is listed under "Before the capture can move"; not
+//! the recognition first and the capture another time.
 //!
 //! | What | Where | Now | Why not all of it |
 //! |---|---|---|---|
@@ -29,7 +30,8 @@
 //! # Before the capture can move
 //!
 //! `Session` would take over `listen` and most of `own`. The shared part needs
-//! these first; until then `listen` stays, as each would make something worse:
+//! these first, as each would make something worse; they are agreed there, in
+//! CONTRACT.md, and being built. The App's own renaming has to be merged, too:
 //!
 //! 1. A call without a microphone. `Call { mic: None }` opens the default one,
 //!    also for somebody who turned it off.
@@ -76,7 +78,9 @@
 //!   beside openiv, and signs it before the whole. The shared part has the same
 //!   license and the same holder as this one: LICENSE-MIT and LICENSE-APACHE
 //!   cover both. There is no NOTICE in either.
-//! - The revision in Cargo.toml only changes together with the measurements.
+//! - The revision in Cargo.toml only changes together with the measurements. No
+//!   single question may be answered more than 0.05 s later than the slowest one
+//!   was; the middle may be 0.05 s later for now.
 //! - Sound is never written to a file.
 //!
 //! # Only by hand
