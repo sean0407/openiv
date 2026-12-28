@@ -31,10 +31,13 @@
 //!   whether taking the text out can fetch anything. By hand: the same with a PDF that has a remote
 //!   reference.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use objc2::msg_send;
@@ -82,8 +85,12 @@ pub fn read_file(path: &Path) -> Result<Page> {
     let kind = path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_lowercase();
     let text = match kind.as_str() {
         "pdf" => pdf(path)?,
-        // Whatever it says it is, it may be a page inside, which names others.
-        "docx" | "doc" | "rtf" | "odt" => textutil(&["-convert", "txt", "-stdout", "-noload"], Some(path), None)?,
+        "docx" | "doc" | "rtf" | "odt" => {
+            let mut first = vec![];
+            std::fs::File::open(path).and_then(|f| f.take(8).read_to_end(&mut first)).context("The file can't be read.")?;
+            let format = format_of(&kind, &first).context("The file can't be read.")?;
+            textutil(&["-convert", "txt", "-stdout", "-noload", "-format", format], Some(path), None)?
+        }
         "txt" | "md" | "text" => words(&std::fs::read(path).context("The file can't be read.")?)?,
         _ => bail!("Only PDF, Word and text files can be read."),
     };
@@ -181,21 +188,27 @@ impl Drop for Temp {
 
 /// What `textutil` is to take a file for that is called `kind` and begins with `first`. None: it
 /// is something else.
-#[allow(dead_code)] // Not built yet.
 fn format_of(kind: &str, first: &[u8]) -> Option<&'static str> {
-    let _ = (kind, first);
-    None
+    match first {
+        [b'P', b'K', 3, 4, ..] => Some(if kind == "odt" { "odt" } else { "docx" }),
+        [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1, ..] => Some("doc"),
+        _ => first.starts_with(b"{\\rtf").then_some("rtf"),
+    }
 }
 
 /// Runs a program that gets to no network, nor does what it starts.
-#[allow(dead_code)] // Not built yet.
 fn without_network(program: &str) -> Command {
-    Command::new(program)
+    let mut c = Command::new("/usr/bin/sandbox-exec");
+    c.args(["-p", "(version 1)(allow default)(deny network*)", program]);
+    c
 }
 
-/// macOS's own converter.
+/// A long file takes a few seconds.
+const PATIENCE: Duration = Duration::from_secs(30);
+
+/// macOS's own converter. Whatever is wrong with it or its sandbox, they can paste the text.
 fn textutil(args: &[&str], file: Option<&Path>, input: Option<&Path>) -> Result<String> {
-    let mut c = Command::new("/usr/bin/textutil");
+    let mut c = without_network("/usr/bin/textutil");
     c.args(args);
     if let Some(f) = file {
         // A path that begins with "-" isn't an option.
@@ -205,9 +218,31 @@ fn textutil(args: &[&str], file: Option<&Path>, input: Option<&Path>) -> Result<
         Some(p) => Stdio::from(std::fs::File::open(p)?),
         None => Stdio::null(),
     });
-    let out = c.output().context("textutil")?;
-    ensure!(out.status.success() && !out.stdout.is_empty(), "The file can't be read.");
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    read_out(c, PATIENCE)
+}
+
+/// What it writes, if it ends well and in time.
+fn read_out(mut c: Command, patience: Duration) -> Result<String> {
+    const NOT_HERE: &str = "This can't be read here. Paste the text instead.";
+    let mut child = c.stdout(Stdio::piped()).stderr(Stdio::null()).spawn().context(NOT_HERE)?;
+    let mut out = child.stdout.take().context(NOT_HERE)?;
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        let mut all = vec![];
+        let _ = tx.send(out.read_to_end(&mut all).map(|_| all));
+    });
+    let all = rx.recv_timeout(patience);
+    if all.is_err() {
+        let _ = child.kill();
+    }
+    let status = child.wait().context(NOT_HERE)?;
+    match all {
+        Ok(Ok(all)) if status.success() && !all.is_empty() => Ok(String::from_utf8_lossy(&all).into_owned()),
+        _ => {
+            eprintln!("rec: textutil: {status}");
+            bail!(NOT_HERE)
+        }
+    }
 }
 
 pub(super) fn words(b: &[u8]) -> Result<String> {
@@ -1137,6 +1172,21 @@ mod tests {
         let c = without_network("/usr/bin/textutil");
         assert_eq!(c.get_program(), "/usr/bin/sandbox-exec");
         assert_eq!(c.get_args().collect::<Vec<_>>(), ["-p", "(version 1)(allow default)(deny network*)", "/usr/bin/textutil"]);
+    }
+
+    #[test]
+    fn a_sandbox_that_is_missing_refuses_or_hangs_says_what_to_do() {
+        let sh = |what: &str| {
+            let mut c = Command::new("/bin/sh");
+            c.args(["-c", what]);
+            c
+        };
+        let t = std::time::Instant::now();
+        for c in [Command::new("/usr/bin/program-that-is-not-there"), sh("echo sandbox_apply >&2; exit 71"), sh("echo half; exit 1"), sh("true"), sh("exec sleep 60")] {
+            assert_eq!(read_out(c, Duration::from_millis(500)).unwrap_err().to_string(), "This can't be read here. Paste the text instead.");
+        }
+        assert!(t.elapsed() < Duration::from_secs(20));
+        assert_eq!(read_out(sh("echo ok"), PATIENCE).unwrap(), "ok\n");
     }
 
     /// That it does on this macOS what it is for.

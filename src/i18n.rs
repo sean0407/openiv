@@ -377,6 +377,7 @@ const ZH: &[(&str, &str)] = &[
     ("Back to the Text", "回到文字"),
     ("There is hardly any text in it. If it is a scan or needs a login, paste the text instead.", "裡面幾乎沒有文字。如果是掃描檔或需要登入，請改用貼上文字。"),
     ("The file can't be read.", "無法讀取這個檔案。"),
+    ("This can't be read here. Paste the text instead.", "這裡無法讀取內容，請改用貼上文字。"),
     ("The file is too big.", "檔案太大。"),
     ("Only PDF, Word and text files can be read.", "只能讀取 PDF、Word 和文字檔。"),
     ("The PDF is locked with a password.", "這份 PDF 有密碼保護。"),
