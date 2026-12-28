@@ -136,8 +136,10 @@
 //!   digits", "code on the back") go if the number is there, on this line or by
 //!   itself on the next five. "只顯示卡號末四碼就好" stays.
 //! - Known limits: a password of plain words below a question ("你怎麼記密碼" / "correct
-//!   horse"), or on the same line as "密碼是" without a digit; "the code is nine three
-//!   seven", as a code may be anything; and "3500" below "你管幾個帳號", which goes.
+//!   horse"), or on the same line as "密碼是" without a digit; "the code is" with its
+//!   digits on the next line; and "3500" below "你管幾個帳號", which goes. Also gone:
+//!   all of "密碼是使用者最常忘的東西", and small talk in the few lines below a
+//!   "密碼：" or "what's the password" that stands by itself.
 //! - This is for a talk. What is imported (`secrets::lines`) has headings and
 //!   paragraphs, and stays as it is.
 //! - It takes a while, though less than 20 ms for two hours of talk. Never in
