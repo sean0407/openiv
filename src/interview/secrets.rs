@@ -7,6 +7,7 @@
 //! 控管"). Real keys by their form and addresses with a password go first, by
 //! themselves, and stay out.
 
+mod heard;
 mod person;
 
 use std::cell::RefCell;
@@ -15,6 +16,7 @@ use std::sync::{Arc, LazyLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::{Line, Who};
+use heard::Next;
 
 /// What stands where something was taken out, with or without its number.
 pub const GONE: &str = "［已移除］";
@@ -131,20 +133,42 @@ pub fn talk(said: &[(Who, &str)]) -> Vec<String> {
     }
     // What a line says by itself is the same whoever's lines are around it.
     let mut own = Own::new();
-    let labels: Vec<bool> = lines.iter().map(|l| ends_in_label(l) && about(&l.chars().collect::<Vec<_>>()).is_none()).collect();
-    let bare: Vec<&str> = lines.iter().map(|l| bare_value(l)).collect();
+    let heard: Vec<(Who, String)> = said.iter().zip(&lines).map(|(l, line)| (l.0, heard::without_tools(line))).collect();
+    let says = heard::says(&heard);
+    let labels: Vec<bool> = heard.iter().zip(&says).map(|((_, l), s)| s.hint && !s.how && ends_in_label(l) && about(&l.chars().collect::<Vec<_>>()).is_none()).collect();
+    let read: Vec<_> = lines.iter().map(|l| heard::figures(bare_value(l))).collect();
+    let bare: Vec<&str> = read.iter().map(|l| l.as_ref()).collect();
+    // A question about how it is done announces nothing: it is looked at by
+    // itself, and is no word for a secret to the lines around it.
+    let asked = |i: usize| says[i].hint && says[i].how;
+    let around: Vec<String> = heard.iter().enumerate().map(|(i, (_, l))| if asked(i) { "問".into() } else { l.clone() }).collect();
     // Whole lines that go, and private places on the others.
-    let mut gone = vec![false; lines.len()];
+    let mut gone: Vec<bool> = says.iter().enumerate().map(|(i, s)| s.itself || digits_out(bare[i]) || asked(i) && has_one(&heard[i].1)).collect();
+    // A line may be below several questions, and looks the same below each.
+    let mut looks: Vec<Option<bool>> = vec![None; lines.len()];
     let orders = [None, Some(Who::Me), Some(Who::Them)].map(|who| (0..lines.len()).filter(|i| who.is_none_or(|w| said[*i].0 == w)).collect::<Vec<_>>());
-    let places = super::import::private_places(&lines, &orders);
-    for of in &orders {
-        let some: Vec<&str> = of.iter().map(|i| lines[*i].as_str()).collect();
+    let mut places = super::import::private_places(&around, &orders);
+    for i in (0..lines.len()).filter(|i| asked(*i)) {
+        places[i] = super::import::private_places(&lines[i..=i], &[vec![0]]).remove(0);
+    }
+    for (turn, of) in orders.iter().enumerate() {
+        let some: Vec<&str> = of.iter().map(|i| around[*i].as_str()).collect();
         for n in told_below(&some, &mut own) {
             gone[of[n]] = true;
         }
-        for (n, _) in of.iter().enumerate().filter(|(_, i)| labels[**i]) {
-            for i in of[n + 1..].iter().take(BELOW).filter(|i| is_told(bare[**i])) {
-                gone[*i] = true;
+        for (n, i) in of.iter().enumerate().filter(|(_, i)| says[**i].hint) {
+            let below = || of[n + 1..].iter().take(BELOW).copied();
+            let next = says[*i].next;
+            for m in below() {
+                let mut looks = || *looks[m].get_or_insert_with(|| heard::looks_like_one(&heard[m].1.chars().collect::<Vec<_>>(), false));
+                gone[m] = gone[m] || labels[*i] && is_told(bare[m]) || says[*i].part && heard::is_four(bare[m]) || next != Next::Anything && heard::dictated(bare[m]) || asked(*i) && looks();
+            }
+            // The next question of who asked for it is no answer.
+            if next == Next::Told || next == Next::Wanted && turn == 0 {
+                let mut said = below().filter(|m| !bare[*m].is_empty());
+                let first = said.next();
+                let more = said.take_while(|m| heard::plain_words(bare[*m]));
+                first.into_iter().chain(more).for_each(|m| gone[m] = true);
             }
         }
         for n in spelled(&of.iter().map(|i| bare[*i]).collect::<Vec<_>>()) {
@@ -172,7 +196,7 @@ pub fn talk(said: &[(Who, &str)]) -> Vec<String> {
 /// The lines below a label that may have its value: a talk has no paragraphs.
 const BELOW: usize = 5;
 /// Digits as they are read out, and what is between them.
-const DIGITS: &str = "0123456789０１２３４５６７８９零〇一二兩三四五六七八九";
+const DIGITS: &str = "0123456789０１２３４５６７８９零〇一二兩三四五六七八九么幺";
 const PAUSES: &str = " -，、,";
 /// Read out at once: a phone number has more, a year fewer.
 const READ: usize = 8;
@@ -213,6 +237,13 @@ fn told_below(lines: &[&str], own: &mut Own) -> Vec<usize> {
     out
 }
 
+/// Whether a secret is on this line itself, which asks how something is done.
+fn has_one(line: &str) -> bool {
+    // "是什麼" is no value.
+    let v = View::new(line.trim_end_matches(|c: char| "是什麼多少嗎呢?？ ".contains(c)));
+    is_private(&v.c, false) || !random(&v.c).is_empty() || !labels(&v).is_empty()
+}
+
 /// "我們的 WiFi 密碼是", "my password is", "帳號是多少？"
 fn ends_in_label(line: &str) -> bool {
     let c: Vec<char> = line.chars().collect();
@@ -239,6 +270,11 @@ fn is_told(s: &str) -> bool {
 /// Eight or more digits in a row, read out one by one. In figures they may as
 /// well be an amount ("12000000").
 pub fn read_out(line: &str) -> bool {
+    digits_out(&heard::figures(line))
+}
+
+/// The same for what went through `figures`.
+fn digits_out(line: &str) -> bool {
     line.split(|c: char| c.is_ascii_digit() || !DIGITS.contains(c) && !PAUSES.contains(c)).any(|s| enough(&[s]))
 }
 
@@ -249,11 +285,11 @@ fn enough(read: &[&str]) -> bool {
     pieces.clone().map(|p| p.chars().count()).sum::<usize>() >= READ && !pieces.all(year)
 }
 
-/// Lines with digits that are read out, on one or on several in a row.
+/// Lines in a row with digits that are read out, too few on each to tell.
 fn spelled(lines: &[&str]) -> Vec<usize> {
     let digit = |c: char| DIGITS.contains(c);
     let of = |c: char| digit(c) || PAUSES.contains(c);
-    let mut out: Vec<usize> = (0..lines.len()).filter(|i| read_out(lines[*i])).collect();
+    let mut out = vec![];
     for i in 0..lines.len() {
         // How the first one ends: "可以打 0912".
         let first = lines[i];
@@ -383,13 +419,9 @@ fn found(text: &str, most: usize, own: &mut Own) -> Vec<Found> {
             last = if n + 1 < each.len() && empty(n + 1) { next(n).map_or(n, |n| paragraph(n) - 1) } else { paragraph(n) - 1 };
             hit[n] = true;
         } else if let Some(alone) = topic {
-            // Only what looks like a value goes, each line by itself. One with a
-            // hint of its own was looked at above.
-            for m in (n + 1..bottom).filter(|m| hints(line(*m)).is_empty()) {
-                let said: String = line(m).iter().collect();
-                let bare = bare_value(&said);
-                // "Facebook" may answer a question.
-                hit[m] |= is_value(line(m), alone) || is_told(bare) && (alone || bare.contains(|c| DIGITS.contains(c)));
+            // Only what looks like a value goes, each line by itself.
+            for m in n + 1..bottom {
+                hit[m] |= heard::looks_like_one(line(m), alone);
             }
         } else if let Some(work) = announces(line(n)) {
             // One empty line in between doesn't count.
@@ -417,6 +449,10 @@ fn found(text: &str, most: usize, own: &mut Own) -> Vec<Found> {
 
 /// A question that only the person can answer, for when a password is lost.
 fn asks(c: &[char]) -> bool {
+    // Each of the words below has one of these, and most lines have none.
+    if !c.iter().any(|c| "問提qQhH".contains(*c)) {
+        return false;
+    }
     let l = text(c).to_lowercase();
     let sure = ["安全提問", "安全性問題", "安全性提問", "提示問題", "密碼提示", "驗證問題", "security question", "secret question", "challenge question", "password hint"].iter().any(|w| l.contains(w));
     // "修補 14 個安全問題" is work.

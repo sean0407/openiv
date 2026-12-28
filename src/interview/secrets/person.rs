@@ -56,9 +56,15 @@ fn any(c: &[char], words: &[&str]) -> bool {
 
 /// A list of such things begins below: hardly more than the label.
 pub(super) fn heads(c: &[char]) -> bool {
-    let line = text(c).to_lowercase();
-    let line = line.trim_matches(|c: char| c.is_whitespace() || "#*-:【】[]「」_".contains(c));
-    !line.is_empty() && line.len() <= 60 && (LABELS.contains(&line) || HOME.contains(&line))
+    let edge = |c: &char| !c.is_whitespace() && !"#*-:【】[]「」_".contains(*c);
+    let (Some(from), Some(to)) = (c.iter().position(edge), c.iter().rposition(edge)) else { return false };
+    // No label is longer.
+    if c[from..=to].iter().map(|c| c.len_utf8()).sum::<usize>() > 90 {
+        return false;
+    }
+    let line = text(&c[from..=to]).to_lowercase();
+    let line = line.as_str();
+    line.len() <= 60 && (LABELS.contains(&line) || HOME.contains(&line))
 }
 
 /// Of the person's own health, or their family's.

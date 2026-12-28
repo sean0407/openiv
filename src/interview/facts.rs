@@ -526,6 +526,25 @@ fn units(s: &str) -> Vec<String> {
     out
 }
 
+/// These look like a no, and are none.
+pub(super) const NO_NO: [&str; 27] = [
+    "不只", "不但", "不僅", "不錯", "不斷", "差不多", "不少", "不久", "特別", "分別", "類別", "級別", "性別", "個別", "識別", "辨別", "區別", "差別", "別人", "未來", "無論", "無線", "無人機", "無人店", "非常", "非同步", "非營利",
+];
+
+/// Without the letters of those: "不同" but not "不同意", "不分平假日" but not
+/// "不分析", "不到三個月" but not "做不到".
+fn without_no_no(clause: &str) -> String {
+    let clause = NO_NO.iter().chain(&["not only"]).fold(clause.to_string(), |c, w| c.replace(w, " "));
+    let c: Vec<char> = clause.chars().collect();
+    let none = |i: usize| {
+        let next = |n: usize| c.get(i + n).copied().unwrap_or(' ');
+        let before = i.checked_sub(1).map_or(' ', |i| c[i]);
+        let number = next(2).is_ascii_digit() || "一二兩三四五六七八九十百千半幾".contains(next(2));
+        c[i] == '不' && (next(1) == '同' && next(2) != '意' || next(1) == '分' && !"析享配擔類開發割攤組派".contains(next(2)) || next(1) == '到' && number && !"做找看達趕聽想拿撐等辦".contains(before))
+    };
+    (0..c.len()).map(|i| if none(i) { ' ' } else { c[i] }).collect()
+}
+
 /// Whether these words are somewhere in the line without a no before them in the
 /// same clause. Only letters count, as in `spoken`.
 fn undenied(quote: &str, line: &str) -> bool {
@@ -537,11 +556,7 @@ fn undenied(quote: &str, line: &str) -> bool {
         // "3.5" and "1,200" go on.
         let ends = |i: usize| "，。；：！？".contains(line[i]) || ",.;:!?".contains(line[i]) && !(digit(i.checked_sub(1)) && digit(Some(i + 1)));
         let from = (0..w[0]).rev().find(|i| ends(*i)).map_or(0, |i| i + 1);
-        let mut clause: String = line[from..w[0]].iter().collect();
-        // Not a no, though it looks like one.
-        for w in ["不只", "不但", "不僅", "不錯", "不斷", "差不多", "特別", "未來", "無論", "非常", "not only"] {
-            clause = clause.replace(w, " ");
-        }
+        let mut clause = without_no_no(&line[from..w[0]].iter().collect::<String>());
         for w in ["但", "可是", "不過", "而是", "所以"] {
             clause = clause.replace(w, "，");
         }

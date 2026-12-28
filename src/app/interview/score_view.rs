@@ -94,7 +94,9 @@ pub(super) fn show(ui: &mut Ui, state: &State, cost: Option<f64>, more: f64) -> 
 
 fn done(ui: &mut Ui, s: &Score) {
     let (n, of) = (s.items.iter().filter(|i| i.answered()).count(), s.items.len());
-    if n == 0 {
+    // There was one, and it wasn't sent.
+    let held = s.items.iter().filter(|i| i.held).count();
+    if n + held == 0 {
         w::card(ui, |ui| text(ui, t("No answer was heard, so there is nothing to score."), BODY, theme::pal(ui).text));
         return;
     }
@@ -102,11 +104,12 @@ fn done(ui: &mut Ui, s: &Score) {
         let p = theme::pal(ui);
         match s.total {
             Some(total) => _ = ui.add(Label::new(RichText::new(tf("{} out of 100", &[&total])).font(theme::semibold(BODY + 6.0)).color(p.text)).wrap()),
+            None if n == 0 => {}
             None => text(ui, t("No comment could be checked against your words, so there is no score."), BODY, p.text),
         }
-        text(ui, tf("Answered {} of {} questions", &[&n, &of]), BODY, p.text);
+        text(ui, tf("Answered {} of {} questions", &[&(n + held), &of]), BODY, p.text);
         if n * 2 < of && s.total.is_some() {
-            text(ui, t("Few questions were answered, so the score is only a rough guide."), SECONDARY + 1.0, ORANGE);
+            text(ui, t("Few questions were scored, so the score is only a rough guide."), SECONDARY + 1.0, ORANGE);
         }
         // All the same: none is the best.
         if let Some((best, worst)) = s.ends().filter(|(best, worst)| best != worst) {
@@ -152,7 +155,9 @@ fn question(ui: &mut Ui, n: usize, item: &Item) {
         None => _ = ui.label(name),
     }
     ui.add(Label::new(RichText::new(&item.question).font(theme::semibold(BODY)).color(p.text)).wrap());
-    if !item.answered() {
+    if item.held {
+        text(ui, t("Something in this answer looked like a password or private details, so it wasn't sent to be scored."), SECONDARY + 1.0, p.text);
+    } else if !item.answered() {
         small(ui, t("Not answered, not scored"));
     } else if item.points.is_none() {
         text(ui, t("It can't be scored"), SECONDARY + 1.0, ORANGE);

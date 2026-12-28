@@ -242,8 +242,7 @@ impl Auto {
             State::Working | State::Failed(_) => return,
         }
         // Only once, here: what is secret or private doesn't go.
-        let clean = super::secrets::told(&over.log.lines);
-        let talk = over.log.practice.as_ref().map_or(talk, |p| Talk::new(p.questions.clone(), answers(&p.questions, &p.asked, &clean), over.job));
+        let talk = talk.without_secrets(&over);
         if !talk.any() {
             now.0 = State::Done(talk.blank());
             return;
@@ -302,6 +301,8 @@ fn answer_letters(s: &str) -> usize {
         }
         rest.is_empty()
     };
+    // What stands for something that was taken out is none of theirs.
+    let s = s.replace(super::secrets::GONE, " ").replace(super::import::MASK, " ");
     s.split(|c: char| !c.is_alphanumeric()).filter(|p| !leads_on(p)).map(letters).sum()
 }
 
@@ -325,6 +326,7 @@ const RULES: &str = "\
 公平：
 - 不因口音、語助詞、停頓、重複、斷句、標點、中英夾雜或辨識錯字扣分，也不提這些。看起來是辨識錯字時，照前後文的意思理解。
 - 回答長短本身不加分也不扣分。
+- 「［已移除］」和「［已遮］」是送出前拿掉的密碼或個資，不是他沒說清楚：不扣分，也不提。
 - 不提年齡、性別、婚姻、生育、家庭、健康、身心障礙、外貌、族群、宗教、政治等私事，也不拿來評分；求職者自己說了也一樣，原話避開那一段。
 - 對事不對人：不評論個性，不挖苦、不貶低。不預測、不暗示會不會錄取。
 
@@ -364,6 +366,8 @@ struct Talk {
     answers: Vec<String>,
     job: String,
     cut: bool,
+    /// Which had an answer, and nothing of it is left to send.
+    held: Vec<bool>,
 }
 
 impl Talk {
@@ -376,7 +380,16 @@ impl Talk {
     fn new(questions: Vec<String>, said: Vec<String>, job: &str) -> Talk {
         let whole: Vec<String> = said.iter().map(|a| plain(a.trim())).collect();
         let answers: Vec<String> = whole.iter().map(|a| upto(a, ROOM).to_string()).collect();
-        Talk { questions, cut: answers != whole, answers, job: job.into() }
+        Talk { held: vec![false; questions.len()], questions, cut: answers != whole, answers, job: job.into() }
+    }
+
+    /// As it is sent.
+    fn without_secrets(self, over: &Over) -> Talk {
+        let Some(p) = &over.log.practice else { return self };
+        let clean = super::secrets::told(&over.log.lines);
+        let mut talk = Talk::new(p.questions.clone(), answers(&p.questions, &p.asked, &clean), over.job);
+        talk.held = (0..talk.held.len()).map(|i| self.answered(i) && !talk.answered(i)).collect();
+        talk
     }
 
     fn answered(&self, i: usize) -> bool {
@@ -389,7 +402,7 @@ impl Talk {
 
     /// Without any points yet.
     fn blank(&self) -> Score {
-        Score { items: self.questions.iter().map(|q| Item { question: q.clone(), ..Item::default() }).collect(), cut: self.cut, ..Score::default() }
+        Score { items: self.questions.iter().zip(&self.held).map(|(q, held)| Item { question: q.clone(), held: *held, ..Item::default() }).collect(), cut: self.cut, ..Score::default() }
     }
 
     fn request(&self) -> Value {
@@ -552,7 +565,8 @@ pub(super) fn spoken(quote: &str, said: &str) -> bool {
     let denied = |i: usize| {
         i > 0 && all[i].1 != Gap::Sign && match all[i - 1].0 {
             '不' | '沒' | '無' | '未' => true,
-            '別' => i < 2 || all[i - 2].0 != '特',
+            // "分別"
+            '別' => i < 2 || !super::facts::NO_NO.iter().any(|w| w.strip_suffix('別') == Some(all[i - 2].0.to_string().as_str())),
             _ => false,
         }
     };

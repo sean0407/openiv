@@ -401,6 +401,10 @@ fn private(line: &[char], next: &mut Next) -> Vec<(usize, usize)> {
         if inside {
             continue;
         }
+        // All below begins with one of these, and most letters are none.
+        if !c[i].is_ascii_digit() && !"+(".contains(c[i]) {
+            continue;
+        }
         // 415-555-2671, 415.555.2671
         let shape: String = c[i..].iter().take(13).map(|c| if c.is_ascii_digit() { '9' } else { *c }).collect();
         if (shape.starts_with("999-999-9999") || shape.starts_with("999.999.9999")) && !shape.ends_with("99999") {
