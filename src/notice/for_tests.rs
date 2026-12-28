@@ -79,9 +79,14 @@ impl Alone {
         *super::REAL.lock().unwrap_or_else(|e| e.into_inner()) = Some(Notice::new(&super::file(), texts).into());
     }
 
-    /// By the ordinary way.
+    /// By the ordinary way, and nobody is signed in.
     pub fn agree(&self) {
-        super::real().agree([true, true]).expect("agreeing");
+        super::real().agree([true, true], false).expect("agreeing");
+    }
+
+    /// Whoever is signed in does.
+    pub fn agree_signed_in(&self) {
+        super::real().agree([true, true], true).expect("agreeing");
     }
 
     fn empty(&self) {

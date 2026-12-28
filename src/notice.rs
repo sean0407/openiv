@@ -56,6 +56,10 @@
 //!   as if they had agreed, and writes nothing. In a release build neither the variable
 //!   nor the texts are there: they are behind `cfg(any(test, debug_assertions))`, and
 //!   the release profile has no debug assertions.
+//! - `.github/workflows/release.yml` publishes nothing while the texts aren't finished, as that
+//!   would take the cloud from everybody who has it. Before the other tests, and before any
+//!   secret, it runs two that nobody else does: `the_real_texts_are_finished` and
+//!   `a_released_app_has_no_made_up_texts`.
 //!
 //! What is kept
 //!
@@ -76,8 +80,32 @@
 //! - With a service, one agreement is good for one sign-in. Signing in uses it
 //!   ([`Agreement::used`]), and so do signing out and deleting the account; the next sign-in
 //!   asks again first. Otherwise a second person on this Mac would be bound by what the
-//!   first one agreed to. No id of the account is kept here. One that was
-//!   cancelled or failed hasn't used it. Whoever is signed in goes on.
+//!   first one agreed to. No id of the account is kept here. Whoever is signed in goes on.
+//! - Agreeing while somebody is signed in, as to a new version, is theirs: it is used from
+//!   the first moment. The service may sign them out later, and somebody else come.
+//! - A sign-in marks it as used on disk before the credentials are in the store
+//!   ([`Notice::use_up`]). If the App crashes in between, it asks once too often. If it can neither
+//!   be marked nor removed, the credentials aren't kept, nobody is signed in, and it is
+//!   `service::Trouble::Unmarked`.
+//! - So whoever signs out had used theirs long before, and there is nothing left to write.
+//!   What may still be unused then came some other way, as with a move from another Mac. If that
+//!   can neither be marked nor removed, signing out and deleting go on all the same, but
+//!   [`Notice::left_behind`] is true, and the account's card says [`LEFT_BEHIND`] until it worked: at
+//!   the next [`Notice::use_up`], which tries again, or when somebody agrees.
+//! - It isn't used by a sign-in that got no credentials: cancelled, too late, refused,
+//!   without a connection, or the service was busy. After any 200 from `/v1/auth/token` it is
+//!   used, also if that can't be read, or the keychain doesn't take it.
+//! - [`Notice::at_the_door`] says `again` only if the texts are others than those agreed
+//!   to, just as [`Notice::now`] does: a used one alone doesn't mean that anything has changed.
+//!
+//! Known limits
+//!
+//! - Two of the App's processes at once (the window and a command, or two copies): each goes by
+//!   what it read when it opened. So one may still sign somebody in with an agreement that
+//!   the other has used, or go on with what the other has replaced.
+//! - The file belongs to the person, who can write or change it by hand. It is no proof
+//!   against them; that takes the service (below), which isn't built.
+//! - What a file from this Mac names elsewhere: see `interview/import.rs`.
 //!
 //! The screen is in `app/interview/notice_view.rs`.
 //!
@@ -104,7 +132,16 @@
 //! 沒有送出任何資料。請先在面試視窗閱讀並同意隱私權告知與服務條款。
 //! Nothing was sent. This version's privacy notice and terms aren't finished, so it can't use the cloud.
 //! 沒有送出任何資料。這個版本的隱私權告知與服務條款還沒完成，不能使用雲端功能。
+//! Nothing was sent. After this interview, read the privacy notice and the terms in this window, and agree to them.
+//! 沒有送出任何資料。這場面試結束後，請在這個視窗閱讀並同意隱私權告知與服務條款。
+//! What you agreed to can't be updated on this Mac, so you aren't signed in. Check that the disk isn't full, and try again.
+//! 無法更新這台 Mac 上的同意紀錄，所以沒有登入。請確認磁碟還有空間，再試一次。
+//! What you agreed to is still on this Mac and can't be updated, so whoever signs in next may not be asked. Check that the disk isn't full.
+//! 你的同意紀錄還留在這台 Mac 上，無法更新，下一位登入的人可能不會被詢問。請確認磁碟還有空間。
 //! ```
+//!
+//! The third takes the place of the first while an interview is on the screen, as there is no
+//! button for it then ([`while_it_runs`]). The command line keeps the first.
 
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
@@ -179,7 +216,7 @@ pub struct Agreement {
     pub terms: String,
     /// Milliseconds since 1970.
     pub at: u64,
-    /// By a sign-in: the next one needs another.
+    /// By a sign-in, or by whoever was signed in already: the next sign-in needs another.
     pub used: bool,
 }
 
@@ -200,11 +237,21 @@ impl Stop {
     }
 }
 
+/// See [`Notice::left_behind`]: a key for `i18n`.
+pub const LEFT_BEHIND: &str = "What you agreed to is still on this Mac and can't be updated, so whoever signs in next may not be asked. Check that the disk isn't full.";
+
+/// Why there are no suggestions, as an interview on the screen says it: what isn't about
+/// this stays as it is.
+#[allow(dead_code)] // Not built yet.
+pub fn while_it_runs(why: &str) -> &str {
+    why
+}
+
 /// What the gate goes by, and the window.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Now {
     Agreed,
-    /// `again`: they have agreed to other versions before.
+    /// `again`: they have agreed to other versions before, so the texts have changed.
     Ask { again: bool },
     Unfinished,
 }
@@ -254,8 +301,10 @@ impl Notice {
         if self.now() == Now::Agreed { self.held.lock().unwrap().clone() } else { None }
     }
 
-    /// `ticked`: the privacy notice, and the terms. Both, or it is an error.
-    pub fn agree(&self, ticked: [bool; 2]) -> Result<()> {
+    /// `ticked`: the privacy notice, and the terms. Both, or it is an error. `signed_in`:
+    /// whether somebody is, at the service; then it is used at once.
+    pub fn agree(&self, ticked: [bool; 2], signed_in: bool) -> Result<()> {
+        let _ = signed_in; // Not built yet.
         ensure!(ticked == [true, true] && self.finished(), "there is nothing they have agreed to");
         let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis() as u64;
         let new = Agreement { privacy: self.texts.privacy.version(), terms: self.texts.terms.version(), at, used: false };
@@ -265,16 +314,25 @@ impl Notice {
         Ok(())
     }
 
-    /// Somebody has signed in, or out, or deleted the account.
-    pub fn use_up(&self) {
+    /// Somebody is about to be signed in, or out, or has deleted the account. An error if the
+    /// file still has one that isn't used: for a sign-in, a reason to stop.
+    pub fn use_up(&self) -> Result<()> {
         let mut held = self.held.lock().unwrap();
-        let Some(a) = held.as_mut().filter(|a| !a.used) else { return };
+        let Some(a) = held.as_mut().filter(|a| !a.used) else { return Ok(()) };
         a.used = true;
         if let Err(e) = self.write(a) {
             eprintln!("rec: agreement.json can't be written: {e:#}");
             // Else the next one could sign in with it once the App opens again.
             let _ = std::fs::remove_file(&self.file);
         }
+        Ok(()) // Not built yet: it says so whatever became of it.
+    }
+
+    /// Whether the file still has one that isn't used, though it is: the App would take it
+    /// for good when it opens again.
+    #[allow(dead_code)] // Not built yet.
+    pub fn left_behind(&self) -> bool {
+        false
     }
 
     fn write(&self, a: &Agreement) -> Result<()> {
@@ -304,11 +362,9 @@ pub fn at_the_door() -> Now {
     if settled() { Now::Agreed } else { real().at_the_door() }
 }
 
-/// Somebody has signed in, or out, or deleted the account.
-pub fn use_up() {
-    if !settled() {
-        real().use_up();
-    }
+/// The same as [`Notice::use_up`].
+pub fn use_up() -> Result<()> {
+    if settled() { Ok(()) } else { real().use_up() }
 }
 
 fn open(now: Now) -> std::result::Result<(), Stop> {

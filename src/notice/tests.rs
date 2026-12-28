@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use super::texts::{MADE_UP, REAL};
 use super::*;
-use crate::interview::account::Secret;
+use crate::interview::account::{Account, Secret, Store};
 use crate::interview::budget::Book;
 use crate::interview::cards::Card;
 use crate::interview::claude::{Call, Client, Out, Trouble as InACall};
@@ -18,7 +18,7 @@ use crate::interview::coach::Setup;
 use crate::interview::fake::{Fake, Plan};
 use crate::interview::import::State;
 use crate::interview::once::Running;
-use crate::interview::service::{self, Backend, Kind, Trouble};
+use crate::interview::service::{self, Backend, Kind, Service, Trouble};
 use crate::interview::{Lang, Line, Who, practice, review, vet};
 
 const UNAGREED: Trouble = Trouble::Notice(Stop::Unagreed);
@@ -95,6 +95,16 @@ fn what_nothing_goes_for_is_said_in_both_languages() {
     let head = include_str!("../notice.rs").split("#![allow").next().unwrap();
     let block = head.split("//! ```text\n").nth(1).unwrap().split("//! ```").next().unwrap();
     let lines: Vec<&str> = block.lines().map(|l| l.trim_start_matches("//!").trim()).collect();
+    assert_eq!(lines.len(), 10);
+    for words in lines.chunks(2) {
+        assert_eq!(crate::i18n::translate(true, words[0]), words[1]);
+    }
+    assert_eq!((Trouble::Unmarked.text(), LEFT_BEHIND), (lines[6], lines[8]));
+    // While there is no button, it says when there will be one. The rest is as it was.
+    assert_eq!(while_it_runs(Stop::Unagreed.text()), lines[4]);
+    for other in [Stop::Unfinished.text(), Trouble::NoneLeft.text(), "HTTP 500", ""] {
+        assert_eq!(while_it_runs(other), other);
+    }
     for (stop, words) in [Stop::Unagreed, Stop::Unfinished].into_iter().zip(lines.chunks(2)) {
         assert_eq!((stop.text(), crate::i18n::translate(true, stop.text())), (words[0], words[1]));
         // Those from the service say all there is to say, and none is worth another try.
@@ -111,11 +121,11 @@ fn nothing_counts_but_both() {
     let n = f.opens(MADE_UP);
     assert_eq!((n.now(), n.at_the_door(), n.agreement()), (Now::Ask { again: false }, Now::Ask { again: false }, None));
     for ticked in [[false, false], [true, false], [false, true]] {
-        assert!(n.agree(ticked).is_err(), "{ticked:?}");
+        assert!(n.agree(ticked, false).is_err(), "{ticked:?}");
         assert!(n.now() == Now::Ask { again: false } && !f.file().exists(), "{ticked:?}");
     }
     let before = clock();
-    n.agree([true, true]).unwrap();
+    n.agree([true, true], false).unwrap();
     assert_eq!((n.now(), n.at_the_door()), (Now::Agreed, Now::Agreed));
     let kept = n.agreement().unwrap();
     assert_eq!((&kept.privacy, &kept.terms, kept.used), (&MADE_UP.privacy.version(), &MADE_UP.terms.version(), false));
@@ -132,7 +142,7 @@ fn nothing_counts_but_both() {
 #[test]
 fn a_new_version_of_either_asks_again() {
     let f = Folder::new();
-    f.opens(MADE_UP).agree([true, true]).unwrap();
+    f.opens(MADE_UP).agree([true, true], false).unwrap();
     let privacy = Texts { privacy: Text { en: "Another made-up notice.", ..MADE_UP.privacy }, ..MADE_UP };
     // The one in the place of the other isn't what they agreed to either.
     let swapped = Texts { privacy: MADE_UP.terms, terms: MADE_UP.privacy };
@@ -141,14 +151,14 @@ fn a_new_version_of_either_asks_again() {
         assert_eq!((n.now(), n.at_the_door(), n.agreement()), (Now::Ask { again: true }, Now::Ask { again: true }, None));
     }
     assert_eq!(f.opens(MADE_UP).now(), Now::Agreed, "looking changes nothing");
-    f.opens(NEWER).agree([true, true]).unwrap();
+    f.opens(NEWER).agree([true, true], false).unwrap();
     assert_eq!((f.opens(NEWER).now(), f.opens(MADE_UP).now()), (Now::Agreed, Now::Ask { again: true }));
 }
 
 #[test]
 fn a_damaged_file_asks_again_and_can_be_replaced() {
     let f = Folder::new();
-    f.opens(MADE_UP).agree([true, true]).unwrap();
+    f.opens(MADE_UP).agree([true, true], false).unwrap();
     let good = std::fs::read(f.file()).unwrap();
     let v: Value = serde_json::from_slice(&good).unwrap();
     let mut bad = vec![vec![], b"{".to_vec(), good[..good.len() / 2].to_vec(), vec![0; good.len()], b"null".to_vec(), b"true".to_vec(), b"[]".to_vec(), b"{}".to_vec(), vec![0xff, 0xfe, 0x00]];
@@ -167,7 +177,7 @@ fn a_damaged_file_asks_again_and_can_be_replaced() {
         let (n, what) = (f.opens(MADE_UP), String::from_utf8_lossy(&b).into_owned());
         assert!(matches!(n.now(), Now::Ask { .. }) && matches!(n.at_the_door(), Now::Ask { .. }) && n.agreement().is_none(), "{what}");
         assert_eq!(std::fs::read(f.file()).unwrap(), b, "not touched before they agree");
-        n.agree([true, true]).unwrap();
+        n.agree([true, true], false).unwrap();
         assert_eq!((n.now(), f.opens(MADE_UP).now()), (Now::Agreed, Now::Agreed), "{what}");
     }
 }
@@ -179,7 +189,7 @@ fn what_cant_be_kept_isnt_agreed_to() {
     std::fs::write(f.0.join("no-folder"), "x").unwrap();
     let n = Notice::new(&f.0.join("no-folder/agreement.json"), MADE_UP);
     for _ in 0..2 {
-        assert!(n.agree([true, true]).is_err());
+        assert!(n.agree([true, true], false).is_err());
         assert_eq!((n.now(), n.at_the_door(), n.agreement()), (Now::Ask { again: false }, Now::Ask { again: false }, None));
     }
 }
@@ -188,14 +198,14 @@ fn what_cant_be_kept_isnt_agreed_to() {
 fn what_was_agreed_to_counts_until_the_app_quits() {
     for how in ["gone", "damaged", "another"] {
         let f = Folder::new();
-        f.opens(MADE_UP).agree([true, true]).unwrap();
+        f.opens(MADE_UP).agree([true, true], false).unwrap();
         let n = f.opens(MADE_UP);
         assert_eq!(n.now(), Now::Agreed);
         match how {
             "gone" => std::fs::remove_file(f.file()).unwrap(),
             "damaged" => std::fs::write(f.file(), "{").unwrap(),
             // An App with newer texts, beside this one.
-            _ => f.opens(NEWER).agree([true, true]).unwrap(),
+            _ => f.opens(NEWER).agree([true, true], false).unwrap(),
         }
         assert_eq!(n.now(), Now::Agreed, "{how}: an interview may be running");
         assert!(matches!(f.opens(MADE_UP).now(), Now::Ask { .. }), "{how}: and then it asks");
@@ -209,7 +219,7 @@ fn unfinished_texts_ask_nobody_and_take_no_agreement() {
         let f = Folder::new();
         let n = f.opens(texts);
         assert_eq!((n.now(), n.at_the_door()), (Now::Unfinished, Now::Unfinished));
-        assert!(n.agree([true, true]).is_err() && !f.file().exists());
+        assert!(n.agree([true, true], false).is_err() && !f.file().exists());
         // Not even if a file says that they did.
         let forged = Agreement { privacy: texts.privacy.version(), terms: texts.terms.version(), at: clock(), used: false };
         std::fs::write(f.file(), serde_json::to_vec(&forged).unwrap()).unwrap();
@@ -222,19 +232,108 @@ fn unfinished_texts_ask_nobody_and_take_no_agreement() {
 fn one_agreement_is_good_for_one_sign_in() {
     let f = Folder::new();
     let n = f.opens(MADE_UP);
-    n.agree([true, true]).unwrap();
-    n.use_up();
+    n.agree([true, true], false).unwrap();
+    n.use_up().unwrap();
     let again = f.opens(MADE_UP);
     for n in [&n, &again] {
-        assert_eq!((n.now(), n.at_the_door()), (Now::Agreed, Now::Ask { again: true }), "who is signed in goes on");
+        assert_eq!((n.now(), n.at_the_door()), (Now::Agreed, Now::Ask { again: false }), "who is signed in goes on, and no text has changed");
         assert!(n.agreement().unwrap().used);
     }
-    again.agree([true, true]).unwrap();
+    again.agree([true, true], false).unwrap();
     assert_eq!((again.at_the_door(), again.agreement().unwrap().used, f.opens(MADE_UP).at_the_door()), (Now::Agreed, false, Now::Agreed));
     // With nothing agreed to there is nothing to use up.
     let f = Folder::new();
-    f.opens(MADE_UP).use_up();
+    f.opens(MADE_UP).use_up().unwrap();
     assert!(!f.file().exists() && f.opens(MADE_UP).now() == Now::Ask { again: false });
+}
+
+#[test]
+fn agreeing_while_signed_in_is_used_at_once() {
+    let f = Folder::new();
+    let n = f.opens(MADE_UP);
+    assert!(n.agree([true, false], true).is_err() && !f.file().exists());
+    n.agree([true, true], true).unwrap();
+    for n in [&n, &f.opens(MADE_UP)] {
+        assert_eq!((n.now(), n.at_the_door()), (Now::Agreed, Now::Ask { again: false }));
+        assert!(n.agreement().unwrap().used);
+    }
+    let there: Value = serde_json::from_slice(&std::fs::read(f.file()).unwrap()).unwrap();
+    assert_eq!(there["used"], json!(true));
+    // Only other texts are other texts, used or not.
+    assert_eq!(f.opens(NEWER).at_the_door(), Now::Ask { again: true });
+    n.agree([true, true], false).unwrap();
+    assert_eq!(f.opens(NEWER).at_the_door(), Now::Ask { again: true });
+}
+
+#[test]
+fn it_says_so_if_an_unused_one_is_still_there() {
+    let f = Folder::new();
+    let n = f.opens(MADE_UP);
+    n.agree([true, true], false).unwrap();
+    in_the_way(&f.file());
+    for _ in 0..2 {
+        assert!(n.use_up().is_err() && n.left_behind());
+        assert!(matches!(n.at_the_door(), Now::Ask { .. }), "and this process doesn't use it again");
+    }
+    // It tries again, though it is used here.
+    std::fs::remove_dir_all(f.file()).unwrap();
+    assert!(n.use_up().is_ok() && !n.left_behind());
+    assert_ne!(f.opens(MADE_UP).at_the_door(), Now::Agreed);
+    // Or somebody agrees.
+    n.agree([true, true], false).unwrap();
+    in_the_way(&f.file());
+    assert!(n.use_up().is_err() && n.left_behind());
+    std::fs::remove_dir_all(f.file()).unwrap();
+    n.agree([true, true], false).unwrap();
+    assert!(!n.left_behind() && n.at_the_door() == Now::Agreed);
+}
+
+/// They were asked, and what is kept is used from then on: signing out has nothing to write.
+#[test]
+fn who_signs_out_has_used_theirs_already() {
+    for newer in [false, true] {
+        let a = for_tests::alone();
+        let f = Fake::new();
+        a.agree();
+        let b = f.ready();
+        if newer {
+            a.opens_with(NEWER);
+            a.agree_signed_in();
+        }
+        let kept = std::fs::read(file()).unwrap();
+        assert!(real().agreement().unwrap().used, "newer: {newer}");
+        // Whatever is wrong with the disk by now: nothing is written.
+        std::fs::remove_file(file()).unwrap();
+        b.sign_out().unwrap();
+        assert!(!file().exists() && !real().left_behind());
+        std::fs::write(file(), kept).unwrap();
+        a.opens_with(if newer { NEWER } else { MADE_UP });
+        assert_eq!((now(), may_sign_in()), (Now::Agreed, Err(Stop::Unagreed)));
+    }
+}
+
+/// One that isn't used came some other way, and stays there.
+#[test]
+fn both_ways_out_go_on_and_it_is_said_what_stays() {
+    for delete in [false, true] {
+        let a = for_tests::alone();
+        let f = Fake::new();
+        a.agree();
+        let b = f.ready();
+        let me = b.me().unwrap();
+        a.agree();
+        in_the_way(&file());
+        let r = if delete { b.delete(&me, "me@example.com") } else { b.sign_out() };
+        let said = real().left_behind();
+        std::fs::remove_dir_all(file()).unwrap();
+        assert_eq!((r, said, f.kept(), may_sign_in()), (Ok(()), true, None, Err(Stop::Unagreed)));
+    }
+}
+
+/// Now the file can be neither written nor removed.
+fn in_the_way(file: &Path) {
+    std::fs::remove_file(file).unwrap();
+    std::fs::create_dir_all(file.join("something")).unwrap();
 }
 
 // ---- The gate
@@ -303,7 +402,7 @@ fn the_gate_is_shut_until_they_agree_and_nobody_leaves_by_accident() {
         assert_eq!(may_go(m, &p), Ok(()), "{m} {p}");
     }
     assert_eq!(may_sign_in(), Ok(()));
-    real().use_up();
+    real().use_up().unwrap();
     assert_eq!((may_go("POST", "/v1/auth/token"), may_sign_in()), (Ok(()), Err(Stop::Unagreed)));
     a.opens_with(NEWER);
     assert_eq!(may_go("GET", "/v1/me"), Err(Stop::Unagreed));
@@ -507,6 +606,118 @@ fn no_browser_opens_before_that_and_each_sign_in_needs_its_own() {
     assert_eq!(sign_in(true), Ok(()));
 }
 
+/// A new version, agreed to by who is signed in. Then the service signs them out.
+#[test]
+fn whoever_comes_after_somebody_who_was_signed_out_is_asked() {
+    let a = for_tests::alone();
+    let f = Fake::new();
+    a.agree();
+    let b = f.ready();
+    a.opens_with(NEWER);
+    a.agree_signed_in();
+    assert!(b.me().is_ok(), "they go on");
+    f.always("me", Plan::Say(401, "signed_out", None));
+    f.always("refresh", Plan::Say(401, "signed_out", None));
+    assert_eq!(b.me(), Err(Trouble::SignedOut));
+    assert!(!b.account().signed_in());
+    for opened_again in [false, true] {
+        if opened_again {
+            a.opens_with(NEWER);
+        }
+        let n = f.all().len();
+        assert_eq!(at_the_browser(&f, f.store(), &AtomicBool::new(false)), (Err(UNAGREED), 0), "it may be somebody else");
+        assert_eq!(f.all().len(), n);
+    }
+}
+
+/// Signs in, and how often the browser opened.
+fn at_the_browser(f: &Fake, store: Arc<dyn Store>, stop: &AtomicBool) -> (Result<(), Trouble>, usize) {
+    let opened = AtomicUsize::new(0);
+    let r = Account::new(Service::at(&f.url).unwrap(), store, f.now()).sign_in(&|url| {
+        opened.fetch_add(1, SeqCst);
+        f.browse(url)
+    }, SOON, stop);
+    (r, opened.load(SeqCst))
+}
+
+/// A store that looks, when the credentials come, at what an App that opened now would
+/// find: it is what is there after a crash.
+struct Crash {
+    takes: bool,
+    then: Mutex<Vec<(bool, Now)>>,
+}
+
+impl Store for Crash {
+    fn exists(&self) -> bool {
+        false
+    }
+    fn read(&self) -> Result<Option<String>> {
+        Ok(None)
+    }
+    fn save(&self, _: &str) -> Result<()> {
+        let n = Notice::new(&file(), MADE_UP);
+        self.then.lock().unwrap().push((n.agreement().is_some_and(|a| a.used), n.at_the_door()));
+        anyhow::ensure!(self.takes, "locked");
+        Ok(())
+    }
+    fn remove(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn it_is_used_on_disk_before_the_credentials_are_kept() {
+    let a = for_tests::alone();
+    let f = Fake::new();
+    for takes in [true, false] {
+        a.agree();
+        let store = Arc::new(Crash { takes, then: Mutex::default() });
+        let (r, _) = at_the_browser(&f, store.clone(), &AtomicBool::new(false));
+        assert_eq!(r, if takes { Ok(()) } else { Err(Trouble::Keychain) });
+        assert_eq!(*store.then.lock().unwrap(), [(true, Now::Ask { again: false })]);
+        assert_eq!(may_sign_in(), Err(Stop::Unagreed), "there were credentials");
+    }
+    // A 200 may have been credentials.
+    a.agree();
+    f.plan("token", &[Plan::Say(200, "nonsense", None)]);
+    assert_eq!(at_the_browser(&f, f.store(), &AtomicBool::new(false)).0, Err(Trouble::Other));
+    assert!(real().agreement().unwrap().used && f.kept().is_none());
+}
+
+#[test]
+fn if_it_cant_be_marked_nobody_is_signed_in() {
+    let a = for_tests::alone();
+    let f = Fake::new();
+    a.agree();
+    in_the_way(&file());
+    let r = at_the_browser(&f, f.store(), &AtomicBool::new(false)).0;
+    // The tests' folder is for others too.
+    std::fs::remove_dir_all(file()).unwrap();
+    assert_eq!((r, f.kept(), f.asked("token").len()), (Err(Trouble::Unmarked), None, 1));
+}
+
+#[test]
+fn a_sign_in_without_credentials_doesnt_use_it() {
+    let a = for_tests::alone();
+    let f = Fake::new();
+    a.agree();
+    let busy = || Plan::Say(503, "unavailable", None);
+    for (plans, stopped, says) in [
+        (vec![Plan::Say(400, "bad_request", None)], false, Trouble::Refused),
+        (vec![busy(), busy(), busy()], false, Trouble::Unavailable),
+        (vec![], true, Trouble::Cancelled),
+    ] {
+        f.plan("token", &plans);
+        assert_eq!(at_the_browser(&f, f.store(), &AtomicBool::new(stopped)).0, Err(says));
+        assert!(!Notice::new(&file(), MADE_UP).agreement().unwrap().used && !real().agreement().unwrap().used);
+    }
+    f.always("token", Plan::Drop);
+    assert_eq!(at_the_browser(&f, f.store(), &AtomicBool::new(false)).0, Err(Trouble::NoConnection));
+    assert!(!real().agreement().unwrap().used && f.kept().is_none());
+    f.always("token", Plan::Pass);
+    assert_eq!(at_the_browser(&f, f.store(), &AtomicBool::new(false)).0, Ok(()));
+}
+
 #[test]
 fn signing_out_always_tells_the_service() {
     for old in [false, true] {
@@ -618,9 +829,9 @@ fn function<'a>(code: &'a str, begins: &str) -> &'a str {
 
 /// Names that something has to use to get off this Mac, or to have another program or macOS
 /// do it.
-const DOORS: [&str; 43] = [
+const DOORS: [&str; 46] = [
     "NSURLSession", "URLSession", "NSURLConnection", "dataTask", "uploadTask", "downloadTask", "webSocketTask", "streamTask", "CFHTTP", "CFStream", "CFSocket", "nw_", "NWConnection", "NWListener", "WKWebView", "WebView",
-    "URLWithString", "URL(string", "contentsOf", "ContentsOfURL", "openURL", "open_url", "hyperlink(", "Hyperlink", "NSSharingService", "CKContainer", "NSUbiquitous",
+    "URLWithString", "URL(string", "contentsOf", "ContentsOfURL", "openURL", "open_url", "hyperlink(", "hyperlink_to", "Hyperlink", "OpenUrl", "webbrowser", "NSSharingService", "CKContainer", "NSUbiquitous",
     "TcpStream", "TcpListener", "UdpSocket", "ToSocketAddrs", "libc::socket", "libc::connect", "getaddrinfo",
     "curl", "/usr/bin/open", "osascript", "/usr/bin/ssh", "wget",
     "SPUUpdater", "SPUStandardUpdaterController", "AssetInventory", "SFSpeechRecognizer",
@@ -669,7 +880,7 @@ fn nobody_sends_by_a_door_that_isnt_known() {
 #[test]
 fn other_programs_are_only_those_that_are_known() {
     // What isn't one of these may send. A name in a variable is looked at here.
-    const PROGRAMS: [&str; 10] = ["/usr/bin/tccutil", "/usr/bin/defaults", "/bin/sh", "/usr/bin/afplay", "/usr/bin/say", "/usr/bin/afconvert", "/usr/bin/curl", "/usr/bin/textutil", "exe", "program"];
+    const PROGRAMS: [&str; 10] = ["/usr/bin/tccutil", "/usr/bin/defaults", "/bin/sh", "/usr/bin/afplay", "/usr/bin/say", "/usr/bin/afconvert", "/usr/bin/curl", "/usr/bin/sandbox-exec", "exe", "program"];
     let (mut seen, mut new) = (0, vec![]);
     // `build.rs` runs on the Mac that builds.
     for (name, code) in source().into_iter().filter(|f| f.0 != "build.rs") {
@@ -687,8 +898,22 @@ fn other_programs_are_only_those_that_are_known() {
     let import = code(&std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/interview/import.rs")).unwrap());
     for (i, _) in import.match_indices("-convert") {
         let call = &import[import[..i].rfind(['[', ';']).unwrap()..i + import[i..].find(']').unwrap()];
-        assert!(call.contains("\"-noload\""), "textutil would fetch what a file names: {call}");
+        assert!(call.contains("\"-noload\"") && call.contains("\"-format\""), "textutil would fetch what a file names, or guess what it is: {call}");
     }
+    // And it is only ever run without a network.
+    let run = import.matches("\"/usr/bin/textutil\"").count();
+    assert!(run > 0 && run == import.matches("without_network(\"/usr/bin/textutil\")").count(), "textutil runs outside of `without_network`");
+}
+
+/// The window knows whether somebody is signed in, and says so.
+#[test]
+fn the_window_says_whether_somebody_is_signed_in() {
+    let all = source();
+    let window = &all.iter().find(|f| f.0 == "src/app/interview.rs").unwrap().1;
+    let calls: Vec<&str> = window.split("real.agree(").skip(1).map(|c| c.split(['\n', ';']).next().unwrap()).collect();
+    assert_eq!(calls.len(), 1, "one place agrees");
+    assert!(!calls[0].contains("false") && !calls[0].contains("true"), "{}", calls[0]);
+    assert!(function(window, "fn noticed(").contains("signed_in()"));
 }
 
 #[test]
@@ -706,6 +931,8 @@ fn the_gate_is_right_before_each_door() {
     before(function(of("src/interview/account.rs"), "pub fn sign_in("), "notice::may_sign_in(", "TcpListener::bind");
     let import = of("src/interview/import.rs");
     before(function(import, "pub fn read_url("), "notice::may_go(", "Command::new(\"/usr/bin/curl\")");
+    let curls: usize = all.iter().map(|f| f.1.matches("/usr/bin/curl").count()).sum();
+    assert_eq!((curls, import.matches("/usr/bin/curl").count()), (1, 1), "one place runs it");
     // In the loop: a detour goes elsewhere.
     before(function(import, "pub fn read_url(").split("for _ in").nth(1).unwrap(), "notice::may_go(", "curl");
     // Whoever is on their way out, and nobody else.
@@ -749,6 +976,41 @@ fn nothing_opens_the_gate_in_a_released_build() {
     // Sparkle tells nobody about this Mac.
     let plist = read("support/Info.plist");
     assert!(plist.split("<key>SUEnableSystemProfiling</key>").nth(1).unwrap().trim_start().starts_with("<false/>"));
+}
+
+/// Only for a release, which stops here: `cargo test --release the_real_texts_are_finished -- --ignored`
+#[test]
+#[ignore = "only before a release"]
+fn the_real_texts_are_finished() {
+    for (what, text) in [("privacy notice", REAL.privacy), ("terms", REAL.terms)] {
+        assert!(text.finished(), "No release: the {what} in src/notice/texts.rs still has 【待填】 or is empty. With it nobody could use the cloud any more. Put in the final text first.");
+    }
+}
+
+/// What the workflow does with these two can only be read here.
+#[test]
+fn a_release_stops_before_anything_is_published() {
+    let read = |p: &str| std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(p)).unwrap();
+    let (flow, own) = (read(".github/workflows/release.yml"), read("src/notice/tests.rs"));
+    let steps: Vec<&str> = flow.split("\n      - ").collect();
+    let step = |what: &str| steps.iter().position(|s| s.lines().any(|l| !l.trim_start().starts_with('#') && l.contains(what))).unwrap_or_else(|| panic!("no step has {what}"));
+    let mut last = 0;
+    for test in ["the_real_texts_are_finished", "a_released_app_has_no_made_up_texts"] {
+        // By its whole name, as another one would run nothing and be fine.
+        let run = format!("cargo test --release --locked notice::tests::{test} -- --ignored --exact");
+        let at = step(&run);
+        assert!(own.contains(&format!("]\nfn {test}() {{")), "{test} is there");
+        assert!(steps[at].lines().any(|l| l.trim().trim_start_matches("run: ") == run), "nothing around it: {}", steps[at]);
+        for not in ["if:", "continue-on-error", "shell:"] {
+            assert!(!steps[at].contains(not), "{test} always counts: {not}");
+        }
+        for later in ["cargo test --release --locked -- --test-threads=1", "secrets.", "scripts/build-app.sh", "gh release"] {
+            assert!(at < step(later), "{test} comes before {later}");
+        }
+        assert!(at > last || last == 0, "the quick one first");
+        last = at;
+    }
+    assert!(!flow.contains("continue-on-error") && flow.matches("\n    runs-on:").count() == 1, "one job, which stops");
 }
 
 /// By itself, as it builds the App once more, in a folder of its own:

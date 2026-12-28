@@ -12,12 +12,17 @@
 //!   `notice/texts.rs` and in the App's language, each with its own box right below. Neither box
 //!   is ticked, whatever was agreed to before. The rest scrolls; the two buttons are always
 //!   there. The text can be selected.
+//! - A tick is for what was on the screen. In the frame that the App's language is another one, both
+//!   are gone ([`page`] does that), and so they are when the window is closed (`State::closed`): Agree
+//!   never works for a text in a language that wasn't there.
 //! - Agree works once both are ticked. Not Now always does, and leads to the
 //!   window as it always was, with everything on this Mac. On top of each page there is
 //!   then [`strip`]: that nothing goes, and a button that brings the page back, with
 //!   empty boxes. After Not Now it doesn't come by itself again until the App is opened again.
 //! - Signing in brings the page if `notice::at_the_door` isn't `Agreed`, also when
-//!   everything else goes on; Not Now leads back.
+//!   everything else goes on; Not Now leads back. That the texts have changed is only
+//!   there if they have.
+//! - The window tells `Notice::agree` whether somebody is signed in (`Account::signed_in`).
 //! - With unfinished texts there are no texts, no boxes and nothing to agree to: only
 //!   that this version can't use the cloud, and the way on.
 //! - By keyboard: Tab goes to the boxes and the buttons in the order they are in, Space ticks and
@@ -32,6 +37,9 @@
 //! - The account's card (`account_view`): without agreeing, somebody who is signed in
 //!   gets `Stop::text` there, and both ways out. Delete Account asks whose account
 //!   it is only then (`Backend::who_leaves`), and goes on as ever. Sign In brings the page.
+//! - Above that card there is `notice::LEFT_BEHIND`, for as long as `Notice::left_behind`.
+//! - During an interview this page isn't there, nor right after it, until New Interview. What is said
+//!   there in place of suggestions goes through `notice::while_it_runs`.
 //! - A window of a self-test (`app::scripted`) doesn't show it unless it is asked to:
 //!   nothing goes from there either.
 //!
@@ -80,6 +88,9 @@ pub(super) struct Shown {
     pub ticked: [bool; 2],
     /// They agreed, and it couldn't be kept.
     pub unsaved: bool,
+    /// Whether it was in Chinese when it was last drawn.
+    #[allow(dead_code)] // Not built yet.
+    pub chinese: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -308,7 +319,7 @@ mod tests {
                 }
                 let never: Vec<_> = whole.iter().filter(|r| !read.contains(r) && !r.0.trim().is_empty()).collect();
                 assert!(never.is_empty(), "{how:?}: {never:?}");
-                assert_eq!(s, Shown::default(), "scrolling ticks nothing");
+                assert_eq!((s.ticked, s.unsaved), ([false, false], false), "scrolling ticks nothing");
                 // And back to where it began.
                 let mut seen = vec![];
                 for events in key(egui::Key::Home) {
@@ -334,7 +345,7 @@ mod tests {
     fn agreeing_takes_both_boxes_and_saying_no_takes_none() {
         for ticked in [[false, false], [true, false], [false, true], [true, true]] {
             for again in [false, true] {
-                let (mut s, now) = (Shown { ticked, unsaved: false }, Now::Ask { again });
+                let (mut s, now) = (Shown { ticked, unsaved: false, ..Shown::default() }, Now::Ask { again });
                 assert_eq!(click(&mut s, now, AGREE), (ticked == [true, true]).then_some(Click::Agree), "{ticked:?}");
                 assert_eq!(click(&mut s, now, NOT_NOW), Some(Click::NotNow));
                 assert_eq!(s.ticked, ticked);
@@ -358,14 +369,36 @@ mod tests {
         let first = say(&mut Shown::default(), ASK);
         assert!(first.contains(words()[0].1) && first.contains(words()[1].1) && !first.contains(changed) && !first.contains(unsaved), "{first}");
         assert!(say(&mut Shown::default(), Now::Ask { again: true }).contains(changed), "at once, in the smallest window");
-        assert!(say(&mut Shown { ticked: [true, true], unsaved: true }, ASK).contains(unsaved));
+        assert!(say(&mut Shown { ticked: [true, true], unsaved: true, ..Shown::default() }, ASK).contains(unsaved));
+    }
+
+    #[test]
+    fn a_tick_is_only_for_the_language_it_was_made_in() {
+        let mut s = Shown::default();
+        for label in BOXES {
+            assert_eq!(click(&mut s, ASK, label), None);
+        }
+        let mut same = Window::new(SMALL.0, SMALL.1);
+        same.settled(|ui| _ = draw(ui, &mut s, ASK));
+        assert_eq!(s.ticked, [true, true], "drawn again they stay");
+        // Return and a click in the very first frame agree to nothing.
+        let mut other = Window::english(360.0, 9000.0);
+        let mut first = s.clone();
+        other.frame(vec![], |ui| assert_eq!(draw(ui, &mut first, ASK), None));
+        assert_eq!(first.ticked, [false, false], "at once");
+        let seen = other.settled(|ui| _ = draw(ui, &mut s, ASK));
+        let at = seen.iter().find(|(_, g, _)| g.text() == "Agree").unwrap().0.center();
+        other.click(at, |ui| assert_eq!(draw(ui, &mut s, ASK), None));
+        // And they don't come back with the language.
+        Window::new(SMALL.0, SMALL.1).settled(|ui| _ = draw(ui, &mut s, ASK));
+        assert_eq!(s.ticked, [false, false]);
     }
 
     #[test]
     fn unfinished_texts_are_neither_shown_nor_agreed_to() {
         for zh in [true, false] {
             let mut w = if zh { Window::new(SMALL.0, SMALL.1) } else { Window::english(SMALL.0, SMALL.1) };
-            let mut s = Shown { ticked: [true, true], unsaved: false };
+            let mut s = Shown { ticked: [true, true], unsaved: false, ..Shown::default() };
             let seen = w.settled(|ui| _ = draw(ui, &mut s, Now::Unfinished));
             let (text, of) = (all(&seen), |i: usize| if zh { words()[i].1 } else { words()[i].0 });
             assert!(text.contains(of(10)) && text.contains(of(11)), "{text}");
@@ -377,7 +410,7 @@ mod tests {
     #[test]
     fn it_can_be_read_in_the_light_and_in_the_dark() {
         for dark in [false, true] {
-            for (now, s) in [(ASK, Shown::default()), (Now::Ask { again: true }, Shown { ticked: [true, true], unsaved: true }), (Now::Unfinished, Shown::default())] {
+            for (now, s) in [(ASK, Shown::default()), (Now::Ask { again: true }, Shown { ticked: [true, true], unsaved: true, ..Shown::default() }), (Now::Unfinished, Shown::default())] {
                 let mut s = s;
                 let all = Window::new(360.0, 9000.0).in_theme(dark).contrasts(|ui| _ = draw(ui, &mut s, now));
                 assert!(all.len() >= 2, "{all:?}");
@@ -413,7 +446,7 @@ mod tests {
     fn a_screen_reader_gets_all_of_it() {
         use egui::accesskit::Role;
         for ticked in [[false, false], [true, false], [true, true]] {
-            let all = told(&mut Shown { ticked, unsaved: false }, ASK);
+            let all = told(&mut Shown { ticked, unsaved: false, ..Shown::default() }, ASK);
             for (label, on) in BOXES.iter().zip(ticked) {
                 let boxes: Vec<_> = all.iter().filter(|n| n.0 == Role::CheckBox && n.1 == *label).collect();
                 assert_eq!(boxes.len(), 1, "{all:?}");
@@ -447,7 +480,7 @@ mod tests {
             };
             let first = |from: Shown, press, is: &dyn Fn(&([bool; 2], Option<Click>, HashSet<(String, usize)>)) -> bool| (1..9).find(|n| is(&go(from.clone(), *n, press)));
             let none = Shown::default();
-            let both = Shown { ticked: [true, true], unsaved: false };
+            let both = Shown { ticked: [true, true], unsaved: false, ..Shown::default() };
             // What Tab got to can be seen.
             let one = first(none.clone(), egui::Key::Space, &|r| r.0 == [true, false] && r.2.contains(&(BOXES[0].into(), 0))).expect("the first box");
             let two = first(none.clone(), egui::Key::Space, &|r| r.0 == [false, true] && r.2.contains(&(BOXES[1].into(), 0))).expect("the second box");
@@ -457,7 +490,7 @@ mod tests {
             first(none.clone(), press, &|r| r.1 == Some(Click::NotNow)).expect("saying no");
             assert!((0..9).all(|n| go(none.clone(), n, press).1 != Some(Click::Agree)), "nothing agrees without the boxes");
             // And no key by itself.
-            let (ticked, clicked, _) = go(Shown { ticked: [true, true], unsaved: false }, 0, press);
+            let (ticked, clicked, _) = go(Shown { ticked: [true, true], unsaved: false, ..Shown::default() }, 0, press);
             assert_eq!((ticked, clicked), ([true, true], None));
         }
     }
@@ -485,10 +518,11 @@ mod tests {
 
     // ---- In the window
 
-    use crate::interview::fake::Fake;
+    use crate::interview::fake::{Fake, Plan};
     use crate::notice::for_tests::{Alone, alone};
     use crate::notice::{self, Agreement};
 
+    type Suggested = crate::interview::coach::Shown;
     const START: &str = "開始聆聽";
     const NEWER: Texts = Texts { terms: Text { zh: "另一份假條款。", ..MADE_UP.terms }, ..MADE_UP };
 
@@ -550,6 +584,51 @@ mod tests {
     }
 
     #[test]
+    fn no_tick_is_left_when_the_window_opens_again() {
+        let _a = alone();
+        let mut st = opens(None);
+        let mut w = Window::new(360.0, 9000.0);
+        for label in BOXES {
+            press(&mut w, &mut st, label);
+        }
+        st.closed();
+        st.refresh();
+        press(&mut w, &mut st, AGREE);
+        assert!(notice::real().agreement().is_none() && drawn(&mut w, &mut st).contains(words()[0].1));
+    }
+
+    #[test]
+    fn an_interview_says_when_they_can_agree() {
+        let says = |why: notice::Stop, free| {
+            let c = Suggested { ai: Ai::Stopped(why.text().into()), free, ..Default::default() };
+            all(&Window::new(360.0, 600.0).settled(|ui| body(ui, "ai", |ui| suggested(ui, &c, &[]))))
+        };
+        for free in [false, true] {
+            let (now, later) = (notice::Stop::Unagreed.text(), crate::notice::while_it_runs(notice::Stop::Unagreed.text()));
+            let text = says(notice::Stop::Unagreed, free);
+            assert!(now != later && text.contains(crate::i18n::translate(true, later)) && !text.contains(crate::i18n::translate(true, now)), "{text}");
+            assert!(says(notice::Stop::Unfinished, free).contains(crate::i18n::translate(true, notice::Stop::Unfinished.text())));
+        }
+    }
+
+    #[test]
+    fn what_stays_behind_is_said_above_the_account() {
+        let a = alone();
+        let f = Fake::new();
+        a.agree();
+        let mut st = opens(Some(f.ready()));
+        let mut w = Window::new(360.0, 9000.0);
+        a.agree();
+        std::fs::remove_file(notice::file()).unwrap();
+        std::fs::create_dir_all(notice::file().join("in the way")).unwrap();
+        press(&mut w, &mut st, "登出");
+        let text = once(&mut w, &mut st, "登入");
+        let said = once(&mut w, &mut st, crate::i18n::translate(true, notice::LEFT_BEHIND));
+        std::fs::remove_dir_all(notice::file()).unwrap();
+        assert!(!text.is_empty() && said.contains("登入"));
+    }
+
+    #[test]
     fn saying_no_leaves_everything_that_is_on_this_mac() {
         for texts in [MADE_UP, REAL] {
             let a = alone();
@@ -592,6 +671,8 @@ mod tests {
     /// The window of somebody who is signed in and has said no to newer texts, and how
     /// often the service was asked before.
     fn said_no(a: &Alone, f: &Fake, w: &mut Window) -> (State, usize) {
+        // They signed in with the older ones, also if somebody has seen the newer by now.
+        a.opens_with(MADE_UP);
         a.agree();
         let b = f.ready();
         a.opens_with(NEWER);
@@ -627,6 +708,36 @@ mod tests {
         assert!(f.kept().is_none() && f.all().iter().skip(n).all(|a| ["me", "delete"].contains(&a.what)));
     }
 
+    /// A new version while they are signed in; then the service signs them out.
+    #[test]
+    fn what_somebody_agreed_to_while_signed_in_is_not_for_the_next() {
+        let a = alone();
+        let f = Arc::new(Fake::new());
+        a.agree();
+        let b = f.ready();
+        a.opens_with(NEWER);
+        let mut st = opens(Some(b));
+        let browser = f.clone();
+        st.account.open_with(move |url| _ = browser.browse(url));
+        let mut w = Window::new(360.0, 9000.0);
+        for label in [BOXES[0], BOXES[1], AGREE] {
+            press(&mut w, &mut st, label);
+        }
+        once(&mut w, &mut st, "還有 5 場");
+        assert!(notice::real().agreement().unwrap().used);
+        f.always("me", Plan::Say(401, "signed_out", None));
+        f.always("refresh", Plan::Say(401, "signed_out", None));
+        assert!(f.backend().me().is_err() && f.kept().is_none());
+        // The App opens again, and somebody presses Sign In.
+        a.opens_with(NEWER);
+        let mut st = opens(Some(f.backend()));
+        let n = f.asked("start").len();
+        once(&mut w, &mut st, "登入");
+        press(&mut w, &mut st, "登入");
+        let text = once(&mut w, &mut st, words()[0].1);
+        assert!(f.asked("start").len() == n && !text.contains(words()[2].1), "{text}");
+    }
+
     #[test]
     fn signing_in_asks_first_and_each_time() {
         let a = alone();
@@ -643,7 +754,7 @@ mod tests {
         let n = f.asked("start").len();
         press(&mut w, &mut st, "登入");
         let text = once(&mut w, &mut st, words()[0].1);
-        assert!(f.asked("start").len() == n && !text.contains(START), "{text}");
+        assert!(f.asked("start").len() == n && !text.contains(START) && !text.contains(words()[2].1), "{text}");
         for label in [BOXES[0], BOXES[1], AGREE] {
             press(&mut w, &mut st, label);
         }

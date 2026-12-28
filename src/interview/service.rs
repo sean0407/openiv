@@ -148,6 +148,7 @@
 //!   `NoConnection` for every error of the network, no answer in time and one that
 //!   breaks off; `Other` for the rest; and `Late`, `Cancelled`, `Refused`, `Keychain`
 //!   (`account`), `Running` and `NotYours` (below); then `Locked`, `Unsure` and `Deleted`.
+//!   `Unmarked` and `Notice` are in `notice`.
 //! - For good, in an interview (`Stopped`): the first four and `Conflict`. The rest is
 //!   `Failed`: the next question is asked.
 //!
@@ -254,6 +255,8 @@ pub enum Trouble {
     /// Whether the account is deleted.
     Unsure,
     Deleted,
+    /// What they agreed to can't be marked as used, so nobody is signed in: see `notice`.
+    Unmarked,
     /// It never went, as they haven't agreed: see `notice`.
     Notice(Stop),
 }
@@ -286,6 +289,7 @@ impl Trouble {
             Trouble::Locked => "The sign-in can't be read from this Mac's keychain. Allow OpenWhy to use it, then try again.",
             Trouble::Unsure => "The account may already be deleted. Try again in a moment, or sign in again to see.",
             Trouble::Deleted => "The account is deleted.",
+            Trouble::Unmarked => "What you agreed to can't be updated on this Mac, so you aren't signed in. Check that the disk isn't full, and try again.",
             Trouble::Notice(why) => why.text(),
         }
     }
@@ -702,7 +706,7 @@ impl Backend {
     /// At once nobody is signed in on this Mac. Then it ends what is open, and tells
     /// the service.
     pub fn sign_out(&self) -> Result<(), Trouble> {
-        notice::use_up();
+        let _ = notice::use_up();
         notice::leaving(|| {
             let kept = self.account().leave();
             let had = kept.as_ref().ok().cloned().flatten();
@@ -784,7 +788,7 @@ impl Backend {
     /// The account is deleted: nothing of it is left here.
     fn clear(&self) {
         self.it.unsure.store(false, SeqCst);
-        notice::use_up();
+        let _ = notice::use_up();
         self.account().forget();
         *self.it.prep.lock().unwrap() = None;
         let _disk = self.it.disk.lock().unwrap();

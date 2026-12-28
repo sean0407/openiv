@@ -241,7 +241,7 @@ impl Account {
                     let mut state = self.state();
                     // The code is used up: it goes in, whoever else is at it.
                     let turn = self.turn(TURN).unwrap_or(Turn(None));
-                    return self.keep(&mut state, kept, &turn).map(|_| notice::use_up());
+                    return self.keep(&mut state, kept, &turn).map(|_| _ = notice::use_up());
                 }
                 400 => return Err(Trouble::Refused),
                 503 if left > 0 => nap(Duration::from_millis(500), &|| stop.load(SeqCst))?,

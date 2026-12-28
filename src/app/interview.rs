@@ -1301,7 +1301,7 @@ fn noticed(ui: &mut Ui, st: &mut State) -> bool {
     let now = if now == Now::Agreed { Now::Ask { again: false } } else { now };
     let real = notice::real();
     match notice_view::page(ui, shown, now, &real.texts()) {
-        Some(notice_view::Click::Agree) => match real.agree(shown.ticked) {
+        Some(notice_view::Click::Agree) => match real.agree(shown.ticked, false) {
             Ok(()) => {
                 st.notice = None;
                 st.refresh();
