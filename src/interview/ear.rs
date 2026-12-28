@@ -30,9 +30,25 @@
 //!   microphone's was quicker. `Engine::open` doesn't tell which side asks, and
 //!   either may be the first. So with a microphone two are opened ahead, at the
 //!   same time, and the session begins once both are ready: then it doesn't
-//!   matter who gets which. If one of them fails, or says nothing for as long as
-//!   `load_timeout`, the other is theirs: it begins with `Mic::Off`, and
+//!   matter who gets which. If one of them fails for good, or says nothing for as
+//!   long as `load_timeout`, the other is theirs: it begins with `Mic::Off`, and
 //!   `mine.problem` says why. Without a microphone it is one, as before.
+//!   - Failed is also one that was ready and ended while the other was waited
+//!     for. None that has ended is ever handed out as ready: `Quick::open` looks
+//!     once more, and opens another instead.
+//!   - One that failed is tried once more as soon as the other is ready, as macOS
+//!     may refuse to fetch the same model twice at once. Each is tried again only
+//!     once. The second try has what is left of `load_timeout` since the other
+//!     got ready; each `Downloading` starts that again, as always.
+//!   - Saying nothing for `load_timeout`, counted from its last sign of life,
+//!     only matters once the other is ready or has failed. If that time is over
+//!     already when the other gets ready, it may have waited for the same model:
+//!     then it counts as failed, and is tried once more. If it runs out after
+//!     that, it isn't.
+//!   - With none ready and none left to wait for, it ends at once, and nobody is
+//!     tried again. The reason is one that an engine gave, if any did, and
+//!     "took too long" only without one. So it is for the microphone: that of
+//!     the second try, or else of the first.
 //!
 //! **Permission.** Today the first interview makes macOS ask for the screen, as
 //! listing the displays does. The shared part never asks. Then `run` looks at
