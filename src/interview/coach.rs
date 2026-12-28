@@ -165,11 +165,15 @@ const PAUSE: Duration = Duration::from_millis(1200);
 const PAUSE_ASKED: Duration = Duration::from_millis(400);
 /// Calls that may go out early in vain, in one interview: see `pace`.
 const IN_VAIN: usize = 10;
+/// Letters that a question may still get after that: more than three minutes.
+const MORE: u64 = 1000;
 /// After this long without a call, one without words keeps Anthropic's cache,
 /// which lasts for five minutes.
 const WARM: Duration = Duration::from_secs(240);
+/// And so many of them while nobody says anything.
+const ALONE: usize = 5;
 
-/// By their sound it is known better: they may only pause after the question
+/// By their sound, if it isn't only noise, it is known better: they may only pause after the question
 /// mark, and its words come soon after that (see `pace`).
 fn pause(text: &str, sound: bool) -> Duration {
     match text.trim_end().ends_with(['？', '?']) {
@@ -292,21 +296,59 @@ fn worst(model: Model, body: &Value, picture: Option<&Picture>) -> f64 {
     model.cost(Usage { cache_write: input as u64 + picture.map_or(0, Picture::tokens), output: output(body), ..Default::default() })
 }
 
+/// The most the longest question can cost.
+fn longest(model: Model, cards: &[Card], job: &str, picture: Option<&Picture>) -> f64 {
+    // No letter that a transcriber writes takes more bytes.
+    worst(model, &request(model, cards, job, &"字".repeat(RECENT), picture), picture)
+}
+
 /// The most tokens that may come back.
 fn output(body: &Value) -> u64 {
     body["max_tokens"].as_u64().unwrap_or(MAX_TOKENS)
 }
 
-/// "講一次你失敗的經驗" asks without a question word.
+/// "講一次你失敗的經驗" asks without a question word. "我講一個我們的案例"
+/// doesn't: they do that themselves.
 fn asks_for_one(text: &str) -> bool {
     let ways = ["說", "講", "聊", "談"].iter().flat_map(|v| ["次", "個", "件", "段"].map(|n| format!("{v}一{n}")));
     let what = ["你", "您", "經驗", "經歷", "例子", "案例", "故事"];
-    ways.into_iter().any(|w| text.split_once(&w).is_some_and(|(_, rest)| what.iter().any(|x| rest.contains(x))))
+    let asked = |before: &str| {
+        // Who does it, as far as the sentence says. "跟我講一次" is no "我講".
+        let clause: Vec<char> = before.chars().rev().take_while(|c| c.is_alphanumeric()).collect();
+        let who = clause.iter().position(|c| "你您我他她".contains(*c));
+        who.is_none_or(|n| "你您".contains(clause[n]) || (clause[n] == '我' && clause.get(n + 1).is_some_and(|c| "跟給對向和幫".contains(*c))))
+    };
+    ways.into_iter().any(|w| text.match_indices(&w).any(|(n, _)| asked(&text[..n]) && what.iter().any(|x| text[n + w.len()..].contains(x))))
+}
+
+/// The letters that asking takes, as they are written in Taiwan.
+fn traditional(text: &str) -> String {
+    let same = |c| match c {
+        '说' => '說',
+        '讲' => '講',
+        '谈' => '談',
+        '请' => '請',
+        '个' => '個',
+        '经' => '經',
+        '验' => '驗',
+        '历' => '歷',
+        '给' => '給',
+        '对' => '對',
+        '帮' => '幫',
+        c => c,
+    };
+    text.chars().map(same).collect()
+}
+
+/// Which question to ask once more if a picture fails that takes its place:
+/// the one under way, unless nobody knows of that yet; or else the new one.
+fn replaced(before: Option<usize>, under_way: bool, early: bool, retry: bool, asked: Option<usize>) -> Option<usize> {
+    before.filter(|_| (under_way && !early) || !retry).or(asked)
 }
 
 /// Whether `text` asks something of the person.
 fn asks(text: &str) -> bool {
-    let t = text.to_lowercase();
+    let t = traditional(&text.to_lowercase());
     let zh = [
         "？", "?", "嗎", "呢", "怎麼", "怎樣", "如何", "為什麼", "為何", "什麼", "哪", "誰", "多少", "幾", "是否", "有沒有", "能不能", "可不可以", "會不會", "是不是", "談談", "聊聊", "說說", "講講", "談一談", "介紹", "說明",
         "分享", "舉例", "舉個", "描述", "想了解", "想知道", "說一下", "講一下", "聊一下", "談一下", "請說", "請講", "舉一", "請你", "請您", "麻煩你",
@@ -1198,6 +1240,8 @@ struct Coach {
     warm: Option<Sent>,
     /// When the last call began, of either kind.
     called: Option<Instant>,
+    /// Calls without words since somebody said something.
+    alone: usize,
     /// What it may cost together with others.
     purse: Option<Arc<Purse>>,
     clock: Arc<dyn Clock>,
@@ -1230,7 +1274,10 @@ impl Coach {
         let model = Book::load(&self.book)?.model;
         let body = request(model, &self.cards, &self.job, heard, picture);
         let worst = worst(model, &body, picture);
-        if let Some(sent) = self.send(model, &body, worst, Some(worst))? {
+        // It may get longer until it is over.
+        let more = model.cost(Usage { cache_write: MORE * 3, ..Default::default() });
+        let after = longest(model, &self.cards, &self.job, picture).min(worst + more);
+        if let Some(sent) = self.send(model, &body, worst, Some(after))? {
             self.now = Some(Asking { sent, reading: Reading { screen: picture.is_some(), ..Reading::default() }, since, looked: picture.is_some_and(|p| !p.auto), fresh: true, early: Some(spoken), whole: false });
         }
         Ok(())
@@ -1278,9 +1325,19 @@ impl Coach {
         self.pay(&mut a.sent, whole.is_some())
     }
 
-    /// Write down what it cost, once.
-    fn pay(&self, sent: &mut Sent, whole: bool) -> Result<()> {
+    /// Write down what it cost, once. `whole`: it is over, and that is known.
+    fn pay(&self, sent: &mut Sent, mut whole: bool) -> Result<()> {
         let Some(reserved) = sent.reserved.take() else { return Ok(()) };
+        if !whole {
+            // What it used, or even that it is over, may have come just now.
+            for o in sent.call.poll() {
+                match o {
+                    Out::Text(_) => {}
+                    Out::Done(_) => whole = true,
+                    Out::Failed(_) => whole = !sent.call.reached,
+                }
+            }
+        }
         let dollars = match sent.call.usage {
             Some(u) if whole => sent.model.cost(u),
             // It may have written on for a while.
@@ -1317,16 +1374,16 @@ impl Coach {
             }
         }
         let now = self.clock.now();
-        if self.called.is_some_and(|t| now.saturating_duration_since(t) < WARM) {
+        if self.alone >= ALONE || self.called.is_some_and(|t| now.saturating_duration_since(t) < WARM) {
             return Ok(());
         }
         self.end_warm(false)?;
         // Without room for it, too, the next time is later.
         self.called = Some(now);
+        self.alone += 1;
         let model = Book::load(&self.book)?.model;
         let body = warming(model, &self.cards, &self.job);
-        // The longest question.
-        let question = worst(model, &request(model, &self.cards, &self.job, &"字".repeat(RECENT), None), None);
+        let question = longest(model, &self.cards, &self.job, None);
         self.warm = self.send(model, &body, worst(model, &body, None), Some(question))?;
         Ok(())
     }
@@ -1471,9 +1528,11 @@ fn follow(clock: Arc<dyn Clock>, setup: Setup, cards: Vec<Card>, job: String, lo
         (l.coach.ai, l.coach.month, l.coach.warn) = (Ai::Ready, book.spent(), book.spent() >= book.warn);
     }
     wake();
-    let mut coach = Coach { client: Client::new(&setup.url, key.trim().into(), Duration::from_secs(30))?, book: setup.book, cards, job, log: log.clone(), wake: wake.clone(), now: None, warm: None, called: None, purse, clock: clock.clone() };
+    let mut coach = Coach { client: Client::new(&setup.url, key.trim().into(), Duration::from_secs(30))?, book: setup.book, cards, job, log: log.clone(), wake: wake.clone(), now: None, warm: None, called: None, alone: 0, purse, clock: clock.clone() };
     let ago = |t: Instant| clock.now().saturating_duration_since(t);
     let (mut last, mut changed) = (String::new(), clock.now());
+    // What both had said, and when it was loud.
+    let mut before_that = (String::new(), None);
     // Letters that were asked about, and when.
     let (mut asked, mut asked_at, mut follow_ups) = (0, None::<Instant>, 0);
     let mut wait_until = clock.now();
@@ -1487,13 +1546,17 @@ fn follow(clock: Arc<dyn Clock>, setup: Setup, cards: Vec<Card>, job: String, lo
         if stop.load(Ordering::SeqCst) {
             break Ok(());
         }
-        let (text, talk, loud, covered) = {
+        let (text, talk, loud, steady, covered) = {
             let l = log.lock().unwrap();
             if matches!(l.phase, Phase::Stopping | Phase::Ended(_)) {
                 break Ok(());
             }
-            (l.text(), l.talk(), l.loud, l.covered())
+            (l.text(), l.talk(), l.loud, l.steady, l.covered())
         };
+        if talk != before_that.0 || (loud != before_that.1 && !steady) {
+            coach.alone = 0;
+        }
+        before_that = (talk.clone(), loud);
         if letters(&text) != letters(&last) {
             changed = clock.now();
         }
@@ -1501,7 +1564,7 @@ fn follow(clock: Arc<dyn Clock>, setup: Setup, cards: Vec<Card>, job: String, lo
         asked = asked.min(letters(&last));
         // Without the question mark of what was asked about.
         let new = after(&last, asked).trim_start_matches(|c: char| !c.is_alphanumeric());
-        let pause = pause(&last, loud.is_some());
+        let pause = pause(&last, loud.is_some() && !steady);
         let more = follow_ups < FOLLOW_UPS && asked_at.is_some_and(|t| ago(t) < SAME);
         // A question mark that comes later isn't another question.
         let question = letters(new) >= 4 && asks(new);
@@ -1526,7 +1589,7 @@ fn follow(clock: Arc<dyn Clock>, setup: Setup, cards: Vec<Card>, job: String, lo
         if let Some(p) = picture {
             retry = !seen.as_ref().is_some_and(|s| Arc::ptr_eq(&s.0, &p));
             // A question that this one takes the place of.
-            before = before.filter(|_| coach.now.is_some() || !retry).or(question.then_some(asked));
+            before = replaced(before, coach.now.is_some(), coach.early().is_some(), retry, question.then_some(asked));
             again = false;
             // It takes the place of one that was asked early, too.
             in_vain += coach.early().is_some() as usize;
@@ -2213,9 +2276,24 @@ pub(crate) mod tests {
 
     #[test]
     fn one_time_is_only_a_question_if_it_is_asked_for() {
+        for q in ["講一次你失敗的經驗", "说一个你解决冲突的例子", "请讲一次你的经验", "我覺得不錯，講一個你的例子", "我想請你講一次失敗的經驗", "跟我說一個你帶人的例子", "再講一個例子"] {
+            assert!(asks(q), "{q}");
+        }
+        for t in ["我再說一次你剛才的意思", "我講一個我們的案例", "我們先說一個客戶的故事", "他說一個案例", "我说一个我们的案例"] {
+            assert!(!asks(t), "{t}");
+        }
         for t in ["他剛剛說一個月以後上線", "我們每天都會講一次電話", "聊一聊就好", "他說一不二"] {
             assert!(!asks(t), "{t}");
         }
+    }
+
+    #[test]
+    fn a_picture_takes_the_place_of_the_right_question() {
+        // The one before was answered: it isn't asked once more.
+        assert_eq!(replaced(Some(0), true, true, true, Some(20)), Some(20));
+        assert_eq!(replaced(Some(0), true, false, true, Some(20)), Some(0), "that one is under way");
+        assert_eq!(replaced(Some(0), false, false, true, None), None);
+        assert_eq!(replaced(Some(0), false, false, false, Some(20)), Some(0), "the same picture again");
     }
 
     #[test]

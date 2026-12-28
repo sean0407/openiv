@@ -248,6 +248,8 @@ pub struct Log {
     /// When the sound would have begun, by when it was last that loud; None:
     /// with the listening.
     began: Option<Instant>,
+    /// It is a noise that stays the same, and nobody's voice.
+    steady: bool,
     /// The language it listens in, and the one it should.
     pub lang: Lang,
     pub want: Lang,
@@ -262,6 +264,8 @@ pub struct Log {
     /// words were said, in seconds since the listening began.
     base: f64,
     said: Option<(f64, f64)>,
+    /// The words are another transcriber's, for another language.
+    foreign: bool,
     pub coach: coach::Shown,
     /// The text may go to an AI in the cloud.
     pub cloud: bool,
@@ -328,6 +332,7 @@ impl Log {
         }
         (self.ear, self.lang, self.base, self.said) = (ear, self.want, from, Some((from, now)));
         (self.next, self.fetching, self.lang_problem) = (Next::Waiting, false, None);
+        self.foreign = true;
         from
     }
 
@@ -366,10 +371,15 @@ impl Log {
 
     fn heard(&mut self, start: f64, end: f64) {
         self.said = Some((self.base + start, self.base + end));
+        self.foreign = false;
     }
 
-    /// Whether all the talk so far is in words.
+    /// Whether all the talk so far is in words, and in the language that is
+    /// wanted.
     fn covered(&self) -> bool {
+        if self.foreign || self.lang != self.want {
+            return false;
+        }
         let (Some(began), Some(said), Some(loud)) = (self.began.or(self.since), self.said, self.loud) else { return false };
         began + Duration::from_secs_f64(said.1.max(0.0)) >= loud
     }
@@ -1031,7 +1041,7 @@ fn feed(source: Source, mic: Option<Option<String>>, ear: &mut Ear, start: &dyn 
             None
         }
     };
-    let (mut recent, mut next) = (Recent::default(), None);
+    let (mut recent, mut next, mut level) = (Recent::default(), None, pace::Level::default());
     while !stop.load(Ordering::SeqCst) {
         // Its last words may say why.
         if matches!(log.lock().unwrap().phase, Phase::Ended(_)) {
@@ -1055,6 +1065,7 @@ fn feed(source: Source, mic: Option<Option<String>>, ear: &mut Ear, start: &dyn 
             Ok(Sound::Samples(s)) => {
                 recent.add(&s);
                 let peak = s.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+                log.lock().unwrap().steady = level.steady(&s);
                 if peak > pace::FAINT {
                     let mut log = log.lock().unwrap();
                     log.heard_sound = true;
@@ -1378,6 +1389,21 @@ mod tests {
         assert_eq!((from.len(), from[0]), (2 * RATE as usize, 38.0));
         assert_eq!(r.since(0.0).len(), (KEPT * RATE) as usize, "no more than there is");
         assert!(r.since(40.0).is_empty() && r.since(50.0).is_empty());
+    }
+
+    #[test]
+    fn words_of_another_language_dont_cover_the_talk() {
+        let t = Instant::now();
+        let mut log = Log { since: Some(t), loud: Some(t + Duration::from_secs(2)), ..Log::default() };
+        log.take(r#"{"type":"partial","text":"hao du yu","start":0,"end":2}"#, None);
+        assert!(log.covered());
+        log.want = Lang::English;
+        assert!(!log.covered(), "they will be heard again");
+        log.hand_over(1, 2.5);
+        log.loud = Some(t + Duration::from_secs(2));
+        assert!(!log.covered(), "nobody has yet");
+        log.hear(1, r#"{"type":"partial","text":"How do you","start":0.3,"end":2.3}"#, None);
+        assert!(log.covered());
     }
 
     #[test]

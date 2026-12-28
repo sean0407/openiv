@@ -9,14 +9,25 @@
 //! sound in pieces of about a second, so the last words of a question come up
 //! to a second after they were said. Once they have been quiet for 0.3 s, one
 //! second of silence goes to it at once, and the piece is full.
-//! - Quiet: no sample over 0.01, as for `Log::loud`. Silent: none over 0.001.
+//! - Quiet: no sample over 0.01, as for `Log::loud`, and none over a tenth of
+//!   the loudest since they began to talk: a faint voice goes below 0.01 in
+//!   the middle of a word. Silent: none over 0.001.
 //! - Only after talk, and once each time they fall quiet. It never gets more
 //!   than a second ahead of the sound, and never behind.
-//! - Silence that then comes isn't sent, until both are level again. Anything
-//!   that isn't silent is always sent, all of it and in its order: a faint
-//!   voice too.
+//! - Silence that comes once it had a second of it since the last talk isn't
+//!   sent, until both are level again. Anything that isn't silent is always
+//!   sent, all of it and in its order: a faint voice too. So are the short
+//!   pauses between words, and after a pause in the middle of a question its
+//!   end is no later than it would be without this.
 //!   (With noise between the two in the background it never gets level, and
 //!   then this helps only once.)
+//! - Measured with Apple's transcriber and six sentences each, made by the
+//!   Mac's voices, with their peak at -4, -25 and -35 dB, with pauses of 0.4
+//!   and 0.7 s, and with noise: as many letters are wrong as without this
+//!   (1.7 %; with "quiet" as 0.01 alone it was 2.8 to 3.4 % at -35 dB). The
+//!   last words come after 0.3 instead of 0.7 s; after a pause of 0.4 s in the
+//!   question 0.4 s, as without. One sentence in six gets cut in two at a
+//!   pause of 0.4 s.
 //! - The times in the log stay those of the sound itself, whatever the
 //!   transcriber counts ([`Ahead::real`]). Each transcriber has its own.
 //!
@@ -38,7 +49,10 @@
 //! - One that was given up costs what any call that is cut short does, once,
 //!   in the month's book, in this interview and in what several may cost
 //!   together. It only goes out where there would be room for the question's
-//!   own call after it; if not, that isn't a limit reached, just no early call.
+//!   own call after it, with 1000 letters more; if not, that isn't a
+//!   limit reached, just no early call.
+//! - Not while the language changes, until the new transcriber has written
+//!   something: what is there is the old one's.
 //! - One that failed: the question is asked when it is over, as if there had
 //!   been none (or when the API said to come back, if that is later).
 //! - It is the same request and is read by the same rules: only what the cards
@@ -52,7 +66,9 @@
 //!   just as it is for the questions: both take the system text from the same
 //!   place.
 //! - Once more whenever there was no call for 4 minutes (the cache keeps for
-//!   5), whether the last one worked or not.
+//!   5), whether the last one worked or not. After five in a row in which
+//!   nobody said anything it stops until somebody does: the interview may have
+//!   been left on.
 //! - It costs what it says it used. It needs room as an early call does.
 //! - Questions never wait for it, and when it fails nobody is told: the
 //!   question will say.
@@ -91,6 +107,10 @@ pub(super) struct Ahead {
     /// For how long they have been quiet since they talked; None once that
     /// had its silence.
     quiet: Option<usize>,
+    /// How loud they were since then.
+    loudest: f32,
+    /// Quiet that was sent since the last talk.
+    rest: usize,
     /// Where the transcriber's time and the sound's part, in order.
     turns: Vec<Turn>,
 }
@@ -126,8 +146,13 @@ impl Ahead {
 
     fn frame(&mut self, f: &[f32], out: &mut Vec<f32>) {
         let peak = f.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        if peak > TALK || (self.quiet.is_some() && peak > self.loudest / 10.0) {
+            (self.quiet, self.rest, self.loudest) = (Some(0), 0, self.loudest.max(peak));
+        } else {
+            self.quiet = self.quiet.map(|q| q + f.len());
+        }
         // Silence that it has already.
-        let had = if peak > FAINT { 0 } else { self.lead.min(f.len()) };
+        let had = if peak > FAINT || self.rest < LEAD { 0 } else { self.lead.min(f.len()) };
         if had > 0 {
             let theirs = self.came + self.lead;
             self.came += had;
@@ -137,13 +162,16 @@ impl Ahead {
         }
         out.extend(&f[had..]);
         self.came += f.len() - had;
-        self.quiet = if peak > TALK { Some(0) } else { self.quiet.map(|q| q + f.len()) };
+        if self.quiet != Some(0) {
+            self.rest += f.len() - had;
+        }
         if self.quiet.is_some_and(|q| q as f64 >= SOON.as_secs_f64() * RATE) {
-            self.quiet = None;
+            (self.quiet, self.loudest) = (None, 0.0);
             let (theirs, more) = (self.came + self.lead, LEAD - self.lead);
             self.turns.push(Turn { theirs, real: self.came, go_on: false });
             self.turns.push(Turn { theirs: theirs + more, real: self.came, go_on: true });
             self.lead = LEAD;
+            self.rest += more;
             out.resize(out.len() + more, 0.0);
         }
     }
@@ -167,6 +195,33 @@ impl Ahead {
             }
         }
         e.to_string()
+    }
+}
+
+/// Tells a steady noise from a voice, which is never as loud for long.
+#[derive(Default)]
+pub(super) struct Level {
+    /// The peaks of the last frames, and their samples.
+    peaks: std::collections::VecDeque<(f32, usize)>,
+}
+
+impl Level {
+    /// Whether it has been over `TALK` and about as loud for 0.4 s.
+    pub fn steady(&mut self, sound: &[f32]) -> bool {
+        for f in sound.chunks(FRAME) {
+            self.peaks.push_back((f.iter().fold(0.0f32, |m, v| m.max(v.abs())), f.len()));
+        }
+        // The Mac's pieces may be shorter than a frame.
+        const LONG: usize = 20 * FRAME;
+        let mut all: usize = self.peaks.iter().map(|p| p.1).sum();
+        while let Some(p) = self.peaks.front()
+            && all - p.1 >= LONG
+        {
+            all -= p.1;
+            self.peaks.pop_front();
+        }
+        let (least, most) = self.peaks.iter().fold((f32::MAX, 0.0f32), |(a, b), p| (a.min(p.0), b.max(p.0)));
+        all >= LONG && least > TALK && most < 2.0 * least
     }
 }
 
@@ -664,6 +719,64 @@ mod tests {
     }
 
     #[test]
+    fn early_only_with_room_for_a_question_that_gets_longer() {
+        let s = with(Stand::new(&[GOOD]), |b| b.limit = worst() * 2.02, None);
+        s.question(ASK);
+        s.quiet(700);
+        s.not("it took the room", |s| s.asked() != 0);
+        s.words(&format!("{ASK}，{}", "還有我們的客服每天都會遇到的問題".repeat(80)), 0);
+        s.quiet(1000);
+        s.shortly("the answer", |s| s.answers() == "幻覺");
+        assert_eq!(s.shown().ai, Ai::Ready);
+    }
+
+    #[test]
+    fn early_what_arrived_counts_when_it_is_given_up() {
+        let s = scene(Stand::new(&[GOOD, OTHER]));
+        s.shortly("warmed up", |s| s.s.warmed().len() == 1);
+        s.question(ASK);
+        s.quiet(200);
+        s.shortly("asked early", |s| s.asked() == 1);
+        // All of it comes while nobody looks.
+        std::thread::sleep(Duration::from_millis(500));
+        s.words("你怎麼處理幻覺和成本的問題", 0);
+        s.quiet(50);
+        s.shortly("it is given up", |s| s.shown().cost > 0.0);
+        assert!(near(s.spent(), WHOLE), "{}", s.spent());
+    }
+
+    #[test]
+    fn a_question_mark_is_enough_in_a_steady_noise() {
+        for steady in [true, false] {
+            let s = scene(Stand::new(&[GOOD]));
+            s.log.lock().unwrap().steady = steady;
+            s.talk(1500);
+            s.words("你怎麼處理幻覺？", 0);
+            s.talk(600);
+            if steady {
+                s.shortly("asked", |s| s.asked() == 1);
+            } else {
+                s.not("they talk", |s| s.asked() != 0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_steady_noise_isnt_a_voice() {
+        let steady = |parts: &[(f32, u32)]| {
+            let mut l = Level::default();
+            sound(parts).iter().fold(false, |_, p| l.steady(p))
+        };
+        assert!(steady(&[(0.2, 500), (0.03, 400)]));
+        assert!(!steady(&[(0.03, 300)]), "too soon");
+        let mut l = Level::default();
+        assert!(!(0..39).any(|_| l.steady(&[0.03; FRAME / 2])) && l.steady(&[0.03; FRAME / 2]), "in shorter pieces");
+        assert!(!steady(&[(0.005, 900)]), "that is quiet");
+        assert!(!steady(&[(0.03, 900), (0.0, 20)]));
+        assert!(!steady(&[(0.2, 100), (0.05, 60), (0.3, 100), (0.08, 60), (0.2, 100)]), "a voice");
+    }
+
+    #[test]
     fn early_ten_in_vain_are_enough() {
         let mut s = scene(Stand::new(&[GOOD]));
         let mut asked = 0;
@@ -776,6 +889,23 @@ mod tests {
     }
 
     #[test]
+    fn warm_it_stops_when_nobody_talks_any_more() {
+        let s = scene(Stand::new(&[GOOD]));
+        for n in 1..=5 {
+            s.shortly("warmed up", |s| s.s.warmed().len() == n);
+            s.quiet(241_000);
+        }
+        s.quiet(1_000_000);
+        s.not("somebody forgot it", |s| s.s.warmed().len() != 5);
+        s.log.lock().unwrap().steady = true;
+        s.talk(100);
+        s.not("only noise", |s| s.s.warmed().len() != 5);
+        s.log.lock().unwrap().steady = false;
+        s.talk(100);
+        s.shortly("they are back", |s| s.s.warmed().len() == 6);
+    }
+
+    #[test]
     fn warm_no_question_waits_for_it() {
         let stand = Stand::new(&[GOOD]);
         stand.warms(Value::Null, Some(0));
@@ -869,6 +999,28 @@ mod tests {
         let heard = |s: &[f32]| s.iter().copied().filter(|s| s.abs() > 0.001).collect::<Vec<_>>();
         assert!(heard(&given) == heard(&got), "{} of {}", heard(&got).len(), heard(&given).len());
         assert_eq!(given.len(), got.len(), "level in the end");
+    }
+
+    #[test]
+    fn ahead_nothing_goes_into_a_faint_voice() {
+        // In the middle of a word it is under 0.01 for a while.
+        let mut a = Ahead::default();
+        for p in sound(&[(0.018, 400), (0.006, 500), (0.018, 400)]) {
+            assert!(a.pass(&p) == p);
+        }
+        // It is over all the same, once it is.
+        assert!(sound(&[(0.0, 400)]).iter().map(|p| a.pass(p).len()).sum::<usize>() > RATE as usize);
+    }
+
+    #[test]
+    fn ahead_short_pauses_stay_and_the_end_comes_no_later() {
+        // A pause in the question, and then a short one between words.
+        let mut a = Ahead::default();
+        let send = |a: &mut Ahead, parts: &[(f32, u32)]| sound(parts).iter().flat_map(|p| a.pass(p)).collect::<Vec<_>>();
+        send(&mut a, &[(0.2, 1000), (0.0, 400)]);
+        assert_eq!(send(&mut a, &[(0.2, 300), (0.0, 100), (0.2, 300)]).len(), (0.7 * RATE) as usize, "the pause is there");
+        // The silence it needs for the last words is there after a second.
+        assert!(send(&mut a, &[(0.0, 1000)]).len() >= RATE as usize - 1);
     }
 
     #[test]

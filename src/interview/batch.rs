@@ -256,8 +256,9 @@ mod tests {
             for (n, h) in heard.iter().enumerate() {
                 std::fs::write(d.join(format!("heard{}", n + 1)), format!("{{\"type\":\"ready\"}}\n{{\"type\":\"final\",\"text\":\"{h}\",\"start\":0,\"end\":1}}\n")).unwrap();
             }
-            // How often it was started, and in which language.
-            std::fs::write(d.join("helper"), format!("#!/bin/sh\ncd '{}'\necho $1 >> started\ncat heard$(($(wc -l < started)))\nexec cat > /dev/null\n", d.display())).unwrap();
+            // How often it was started, and in which language. It writes words
+            // once it has had the first 20 ms of sound, as a real one would.
+            std::fs::write(d.join("helper"), format!("#!/bin/sh\ncd '{}'\necho $1 >> started\nheard=heard$(($(wc -l < started)))\nhead -n 1 $heard\nhead -c 3840 > /dev/null\ntail -n +2 $heard\nexec cat > /dev/null\n", d.display())).unwrap();
             std::fs::set_permissions(d.join("helper"), std::fs::Permissions::from_mode(0o700)).unwrap();
             // Four seconds of nothing.
             let (rate, bytes) = (8000u32, 64000u32);
