@@ -66,12 +66,20 @@
 //!   just as it is for the questions: both take the system text from the same
 //!   place.
 //! - Once more whenever there was no call for 4 minutes (the cache keeps for
-//!   5), whether the last one worked or not. After five in a row in which
-//!   nobody said anything it stops until somebody does: the interview may have
-//!   been left on.
+//!   5), whether the last one worked or not. After five in a row
+//!   without any new words it stops until there are some: the interview may
+//!   have been left on, whatever else is to be heard there.
 //! - It costs what it says it used. It needs room as an early call does.
 //! - Questions never wait for it, and when it fails nobody is told: the
 //!   question will say.
+//!
+//! Known limits, taken as they are:
+//! - How loud a faint voice is, is a guess: a word that gets ten times fainter
+//!   than the loudest for 0.3 s counts as quiet, and a noise above that keeps
+//!   the silence from going ahead.
+//! - An early call leaves room for a question with 1000 letters more. With a
+//!   bigger picture in the meantime, or more letters, at the very edge of the
+//!   limit there may be none left for the question.
 //!
 //! Secrets are masked in what is sent, early or not: "other letters" is about
 //! what was heard, before that.
@@ -897,11 +905,27 @@ mod tests {
         }
         s.quiet(1_000_000);
         s.not("somebody forgot it", |s| s.s.warmed().len() != 5);
-        s.log.lock().unwrap().steady = true;
-        s.talk(100);
-        s.not("only noise", |s| s.s.warmed().len() != 5);
-        s.log.lock().unwrap().steady = false;
-        s.talk(100);
+        s.words("好的我們繼續", 0);
+        s.shortly("they are back", |s| s.s.warmed().len() == 6);
+    }
+
+    #[test]
+    fn warm_a_keyboard_or_a_door_is_nobody() {
+        let s = scene(Stand::new(&[GOOD]));
+        // Now and then something is loud, and never the same.
+        for n in 1..=5 {
+            s.shortly("warmed up", |s| s.s.warmed().len() == n);
+            for _ in 0..4 {
+                s.talk(100);
+                s.quiet(60_200);
+            }
+        }
+        for _ in 0..20 {
+            s.talk(100);
+            s.quiet(60_000);
+        }
+        s.not("somebody forgot it", |s| s.s.warmed().len() != 5);
+        s.words("好的我們繼續", 0);
         s.shortly("they are back", |s| s.s.warmed().len() == 6);
     }
 
@@ -1113,6 +1137,20 @@ mod tests {
             }
             assert!(t.elapsed() < Duration::from_secs(20), "it wrote nothing");
             std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn a_steady_noise_is_noted_as_it_comes_in() {
+        let (h, noise) = (Helper::new("echo '{\"type\":\"ready\"}'; exec cat >/dev/null"), wav(&[(0.03, 2000), (0.0, 500)]));
+        let agreed = Consent { told: true, transcript: true, ..Default::default() }.agreed().unwrap();
+        let iv = Interview::with(Ok(h.0.clone()), Stand::new(&[GOOD]).setup()(), agreed, Source::File(noise.0.clone()), Plan::default(), Arc::new(|| {}));
+        for steady in [true, false] {
+            let t = Instant::now();
+            while iv.log().steady != steady {
+                assert!(t.elapsed() < Duration::from_secs(20), "never {steady}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
         }
     }
 

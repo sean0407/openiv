@@ -170,7 +170,7 @@ const MORE: u64 = 1000;
 /// After this long without a call, one without words keeps Anthropic's cache,
 /// which lasts for five minutes.
 const WARM: Duration = Duration::from_secs(240);
-/// And so many of them while nobody says anything.
+/// And so many of them without any new words.
 const ALONE: usize = 5;
 
 /// By their sound, if it isn't only noise, it is known better: they may only pause after the question
@@ -1240,7 +1240,7 @@ struct Coach {
     warm: Option<Sent>,
     /// When the last call began, of either kind.
     called: Option<Instant>,
-    /// Calls without words since somebody said something.
+    /// Calls without words since the last new words of anybody.
     alone: usize,
     /// What it may cost together with others.
     purse: Option<Arc<Purse>>,
@@ -1531,8 +1531,8 @@ fn follow(clock: Arc<dyn Clock>, setup: Setup, cards: Vec<Card>, job: String, lo
     let mut coach = Coach { client: Client::new(&setup.url, key.trim().into(), Duration::from_secs(30))?, book: setup.book, cards, job, log: log.clone(), wake: wake.clone(), now: None, warm: None, called: None, alone: 0, purse, clock: clock.clone() };
     let ago = |t: Instant| clock.now().saturating_duration_since(t);
     let (mut last, mut changed) = (String::new(), clock.now());
-    // What both had said, and when it was loud.
-    let mut before_that = (String::new(), None);
+    // What both had said.
+    let mut said = String::new();
     // Letters that were asked about, and when.
     let (mut asked, mut asked_at, mut follow_ups) = (0, None::<Instant>, 0);
     let mut wait_until = clock.now();
@@ -1553,10 +1553,11 @@ fn follow(clock: Arc<dyn Clock>, setup: Setup, cards: Vec<Card>, job: String, lo
             }
             (l.text(), l.talk(), l.loud, l.steady, l.covered())
         };
-        if talk != before_that.0 || (loud != before_that.1 && !steady) {
-            coach.alone = 0;
+        // Only words are somebody: a door or a keyboard is loud, too.
+        let both = spoken(&talk);
+        if both != said {
+            (coach.alone, said) = (0, both);
         }
-        before_that = (talk.clone(), loud);
         if letters(&text) != letters(&last) {
             changed = clock.now();
         }
