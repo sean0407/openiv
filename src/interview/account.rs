@@ -32,7 +32,12 @@
 //! - [`Account::access`] renews the first one when it has a minute or less left,
 //!   by `now` (milliseconds since 1970). Only one renewal at a time: who comes
 //!   meanwhile waits for it and gets the same one. The new ones are in the
-//!   store before anybody uses them. During an interview [`Account::keep_fresh`]
+//!   store before anybody uses them. That goes for all of the Mac's programs with the
+//!   same store: a file beside the settings is locked meanwhile ([`Store::lock`]),
+//!   nobody waits for it for ever, and what is in the store by then is what is
+//!   renewed, or used as it is. The file changes with the credentials, so a program that
+//!   still has older ones, or another account's, reads the store again before it asks
+//!   for anything. There is nothing in it but a random word. During an interview [`Account::keep_fresh`]
 //!   has it done before there is a question that would wait for it.
 //! - One that has run out as soon as it comes is one by a wrong clock: it is used
 //!   until the service says 401.
@@ -40,16 +45,20 @@
 //!   renewed once, and what was asked is asked once more. A second 401 is
 //!   [`Trouble::SignedOut`].
 //! - A 401 for the renewal itself, or no answer to it that may have been lost on
-//!   the way, is [`Trouble::SignedOut`]: the store is emptied, and the person signs
-//!   in again. At most one more try goes before that. A 503, or no
+//!   the way, is [`Trouble::SignedOut`]: the store is emptied, unless it has others
+//!   by now, and the person signs in again. At most one more try goes before that. A 503, or no
 //!   connection in the first place, changes nothing: later it works again.
 //!
 //! **Signing out** empties the store in any case, and first, also when the service
-//! can't be told; then that is what it returns. The App does it by
+//! can't be told, or if the store can't be read, so that there is nothing to tell it
+//! with; then that is what it returns. The App does it by
 //! `Backend::sign_out`, which also ends what is open.
 
+use std::fs::{File, TryLockError as Taken};
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
@@ -65,6 +74,10 @@ const PATIENCE: Duration = Duration::from_secs(10);
 /// The first credentials are renewed when they have this much left, in
 /// milliseconds.
 const LEFT: u64 = 60_000;
+/// How long another program may take to renew them: a little more than that can
+/// last. And how long somebody who signs out waits for it.
+const TURN: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 25 });
+const SHORT: Duration = Duration::from_secs(3);
 
 /// Something that is never to be seen, not even by `{:?}`.
 #[derive(Clone, PartialEq)]
@@ -94,6 +107,26 @@ pub trait Store: Send + Sync {
     fn read(&self) -> Result<Option<String>>;
     fn save(&self, text: &str) -> Result<()>;
     fn remove(&self) -> Result<()>;
+    /// The file that is locked while they change, and changes with them. None if no
+    /// other program has this store.
+    fn lock(&self) -> Option<PathBuf> {
+        None
+    }
+}
+
+/// Nobody else changes what is in the store, for as long as there is this.
+struct Turn(Option<File>);
+
+impl Turn {
+    /// The others read the store again.
+    fn changed(&self) {
+        // In one piece and always as long, so nobody sees half of it.
+        if let Some(f) = &self.0
+            && let Err(e) = f.write_all_at(random().as_bytes(), 0)
+        {
+            eprintln!("rec: interview: account.lock can't be written: {e}");
+        }
+    }
 }
 
 /// Milliseconds since 1970.
@@ -135,6 +168,8 @@ impl Kept {
 #[derive(Default)]
 struct Held {
     kept: Option<Kept>,
+    /// What the file said then: see [`Store::lock`].
+    mark: Option<Vec<u8>>,
     /// How the last renewal failed.
     failed: Option<Trouble>,
 }
@@ -148,6 +183,8 @@ struct In {
     state: Mutex<Held>,
     /// Renewals that are over.
     renewals: AtomicU64,
+    /// The service itself said that the last ones are out.
+    out: AtomicBool,
 }
 
 /// The one of this Mac. A clone is the same one.
@@ -164,7 +201,7 @@ impl Account {
     pub fn new(service: Service, store: Arc<dyn Store>, now: Now) -> Account {
         // Its patience is for the longest call there is: each has its own.
         let client = Client::new(service.url(), String::new(), Duration::from_secs(300)).expect("an address");
-        Account(Arc::new(In { service, store, now, client: Arc::new(client), state: Mutex::default(), renewals: AtomicU64::new(0) }))
+        Account(Arc::new(In { service, store, now, client: Arc::new(client), state: Mutex::default(), renewals: AtomicU64::new(0), out: AtomicBool::new(false) }))
     }
 
     pub(super) fn client(&self) -> &Arc<Client> {
@@ -199,7 +236,10 @@ impl Account {
             match r.status {
                 200 => {
                     let kept = Kept::read(&r.body).ok_or(Trouble::Other)?;
-                    return self.keep(&mut self.state(), kept).map(|_| ());
+                    let mut state = self.state();
+                    // The code is used up: it goes in, whoever else is at it.
+                    let turn = self.turn(TURN).unwrap_or(Turn(None));
+                    return self.keep(&mut state, kept, &turn).map(|_| ());
                 }
                 400 => return Err(Trouble::Refused),
                 503 if left > 0 => nap(Duration::from_millis(500), &|| stop.load(SeqCst))?,
@@ -227,17 +267,18 @@ impl Account {
     }
 
     /// Nobody is signed in here any more. Returns what there was, for [`Account::log_out`].
-    pub(super) fn leave(&self) -> Option<Kept> {
+    pub(super) fn leave(&self) -> Result<Option<Kept>, Trouble> {
         let mut state = self.state();
+        let turn = self.turn(SHORT).unwrap_or(Turn(None));
         let kept = self.look(&mut state);
-        self.empty(&mut state);
-        kept.ok().flatten()
+        self.empty(&mut state, &turn);
+        kept
     }
 
     /// Tells the service.
-    pub(super) fn log_out(&self, kept: Option<Kept>) -> Result<(), Trouble> {
+    pub(super) fn log_out(&self, kept: Result<Option<Kept>, Trouble>) -> Result<(), Trouble> {
         // One that is out over there is out.
-        let Some(mut kept) = kept else { return Ok(()) };
+        let Some(mut kept) = kept? else { return Ok(()) };
         for last in [false, true] {
             if last || self.good(&kept) {
                 let r = self.fetch("POST", "/v1/auth/logout", Some(&kept.access), None, &|| false)?;
@@ -257,33 +298,48 @@ impl Account {
 
     /// Nothing is left of it here.
     pub(super) fn forget(&self) {
-        self.empty(&mut self.state());
+        let mut state = self.state();
+        let turn = self.turn(TURN).unwrap_or(Turn(None));
+        self.give_up(&mut state, &turn);
     }
 
     /// Asks with the credentials, and once more after a 401 with new ones. What
     /// else the service says is in the reply.
     pub(super) fn ask(&self, method: &str, path: &str, body: Option<&Value>, stop: &dyn Fn() -> bool) -> Result<Reply, Trouble> {
-        let mut access = self.access()?;
+        self.ask_for(method, path, body, stop).map_err(|(t, _)| t)
+    }
+
+    /// The same, and with the trouble whether it may have been done all the same.
+    pub(super) fn ask_for(&self, method: &str, path: &str, body: Option<&Value>, stop: &dyn Fn() -> bool) -> Result<Reply, (Trouble, bool)> {
+        let mut access = self.access().map_err(|t| (t, false))?;
         for last in [false, true] {
-            let r = self.fetch(method, path, Some(&access), body, stop)?;
+            let r = self.0.client.fetch(method, path, Some(&access), body, PATIENCE, stop).map_err(|l| (why(l), l != Lost::Unsent))?;
             if r.status != 401 {
                 return Ok(r);
             }
             if !last {
-                access = self.renewed(Some(&access))?;
+                access = self.renewed(Some(&access)).map_err(|t| (t, false))?;
             }
         }
         self.refused(&access);
-        Err(Trouble::SignedOut)
+        Err((Trouble::SignedOut, false))
     }
 
     /// Also this new one got a 401: they are out.
-    fn refused(&self, access: &Secret) {
+    pub(super) fn refused(&self, access: &Secret) {
         let mut state = self.state();
         // Unless somebody signed in meanwhile.
-        if state.kept.as_ref().is_some_and(|k| k.access == *access) {
-            self.empty(&mut state);
+        if state.kept.as_ref().is_some_and(|k| k.access == *access)
+            && let Ok(turn) = self.turn(TURN)
+        {
+            self.give_up(&mut state, &turn);
         }
+    }
+
+    /// The service itself said so, by a 401 for the renewal: it wasn't an answer
+    /// that got lost.
+    pub(super) fn is_out(&self) -> bool {
+        self.0.out.load(SeqCst)
     }
 
     /// `not`: the service doesn't take this one.
@@ -300,11 +356,18 @@ impl Account {
         {
             return Err(t.clone());
         }
+        // Another program may have done it, or somebody else may have signed in there.
+        let turn = self.turn(TURN)?;
+        self.look_again(&mut state)?;
+        let Some(kept) = state.kept.clone() else { return Err(Trouble::SignedOut) };
+        if not != Some(&kept.access) && self.good(&kept) {
+            return Ok(kept.access);
+        }
         let r = match self.fresh(&kept.refresh) {
-            Ok(new) => self.keep(&mut state, new),
+            Ok(new) => self.keep(&mut state, new, &turn),
             Err(t) => {
                 if t == Trouble::SignedOut {
-                    self.empty(&mut state);
+                    self.give_up(&mut state, &turn);
                 }
                 Err(t)
             }
@@ -314,10 +377,10 @@ impl Account {
         r
     }
 
-    /// If it runs out within a minute, renews it now, on a thread of its own.
-    /// Not for every frame.
+    /// If it runs out within a minute, or isn't the one in the store any more, sees
+    /// to it now, on a thread of its own. Not for every frame.
     pub fn keep_fresh(&self) {
-        let runs_out = self.0.state.try_lock().is_ok_and(|s| s.kept.as_ref().is_some_and(|k| !self.good(k)));
+        let runs_out = self.0.state.try_lock().is_ok_and(|s| s.kept.as_ref().is_some_and(|k| !self.good(k) || self.is_old(&s)));
         if runs_out {
             let me = self.clone();
             std::thread::spawn(move || {
@@ -331,7 +394,7 @@ impl Account {
     pub(super) fn at_hand(&self, stop: &dyn Fn() -> bool) -> Option<Secret> {
         loop {
             match self.0.state.try_lock() {
-                Ok(s) => return self.of(&s.kept),
+                Ok(s) => return self.of(&s.kept).filter(|_| !self.is_old(&s)),
                 Err(TryLockError::WouldBlock) if !stop() => std::thread::sleep(Duration::from_millis(10)),
                 Err(_) => return None,
             }
@@ -351,44 +414,111 @@ impl Account {
         k.clockless || k.until > self.now() + LEFT
     }
 
-    /// What is in the store, read once.
+    /// Waits for the other programs that are at it, so long at most.
+    fn turn(&self, long: Duration) -> Result<Turn, Trouble> {
+        let Some(path) = self.0.store.lock() else { return Ok(Turn(None)) };
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let end = Instant::now() + long;
+        let mut open = File::options();
+        let file = open.read(true).write(true).create(true).truncate(false).mode(0o600).open(&path);
+        // Without such a file it is as if there were no other program.
+        let alone = |e: std::io::Error| {
+            eprintln!("rec: interview: account.lock can't be locked: {e}");
+            Ok(Turn(None))
+        };
+        let file = match file {
+            Ok(f) => f,
+            Err(e) => return alone(e),
+        };
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(Turn(Some(file))),
+                Err(Taken::Error(e)) => return alone(e),
+                Err(Taken::WouldBlock) if Instant::now() < end => std::thread::sleep(Duration::from_millis(20)),
+                Err(Taken::WouldBlock) => return Err(Trouble::Unavailable),
+            }
+        }
+    }
+
+    /// See [`Store::lock`].
+    fn mark(&self) -> Option<Vec<u8>> {
+        std::fs::read(self.0.store.lock()?).ok()
+    }
+
+    /// Another program has changed what is in the store.
+    fn is_old(&self, state: &Held) -> bool {
+        self.mark() != state.mark
+    }
+
+    /// What is in the store, read once, and again when it has changed.
     fn look(&self, state: &mut Held) -> Result<Option<Kept>, Trouble> {
-        if state.kept.is_none() {
-            state.kept = self.0.store.read().map_err(|_| Trouble::Keychain)?.and_then(|t| Kept::read(t.as_bytes()));
+        if state.kept.is_none() || self.is_old(state) {
+            self.look_again(state)?;
         }
         Ok(state.kept.clone())
     }
 
+    fn look_again(&self, state: &mut Held) -> Result<(), Trouble> {
+        // This first: what changes after it is seen the next time.
+        let mark = self.mark();
+        let there = self.0.store.read().map_err(|_| Trouble::Locked)?.and_then(|t| Kept::read(t.as_bytes()));
+        let same = there.as_ref().zip(state.kept.as_ref()).is_some_and(|(a, b)| (&a.access, &a.refresh) == (&b.access, &b.refresh));
+        if !same {
+            state.kept = there;
+        }
+        state.mark = mark;
+        Ok(())
+    }
+
     /// Into the store first.
-    fn keep(&self, state: &mut Held, mut new: Kept) -> Result<Secret, Trouble> {
+    fn keep(&self, state: &mut Held, mut new: Kept, turn: &Turn) -> Result<Secret, Trouble> {
         if self.0.store.save(&new.text()).is_err() {
-            self.empty(state);
+            self.empty(state, turn);
             return Err(Trouble::Keychain);
         }
+        turn.changed();
         new.clockless = !self.good(&new);
         let access = new.access.clone();
-        *state = Held { kept: Some(new), failed: None };
+        *state = Held { kept: Some(new), mark: self.mark(), failed: None };
+        self.0.out.store(false, SeqCst);
         Ok(access)
     }
 
-    fn empty(&self, state: &mut Held) {
+    /// Those that are held here are of no use any more. If the store has others by
+    /// now, they stay, and are the ones from now on.
+    fn give_up(&self, state: &mut Held, turn: &Turn) {
+        let Some(mine) = state.kept.take() else { return };
+        match self.0.store.read().map(|t| t.and_then(|t| Kept::read(t.as_bytes()))) {
+            Ok(Some(there)) if there.refresh == mine.refresh => self.empty(state, turn),
+            _ => {}
+        }
+    }
+
+    fn empty(&self, state: &mut Held, turn: &Turn) {
         state.kept = None;
         if self.0.store.remove().is_err() {
             eprintln!("rec: interview: the sign-in can't be taken out of the keychain");
             // Then at least it is of no use.
             let _ = self.0.store.save("");
         }
+        turn.changed();
     }
 
     /// New ones for this one, which is void after that. If the answer gets lost,
     /// it goes once more: the service may never have seen it.
     fn fresh(&self, refresh: &Secret) -> Result<Kept, Trouble> {
         let body = json!({"refresh": refresh.0});
+        self.0.out.store(false, SeqCst);
         for last in [false, true] {
             // Never given up half-way: that would sign them out.
             return match self.0.client.fetch("POST", "/v1/auth/refresh", None, Some(&body), PATIENCE, &|| false) {
                 Ok(r) if r.status == 200 => Kept::read(&r.body).ok_or(Trouble::SignedOut),
-                Ok(r) => Err(Trouble::said(&r)),
+                Ok(r) => {
+                    self.0.out.store(r.status == 401, SeqCst);
+                    Err(Trouble::said(&r))
+                }
                 Err(Lost::Maybe) if !last => continue,
                 Err(Lost::Maybe) => Err(Trouble::SignedOut),
                 Err(_) => Err(Trouble::NoConnection),
@@ -398,8 +528,12 @@ impl Account {
     }
 
     fn fetch(&self, method: &str, path: &str, access: Option<&Secret>, body: Option<&Value>, stop: &dyn Fn() -> bool) -> Result<Reply, Trouble> {
-        self.0.client.fetch(method, path, access, body, PATIENCE, stop).map_err(|l| if l == Lost::Stopped { Trouble::Cancelled } else { Trouble::NoConnection })
+        self.0.client.fetch(method, path, access, body, PATIENCE, stop).map_err(why)
     }
+}
+
+fn why(l: Lost) -> Trouble {
+    if l == Lost::Stopped { Trouble::Cancelled } else { Trouble::NoConnection }
 }
 
 /// Waits, unless `stop` says so.
@@ -872,5 +1006,133 @@ mod tests {
         assert_eq!(a.sign_in(&|url| f.browse(url), SOON, &go()), Err(Trouble::Keychain));
         assert!(!a.signed_in());
         assert_eq!(a.me(), Err(Trouble::SignedOut));
+    }
+
+    /// The keychain as two programs have it: with the file beside the settings.
+    struct Shared(Arc<dyn Store>, PathBuf);
+
+    impl Store for Shared {
+        fn exists(&self) -> bool {
+            self.0.exists()
+        }
+        fn read(&self) -> Result<Option<String>> {
+            self.0.read()
+        }
+        fn save(&self, text: &str) -> Result<()> {
+            self.0.save(text)
+        }
+        fn remove(&self) -> Result<()> {
+            self.0.remove()
+        }
+        fn lock(&self) -> Option<PathBuf> {
+            Some(self.1.clone())
+        }
+    }
+
+    /// Another program with the same store.
+    fn program(f: &Fake) -> Account {
+        Account::new(Service::at(&f.url).unwrap(), Arc::new(Shared(f.store(), f.dir.join("account.lock"))), f.now())
+    }
+
+    #[test]
+    fn two_programs_renew_one_sign_in_between_them() {
+        let f = Fake::new();
+        let (a, b) = (program(&f), program(&f));
+        a.sign_in(&|url| f.browse(url), SOON, &go()).unwrap();
+        assert!(a.me().is_ok() && b.me().is_ok());
+        // One after the other: the second still has the old ones.
+        f.later(Duration::from_secs(3600));
+        a.access().unwrap();
+        assert_eq!(b.access(), a.access());
+        assert_eq!(f.asked("refresh").len(), 1);
+        // And at once.
+        f.later(Duration::from_secs(3600));
+        f.plan("refresh", &[Plan::Late(Duration::from_millis(500))]);
+        let (x, y) = std::thread::scope(|s| {
+            let x = s.spawn(|| a.access());
+            let y = s.spawn(|| b.access());
+            (x.join().unwrap(), y.join().unwrap())
+        });
+        assert!(x.is_ok() && x == y, "{x:?} {y:?}");
+        assert_eq!(f.asked("refresh").len(), 2);
+        assert!(a.me().is_ok() && b.me().is_ok() && a.signed_in());
+        assert!(!["access-fake", "refresh-fake"].iter().any(|w| f.files().contains(w)), "only a random word is in the file");
+    }
+
+    #[test]
+    fn nobody_goes_on_with_an_account_that_another_program_changed() {
+        let f = Fake::new();
+        let (a, b) = (program(&f), program(&f));
+        a.sign_in(&|url| f.browse(url), SOON, &go()).unwrap();
+        let first = b.access().unwrap();
+        // Somebody else signs in there: the old ones would still do.
+        a.sign_in(&|url| f.browse(url), SOON, &go()).unwrap();
+        assert_eq!(b.at_hand(&|| true), None, "not even as it quits");
+        let second = b.access().unwrap();
+        assert!(second != first && second == a.access().unwrap());
+        // Nobody is signed in any more, and the service couldn't be told.
+        f.always("logout", Plan::Drop);
+        assert!(a.sign_out().is_err());
+        let before = f.asked("me").len();
+        assert_eq!(b.me(), Err(Trouble::SignedOut));
+        assert_eq!(f.asked("me").len(), before);
+    }
+
+    #[test]
+    fn what_is_out_here_takes_nobody_elses_out_of_the_store() {
+        let f = Fake::new();
+        let a = f.signed_in();
+        let old = a.access().unwrap();
+        // Without the file nobody hears of it.
+        let theirs = json!({"access": "access-fake-theirs", "access_expires_at": f.now()() + 900_000, "refresh": "refresh-fake-theirs"}).to_string();
+        f.store().save(&theirs).unwrap();
+        a.refused(&old);
+        assert_eq!(f.kept(), Some(theirs.clone()));
+        assert_eq!(a.access().unwrap().open(), "access-fake-theirs");
+        a.refused(&a.access().unwrap());
+        assert_eq!(f.kept(), None, "these are its own");
+    }
+
+    #[test]
+    fn a_program_that_hangs_holds_up_nobody_for_ever() {
+        let f = Fake::new();
+        let a = program(&f);
+        a.sign_in(&|url| f.browse(url), SOON, &go()).unwrap();
+        let held = File::open(f.dir.join("account.lock")).unwrap();
+        held.lock().unwrap();
+        assert!(a.access().is_ok(), "what is good needs no lock");
+        f.later(Duration::from_secs(3600));
+        let t = Instant::now();
+        assert_eq!(a.access(), Err(Trouble::Unavailable));
+        assert!(t.elapsed() < TURN + Duration::from_secs(1) && f.asked("refresh").is_empty() && a.signed_in());
+        drop(held);
+        assert!(a.access().is_ok());
+    }
+
+    #[test]
+    fn a_keychain_that_cant_be_read_is_said_as_it_is() {
+        struct Shut(Arc<dyn Store>);
+        impl Store for Shut {
+            fn exists(&self) -> bool {
+                self.0.exists()
+            }
+            fn read(&self) -> Result<Option<String>> {
+                anyhow::bail!("the keychain refused (-128)")
+            }
+            fn save(&self, text: &str) -> Result<()> {
+                self.0.save(text)
+            }
+            fn remove(&self) -> Result<()> {
+                self.0.remove()
+            }
+        }
+        let f = Fake::new();
+        f.signed_in();
+        let a = Account::new(Service::at(&f.url).unwrap(), Arc::new(Shut(f.store())), f.now());
+        assert_eq!(a.me(), Err(Trouble::Locked));
+        assert_ne!(Trouble::Locked.text(), Trouble::Keychain.text());
+        assert!(a.signed_in());
+        assert_eq!(a.sign_out(), Err(Trouble::Locked), "the service wasn't told");
+        assert!(f.kept().is_none() && f.asked("logout").is_empty());
     }
 }

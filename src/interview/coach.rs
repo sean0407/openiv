@@ -93,6 +93,18 @@ pub struct Answer {
     pub from: Option<f64>,
 }
 
+/// The session at the service is over in the middle of the interview (see
+/// `service`). Another one takes another interview, so that is up to them.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Offer {
+    #[default]
+    No,
+    /// They may have another one.
+    Open,
+    /// They want it, and it is on its way. Pressing it again changes nothing.
+    Taken,
+}
+
 /// What the coach shows, in the interview's log.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Shown {
@@ -107,6 +119,7 @@ pub struct Shown {
     pub private: bool,
     /// It goes through the service: there is nothing to say about money.
     pub free: bool,
+    pub offer: Offer,
 }
 
 /// Where it calls, and with what.
@@ -1341,6 +1354,8 @@ struct Coach {
     /// What it may cost together with others.
     purse: Option<Arc<Purse>>,
     clock: Arc<dyn Clock>,
+    /// The session is over: nothing is asked until they want another.
+    shut: bool,
 }
 
 impl Coach {
@@ -1425,6 +1440,35 @@ impl Coach {
             *seat = Some(backend.seat(*kind, &self.stop)?);
         }
         seat.as_ref().ok_or(service::Trouble::Other)
+    }
+
+    /// The service says that the session is over. Returns whether there may be another.
+    fn shut(&mut self) -> bool {
+        let Way::Service(_, kind, seat) = &mut self.way else { return false };
+        if let Some(seat) = seat.take() {
+            seat.gone();
+        }
+        let (more, why) = (*kind == service::Kind::Interview, service::Trouble::Conflict.text());
+        self.shut = more;
+        self.show(|s| (s.ai, s.offer) = (Ai::Stopped(why.into()), if more { Offer::Open } else { Offer::No }));
+        more
+    }
+
+    /// They want another session. Returns false once there is no point in going on.
+    fn reopen(&mut self) -> bool {
+        let trouble = match self.sit() {
+            Ok(_) => {
+                self.shut = false;
+                self.show(|s| (s.ai, s.offer) = (Ai::Ready, Offer::No));
+                return true;
+            }
+            Err(t) => t,
+        };
+        // What passes doesn't take the button away; it has the same id next time.
+        let again = trouble == service::Trouble::Conflict || matches!(trouble.in_a_call(), Trouble::Later(..));
+        let why = if again { trouble.elsewhere() } else { trouble.text() };
+        self.show(|s| (s.ai, s.offer) = (Ai::Stopped(why.into()), if again { Offer::Open } else { Offer::No }));
+        again
     }
 
     /// Through the service. What was in the way comes as from any other call.
@@ -1564,6 +1608,10 @@ impl Coach {
                 Out::Failed(t) => end = Some(Some(t)),
             }
         }
+        if a.sent.call.over {
+            self.finish(Some(()))?;
+            return Ok(self.shut().then_some(Duration::ZERO));
+        }
         // To the end, so that it is known what it cost; or never sent.
         let whole = (a.sent.call.usage.is_some() && end == Some(None)) || !a.sent.call.reached;
         if a.early.is_some() {
@@ -1651,7 +1699,8 @@ pub(super) fn run_by(clock: Arc<dyn Clock>, setup: Setup, cards: Vec<Card>, job:
     if let Err(e) = follow(clock, setup, cards, job, &log, &stop, &wake, purse) {
         say(Ai::Stopped(format!("{e:#}")));
     }
-    log.lock().unwrap().coach.thinking = false;
+    let mut l = log.lock().unwrap();
+    (l.coach.thinking, l.coach.offer) = (false, Offer::No);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1684,7 +1733,7 @@ fn follow(clock: Arc<dyn Clock>, setup: Setup, cards: Vec<Card>, job: String, lo
         }
     }
     wake();
-    let mut coach = Coach { way, stop: stop.clone(), book: setup.book, cards, job, log: log.clone(), wake: wake.clone(), now: None, warm: None, called: None, alone: 0, purse, clock: clock.clone(), said_private: false };
+    let mut coach = Coach { way, stop: stop.clone(), book: setup.book, cards, job, log: log.clone(), wake: wake.clone(), now: None, warm: None, called: None, alone: 0, purse, clock: clock.clone(), said_private: false, shut: false };
     let mut wait_until = clock.now();
     if coach.free()
         && let Err(t) = coach.sit()
@@ -1715,6 +1764,8 @@ fn follow(clock: Arc<dyn Clock>, setup: Setup, cards: Vec<Card>, job: String, lo
     let (mut before, mut again) = (None::<usize>, false);
     // What was on the screen last, and since when; and whether to try it again.
     let (mut seen, mut retry) = (None::<(Arc<Picture>, Instant, (usize, usize))>, false);
+    // Letters before the question that found the session over, and its picture.
+    let mut unanswered = None::<(usize, Option<Arc<Picture>>)>;
     let r = loop {
         if stop.load(Ordering::SeqCst) {
             break Ok(());
@@ -1726,6 +1777,21 @@ fn follow(clock: Arc<dyn Clock>, setup: Setup, cards: Vec<Card>, job: String, lo
             }
             (l.text(), l.talk(), l.loud, l.steady, l.covered())
         };
+        if coach.shut && log.lock().unwrap().coach.offer == Offer::Taken {
+            if !coach.reopen() {
+                break Ok(());
+            }
+            if !coach.shut {
+                // What went unanswered is asked once more.
+                wait_until = clock.now();
+                if let Some((b, picture)) = unanswered.take() {
+                    (asked, again) = (b, true);
+                    if let Some(p) = picture {
+                        log.lock().unwrap().look.waiting.get_or_insert(p);
+                    }
+                }
+            }
+        }
         // Only words are somebody: a door or a keyboard is loud, too.
         let both = spoken(&talk);
         if both != said {
@@ -1756,7 +1822,7 @@ fn follow(clock: Arc<dyn Clock>, setup: Setup, cards: Vec<Card>, job: String, lo
         // for the answer before it.
         let (picture, waits, turn) = {
             let mut l = log.lock().unwrap();
-            let go = clock.now() >= wait_until && l.look.waiting.as_ref().is_some_and(|p| !p.auto || (coach.now.is_none() && !question));
+            let go = !coach.shut && clock.now() >= wait_until && l.look.waiting.as_ref().is_some_and(|p| !p.auto || (coach.now.is_none() && !question));
             (if go { l.look.waiting.take() } else { None }, l.look.waiting.is_some(), l.look.turn)
         };
         seen = seen.filter(|s| ago(s.1) < STAYS && s.2.1 == turn.1 && (!s.0.auto || s.2.0 == turn.0));
@@ -1776,7 +1842,7 @@ fn follow(clock: Arc<dyn Clock>, setup: Setup, cards: Vec<Card>, job: String, lo
                 Ok(false) => break Ok(()),
                 Err(e) => break Err(e),
             }
-        } else if letters(new) >= 4 && done && clock.now() >= wait_until && (more || question) {
+        } else if !coach.shut && letters(new) >= 4 && done && clock.now() >= wait_until && (more || question) {
             let all = letters(&last);
             // The same words again: that is the second try.
             again &= before == Some(asked);
@@ -1794,7 +1860,7 @@ fn follow(clock: Arc<dyn Clock>, setup: Setup, cards: Vec<Card>, job: String, lo
                 Ok(false) => break Ok(()),
                 Err(e) => break Err(e),
             }
-        } else if question && covered && loud.is_some_and(|t| ago(t) >= SOON) && !tried && !waits && in_vain < IN_VAIN && coach.now.is_none() && clock.now() >= wait_until {
+        } else if !coach.shut && question && covered && loud.is_some_and(|t| ago(t) >= SOON) && !tried && !waits && in_vain < IN_VAIN && coach.now.is_none() && clock.now() >= wait_until {
             if let Err(e) = coach.ask_early(&talk, spoken(&last), since, seen.as_ref().map(|s| &*s.0)) {
                 break Err(e);
             }
@@ -1804,8 +1870,12 @@ fn follow(clock: Arc<dyn Clock>, setup: Setup, cards: Vec<Card>, job: String, lo
         if let Err(e) = objc2::rc::autoreleasepool(|_| coach.keep_warm()) {
             break Err(e);
         }
-        let early = coach.early().is_some();
-        match objc2::rc::autoreleasepool(|_| coach.poll()) {
+        let (early, open) = (coach.early().is_some(), !coach.shut);
+        let r = objc2::rc::autoreleasepool(|_| coach.poll());
+        if open && coach.shut && !early {
+            unanswered = Some((before.unwrap_or(asked), seen.as_ref().filter(|_| retry).map(|s| s.0.clone())));
+        }
+        match r {
             // As if it had never been asked.
             Ok(Some(wait)) if early => wait_until = wait_until.max(clock.now() + wait),
             Ok(Some(wait)) if wait > Duration::ZERO => {

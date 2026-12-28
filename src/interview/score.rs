@@ -268,6 +268,11 @@ impl Auto {
         self.now.lock().unwrap().1 = cost;
     }
 
+    /// For the window's self-test.
+    pub fn for_test(&mut self, s: Score) {
+        self.now.lock().unwrap().0 = State::Done(s);
+    }
+
     pub fn now(&self) -> State {
         self.now.lock().unwrap().0.clone()
     }

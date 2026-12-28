@@ -224,12 +224,12 @@ impl Client {
     }
 
     /// Asks Claude through the service. `renew` is for a 401: then it goes once
-    /// more with what that brings.
-    pub fn ask(self: &Arc<Client>, path: &str, access: &Secret, body: &Value, patience: Duration, renew: Renew) -> Call {
+    /// more with what that brings, and `refused` hears of it if that is no good either.
+    pub fn ask(self: &Arc<Client>, path: &str, access: &Secret, body: &Value, patience: Duration, renew: Renew, refused: Refused) -> Call {
         // As with Claude directly: see `new`.
         let request = self.request("POST", path, Some(access), Some(body), Duration::from_secs_f64((patience.as_secs_f64() / 2.0).min(60.0)));
         let (task, rx) = self.begin(&request);
-        let far = Far { client: self.clone(), request, renew: Some(renew), coming: None, until: Instant::now() + patience };
+        let far = Far { client: self.clone(), request, renew: Some(renew), coming: None, refused: Some(refused), newer: None, until: Instant::now() + patience };
         Call { task: Some(task), rx, buf: vec![], streamed: true, usage: None, reached: false, stop: None, far: Some(far), over: false }
     }
 }
@@ -262,6 +262,9 @@ pub enum Lost {
 /// Begins to get newer credentials, on a thread of its own.
 pub type Renew = Box<dyn FnOnce() -> Receiver<Result<Secret, service::Trouble>>>;
 
+/// These newer ones got a 401, too. Doesn't take long.
+pub type Refused = Box<dyn FnOnce(Secret)>;
+
 /// What a call through the service has besides.
 struct Far {
     client: Arc<Client>,
@@ -269,6 +272,9 @@ struct Far {
     /// Gone once it was used.
     renew: Option<Renew>,
     coming: Option<Receiver<Result<Secret, service::Trouble>>>,
+    refused: Option<Refused>,
+    /// It went once more, with these.
+    newer: Option<Secret>,
     until: Instant,
 }
 
@@ -332,6 +338,12 @@ impl Call {
                 }
                 Raw::End(status, wait, error) if self.far.is_some() => {
                     self.over = matches!(status, 404 | 409);
+                    if status == 401
+                        && let Some(f) = &mut self.far
+                        && let (Some(refused), Some(newer)) = (f.refused.take(), f.newer.take())
+                    {
+                        refused(newer);
+                    }
                     let t = match error {
                         Some((code, words)) => {
                             eprintln!("rec: interview: no connection to the service: {words} ({code})");
@@ -388,6 +400,7 @@ impl Call {
             Ok(access) => {
                 f.coming = None;
                 bear(&f.request, &access);
+                f.newer = Some(access);
                 let (task, rx) = f.client.begin(&f.request);
                 (self.task, self.rx) = (Some(task), rx);
                 None

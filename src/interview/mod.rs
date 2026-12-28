@@ -727,6 +727,14 @@ impl Interview {
         }
     }
 
+    /// They want suggestions again, for one more interview: see `coach::Offer`. Once.
+    pub fn go_on(&self) {
+        let mut l = self.log();
+        if l.coach.offer == coach::Offer::Open {
+            l.coach.offer = coach::Offer::Taken;
+        }
+    }
+
     /// Have Claude read what is on the screen there.
     pub fn look(&self, way: look::Way, wake: Wake) {
         look::take(&self.log, way, wake);

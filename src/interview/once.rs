@@ -91,7 +91,7 @@ impl Line {
 /// The same through the service. If the session turns out to be over, another one
 /// takes its place, once.
 fn through(backend: &Backend, kind: Kind, body: &Value, stop: &dyn Fn() -> bool, mut text: impl FnMut(&str)) -> End {
-    let failed = |t: service::Trouble| if t == service::Trouble::Cancelled { End::Stopped } else { End::Failed(t.in_a_call()) };
+    let failed = |t: service::Trouble| if t == service::Trouble::Cancelled { End::Stopped } else { End::Failed(service::outside(t.in_a_call())) };
     if let Err(t) = backend.practice_first(stop) {
         return failed(t);
     }
@@ -113,7 +113,7 @@ fn through(backend: &Backend, kind: Kind, body: &Value, stop: &dyn Fn() -> bool,
                 match o {
                     Out::Text(t) => text(&t),
                     Out::Done(reason) => break 'end End::Done(reason),
-                    Out::Failed(t) => break 'end End::Failed(t),
+                    Out::Failed(t) => break 'end End::Failed(service::outside(t)),
                 }
             }
             std::thread::sleep(Duration::from_millis(30));
