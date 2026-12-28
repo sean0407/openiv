@@ -1681,7 +1681,9 @@ mod tests {
         assert!((s.cost - 0.0008).abs() < 1e-9, "{}", s.cost);
         assert!((budget::Book::load(&book).unwrap().spent() - 0.0008).abs() < 1e-9);
         let sent_first = sent.recv_timeout(Duration::from_secs(1)).unwrap();
-        assert!(sent_first.contains("sk-test") && sent_first.contains("你怎麼處理幻覺"));
+        assert!(sent_first.contains("你怎麼處理幻覺"));
+        // A build for the service never sends a key to Claude.
+        assert_eq!(sent_first.contains("sk-test"), !cfg!(service));
         std::thread::sleep(Duration::from_secs(2));
         assert!(sent.try_recv().is_err(), "asked once");
         assert!(!std::fs::read_to_string(&book).unwrap().contains("sk-test"));

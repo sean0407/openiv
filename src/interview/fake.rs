@@ -82,8 +82,8 @@ struct Shared {
     count: AtomicUsize,
 }
 
-#[derive(Clone)]
-struct Memory(Arc<Mutex<Option<String>>>);
+#[derive(Clone, Default)]
+pub struct Memory(Arc<Mutex<Option<String>>>);
 
 impl Store for Memory {
     fn exists(&self) -> bool {

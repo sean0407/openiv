@@ -772,6 +772,7 @@ mod tests {
 
     /// As it was before there was a service, and so it stays.
     #[test]
+    #[cfg_attr(service, ignore = "only of a build with one's own key")]
     fn with_their_own_key_there_is_no_word_of_an_account() {
         let mut st = window(None);
         assert!(State::new().backend.is_none());

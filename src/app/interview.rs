@@ -5454,6 +5454,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(service, ignore = "only of a build with one's own key")]
     fn claude_is_only_asked_by_the_button_that_says_what_it_costs() {
         let s = Stand::slow("", ANSWER, "- [1] 我想離家近一點，也想固定休週末。");
         let mut st = asked(&s);

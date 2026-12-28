@@ -638,6 +638,11 @@ pub(in crate::app::interview) mod tests {
         Line { who, text: text.into(), start, end: start + 2.0 }
     }
 
+    /// Why nothing is scored in a test: there is no key, or nobody is signed in.
+    fn unscored() -> &'static str {
+        t(if cfg!(service) { "You are signed out. Sign in to go on." } else { "There is no Claude API key, so it wasn't scored." })
+    }
+
     /// The window after a practice of one question.
     fn after(lines: Vec<Line>) -> State {
         let mut st = State::new();
@@ -663,6 +668,7 @@ pub(in crate::app::interview) mod tests {
 
     /// Paid twice for nothing; then another go, for which there is no key.
     #[test]
+    #[cfg_attr(service, ignore = "only of a build with one's own key")]
     fn what_was_paid_stays_when_it_is_tried_again() {
         use crate::interview::score::tests::{Says, claude};
         let p = claude(&[Says("好的".into())]);
@@ -690,7 +696,7 @@ pub(in crate::app::interview) mod tests {
         for english in [false, true] {
             let mut st = after(said());
             let mut w = if english { Window::english(360.0, 9000.0) } else { Window::new(360.0, 9000.0) };
-            let (_, text) = once(&mut w, &mut st, |t| t.contains("沒有評分") || t.contains("wasn't scored"));
+            let (_, text) = once(&mut w, &mut st, |t| t.contains(unscored()));
             for gone in ["Claude 未啟用", "Claude 已停用", "建議回答", "符合問題的經歷卡會出現在這裡", "Claude is off", "Suggested answer", "The card that fits the question"] {
                 assert!(!text.contains(gone), "{gone}: {text}");
             }
@@ -704,7 +710,7 @@ pub(in crate::app::interview) mod tests {
             for english in [false, true] {
                 let mut st = after([vec![words(Who::Them, "你怎麼排班？", 1.0)], mine.clone()].concat());
                 let mut w = if english { Window::english(360.0, 9000.0) } else { Window::new(360.0, 9000.0) };
-                let (_, text) = once(&mut w, &mut st, |t| ["沒有評分", "wasn't scored", "無法評分", "nothing to score"].iter().any(|s| t.contains(s)));
+                let (_, text) = once(&mut w, &mut st, |t| [unscored(), "無法評分", "nothing to score"].iter().any(|s| t.contains(s)));
                 assert_eq!(text.contains("檢討") || text.contains("每一題答得如何") || text.contains("Review") || text.contains("How did each answer go"), offered, "{mine:?}: {text}");
             }
         }
@@ -714,15 +720,15 @@ pub(in crate::app::interview) mod tests {
     /// what a score comes to.
     #[test]
     fn the_window_scores_a_practice_and_nothing_of_it_is_left_for_a_real_one() {
-        const NO_KEY: &str = "沒有 Claude API 金鑰，沒有評分。";
         let lines = || vec![words(Who::Them, "你怎麼排班？", 1.0), words(Who::Me, "我先看前四週的來客數再排人", 4.0)];
         let mut st = State::new();
         st.for_test(vec![]);
         st.prefs = Prefs::default();
         st.live = Some(Interview::practiced_for_test(vec!["你怎麼排班？".into()], vec![0.0], lines()));
         let mut w = Window::new(360.0, 420.0);
+        let why = unscored();
         let t0 = Instant::now();
-        while !all(&page(&mut w, &mut st, vec![])).contains(NO_KEY) {
+        while !all(&page(&mut w, &mut st, vec![])).contains(why) {
             assert!(t0.elapsed() < Duration::from_secs(20), "it wasn't scored: {}", all(&page(&mut w, &mut st, vec![])));
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -741,7 +747,7 @@ pub(in crate::app::interview) mod tests {
             page(&mut w, &mut st, vec![]);
         }
         let text = all(&page(&mut w, &mut st, vec![]));
-        assert!(text.contains("沒有聽到回答，無法評分。") && !text.contains(NO_KEY), "{text}");
+        assert!(text.contains("沒有聽到回答，無法評分。") && !text.contains(why), "{text}");
         // A real one after it, with all consents and its text saved.
         st.again();
         let dir = std::env::temp_dir().join(format!("openwhy-score-view-{}", std::process::id()));

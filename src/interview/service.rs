@@ -421,6 +421,19 @@ fn beside_the_settings(name: &str) -> PathBuf {
     crate::settings::Settings::path().with_file_name(name)
 }
 
+/// The service, and where it is kept who is signed in there.
+#[cfg(not(test))]
+fn kept(service: Service) -> (Service, Arc<dyn Store>) {
+    let store = Arc::new(Keychain::of(&service));
+    (service, store)
+}
+
+/// In a test nobody is signed in, there is no keychain, and nobody answers.
+#[cfg(test)]
+fn kept(_: Service) -> (Service, Arc<dyn Store>) {
+    (Service::at("http://127.0.0.1:9").unwrap(), Arc::new(super::fake::Memory::default()))
+}
+
 impl Store for Keychain {
     fn exists(&self) -> bool {
         self.0.exists()
@@ -476,8 +489,8 @@ impl Backend {
         static ONE: std::sync::OnceLock<Option<Backend>> = std::sync::OnceLock::new();
         ONE.get_or_init(|| {
             let service = Service::built()?;
+            let (service, store) = kept(service);
             let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
-            let store = Arc::new(Keychain::of(&service));
             Some(Backend::new(Account::new(service, store, Arc::new(now)), beside_the_settings("sessions.json")))
         })
         .clone()
@@ -1054,9 +1067,13 @@ mod tests {
         for bad in ["", "api.example.com", "http://api.example.com", "http://127.0.0.1.example.com:80", "http://127.0.0.1", "http://localhost:8787", "http://127.0.0.1:80@example.com", "ftp://example.com", "https://"] {
             assert!(Service::of(Some(bad)).is_err() && Service::at(bad).is_err(), "{bad}");
         }
-        // These tests are of the build without one.
-        assert!(Service::built().is_none() && Backend::real().is_none());
-        assert!(Setup::of(Kind::Interview).service.is_none());
+        let is = cfg!(service);
+        assert_eq!(is, !claude::DIRECT);
+        assert_eq!((Service::built().is_some(), Backend::real().is_some(), Setup::of(Kind::Interview).service.is_some()), (is, is, is));
+        // Of a test, whatever it was built for: no keychain, no one there.
+        if let Some(b) = Backend::real() {
+            assert!(b.account().service().url().starts_with("http://127.0.0.1:") && !b.account().signed_in());
+        }
     }
 
     #[test]
