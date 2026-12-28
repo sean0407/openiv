@@ -249,6 +249,8 @@ fn it_keeps_why_a_language_failed() {
     assert!(quick.open(theirs(Lang::English)).is_err());
     assert_eq!(quick.why(Lang::English).as_deref(), Some("interview-transcriber is missing"));
     made.set(|m| m.refuses = None);
+    // It still asks the same model, and would take the next one's words.
+    drop(h);
     let mut h = quick.open(theirs(Lang::Chinese)).unwrap();
     made.set(|m| m.says = vec![Heard::Failed(Why::NoModel)]);
     until("it fails", || h.poll().iter().any(|h| matches!(h, Heard::Failed(_))));
@@ -395,6 +397,41 @@ fn letters_of_one_result_come_together() {
     let mut ear = start(&made, Lang::Chinese);
     until("the last line", || ear.all().last().is_some_and(|h| said(h) == ("你對我", 0.0, 2.0)));
     assert_eq!(ear.all(), [("你對我", 1.0), ("你對我們", 1.0), ("你對我", 2.0)].map(|(t, end)| Heard::Partial(t.into(), span(0.0, end))));
+}
+
+/// An engine that is held up while it says "nothing yet": the 9 ms are over when it
+/// has said so, but the next letter was there in time. So what counts is when it
+/// was asked, not when it answered.
+#[test]
+fn a_slow_answer_doesnt_make_the_letters_late() {
+    let begun = Instant::now();
+    loop {
+        let held = Arc::new(AtomicUsize::new(0));
+        let (told, mut given, mut over) = (held.clone(), None::<Instant>, false);
+        let made = Made::default().when_asked(move || {
+            let now = Instant::now();
+            let letters = match given {
+                _ if over => return vec![],
+                None => "你",
+                Some(given) if now < given + Duration::from_millis(6) && told.swap(1, SeqCst) == 0 => {
+                    std::thread::sleep((given + Duration::from_millis(12)).saturating_duration_since(now));
+                    return vec![];
+                }
+                Some(_) => "你對",
+            };
+            over = given.is_some();
+            given = Some(Instant::now());
+            vec![Heard::Partial(letters.into(), span(0.0, 1.0))]
+        });
+        let mut ear = start(&made, Lang::Chinese);
+        until("both letters", || ear.all().last().is_some_and(|h| said(h).0 == "你對"));
+        assert_eq!(ear.all(), [Heard::Partial("你對".into(), span(0.0, 1.0))]);
+        // On a busy machine it may be asked only when the next letter is there.
+        if held.load(SeqCst) == 1 {
+            return;
+        }
+        assert!(begun.elapsed() < Duration::from_secs(20), "never asked in time");
+    }
 }
 
 /// Words that wait for more letters come before what ends them, and none is lost.
