@@ -26,12 +26,27 @@
 //!   the person can stop meanwhile. `Session` listens at once and gives up
 //!   after 30 s without a sign of life, so [`run`] opens the engine first, and
 //!   hands that same one to the session: it isn't loaded twice.
+//! - Their side never waits for the model, nor fails for it, because the
+//!   microphone's was quicker. `Engine::open` doesn't tell which side asks, and
+//!   either may be the first. So with a microphone two are opened ahead, at the
+//!   same time, and the session begins once both are ready: then it doesn't
+//!   matter who gets which. If one of them fails, or says nothing for as long as
+//!   `load_timeout`, the other is theirs: it begins with `Mic::Off`, and
+//!   `mine.problem` says why. Without a microphone it is one, as before.
 //!
 //! **Permission.** Today the first interview makes macOS ask for the screen, as
 //! listing the displays does. The shared part never asks. Then `run` looks at
 //! [`Desk::access`], asks once by [`Desk::ask`], as the person has just pressed
 //! Start, and ends with [`NO_SYSTEM`]. Not worse: only for `Source::System`,
 //! and no other text than one that `i18n` has in Chinese.
+//!
+//! **It can't begin.** Without a microphone, or if that can't be had either,
+//! nothing is left when their sound can't be had, and `Session::start` fails. Its
+//! error is text only: "nothing to listen to: " and then a [`Why`] for each side
+//! as `{:?}` writes it, theirs first, with ", " between them. The person gets to
+//! read what [`words`] says of the first, as if it were `Lost`, and never that
+//! text: also with quotes or a comma in a `Failed`, and for `NoPermission` though
+//! [`Desk::access`] says otherwise. Any other error stays as it is.
 //!
 //! **A microphone that goes away.** Today it is gone for good, and
 //! `mine.problem` says so. Then the shared part takes the next one within 3 s,
@@ -64,22 +79,54 @@
 //! small and on time, or the shared part's clock and its echo are off. After
 //! the end `push` says `Over`, which is no failure. A voice that fails ends it.
 //!
-//! **Language.** Today the next transcriber takes over once it is ready; old
-//! lines stay, and their last words (10 s) are heard once more, as they are why
-//! it was changed. The microphone hears the new language from then on. The
-//! shared part has two ways:
-//! - `set_lang`: the last 10 s are heard again, and the lines since then are
-//!   "void". The App keeps those all the same, which is what it does today.
+//! **Language.** Today the next transcriber takes over once it is ready, and all
+//! lines stay, the unsettled words as one, too. Of theirs it hears the last line
+//! once more, from 0.3 s before it, as that is why it was changed; if it ended
+//! more than 10 s ago, only the last 2 s. So the last line is there in both
+//! languages, and none before it. The microphone's hears the new language from
+//! then on, while the old one still writes its last words. The shared part has
+//! two ways:
+//! - `set_lang`: the last 10 s are heard again, on both sides, and the lines
+//!   since then are "void". That is more than today: every line of those 10 s
+//!   would be there twice, on the screen, in the saved text and for Claude.
 //! - `set_lang_from_now`: all lines stay, nothing is heard again, and the words
 //!   may stop for 4.5 s. The question that made the person change the language
 //!   would get no answer.
 //!
-//! So it is `set_lang`, for now; to change that is one line in [`Real`], and one
-//! check goes. Not worse: no line of theirs or the person's is taken back; the
-//! person's aren't there twice; `log.lang` changes with `Lang(Theirs)` and not
-//! before; the words count as another language's (`foreign`) until new ones are
-//! there. `LangFailed` doesn't say why, but `log.lang_problem` does today: the
-//! engine that `run` hands over keeps the reason ([`Quick::why`]).
+//! So it is `set_lang`, for now (one line in [`Real`]), and `run` leaves out what
+//! today isn't heard again. No line is ever taken back, neither theirs nor the
+//! person's.
+//!
+//! *Theirs.* With each `Lang(Theirs)` to another language the unsettled words
+//! become a line, and then the last line of theirs counts, in whichever language
+//! it is. Words of the new language are left out if their middle is more than
+//! 0.3 s before its start and they end no later than 0.3 s after its start: two
+//! engines don't quite agree where a sentence ends. All others are taken whole.
+//! - They begin before that and go on into the last line: taken. A few words are
+//!   then there twice, but none is missing.
+//! - There is no line of theirs yet: nothing is left out. Nor is what the old
+//!   language heard and never wrote, if it is after its last line.
+//! - Unsettled words are treated alike: they may be left out at first and count
+//!   once they go on. Words that are left out replace unsettled ones all the
+//!   same, and are no words of the new language: `foreign` stays, `said` too.
+//! - Changed again before the new one wrote anything that counts: the last line
+//!   is still the same, and is heard once more. Afterwards it is the new one's.
+//!   `Lang` for the language it is in (changed back in time) changes nothing.
+//!
+//! *The person's.* Today no line is there twice, and none is missing. So words
+//! are left out if their middle is before the end of the person's last line and
+//! they end no later than 0.5 s after it. If they go on for longer, there is
+//! something new in them, as the unsettled words were taken off the screen to be
+//! heard again: then they are taken whole.
+//!
+//! Not worse, too: `log.lang` changes with `Lang(Theirs)` and not before; the
+//! words count as another language's (`foreign`) until new ones are there.
+//! `LangFailed` doesn't say why, but `log.lang_problem` does today: the engine
+//! that `run` hands over keeps the reason ([`Quick::why`]).
+//!
+//! One thing is worse, and only the shared part could change it: today a last
+//! line of up to 30 s is heard again. It hears no more than 10 s, and none of a
+//! sentence that began before that: that one is there in the old language only.
 //!
 //! **A transcriber that crashes.** Today theirs ends the interview and says why,
 //! the person's own only that side. The same then. Neither starts it again.
@@ -110,8 +157,10 @@
 //!
 //! `run` returns when it is stopped, the file is over or something ends it.
 //! First the phase is `Stopping`; `stop()` gives the last words, which still
-//! count; what is lost among them is no reason to show. It takes 6 s at most,
-//! also with an engine that hangs, and leaves no engine and no device behind.
+//! count; what is lost among them is no reason to show, nor is a `LangFailed`. A
+//! `Lang` among them counts as ever, for either side: the words after it are
+//! heard again. It takes 6 s at most, also with an engine that hangs, and leaves
+//! no engine and no device behind.
 //! An `Interview` that is dropped is one that is stopped.
 //!
 //! # For whoever builds it, in this order
@@ -142,7 +191,12 @@
 //! `why_nothing_is_heard_is_there_in_both_languages` fails: [`NO_SYSTEM`],
 //! 「OpenWhy 沒有權限聽這台 Mac 播放的聲音。請到「系統設定 > 隱私權與安全性 >
 //! 螢幕與系統錄音」開啟，再重新打開 OpenWhy。」 and [`NO_DEVICE`],
-//! 「找不到麥克風。請接上麥克風，或選另一支。」 [`NO_MIC`] is there.
+//! 「找不到麥克風。請接上麥克風，或選另一支。」 [`NO_MIC`] is there. Still missing are
+//! three why their sound can't be had, for
+//! `why_their_sound_cant_be_had_is_there_in_both_languages`: what [`words`] says
+//! of `NoDevice`, 「找不到螢幕，沒有螢幕就聽不到這台 Mac 播放的聲音。請接上或打開螢幕，再
+//! 試一次。」; "macOS doesn't answer", 「macOS 沒有回應，請再試一次。」; and "the
+//! devices take too long to open", 「開啟收音太久沒有回應，請再試一次。」
 //!
 //! Sound is never written to a file.
 //!

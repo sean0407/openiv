@@ -38,6 +38,10 @@ pub struct Model {
     pub crashes: bool,
     /// As an engine says it of itself.
     pub patience: Option<Duration>,
+    /// It said `Ready`: each that is open is, too.
+    ready: bool,
+    /// Which of them got sound: if one did, the words are of that one.
+    sounds: Vec<usize>,
 }
 
 #[derive(Clone, Default)]
@@ -47,7 +51,11 @@ pub struct Made {
     does: Arc<Mutex<Option<Does>>>,
 }
 
-struct Own(Made);
+struct Own {
+    made: Made,
+    id: usize,
+    ready: bool,
+}
 
 impl Made {
     pub fn engine(&self) -> Arc<dyn Engine> {
@@ -72,11 +80,15 @@ impl Engine for Made {
     fn open(&self, lang: interview_audio::Lang) -> Result<Box<dyn Hearing>> {
         let opens = self.see(|m| m.opens);
         std::thread::sleep(opens);
-        self.set(|m| m.opened.push(lang));
+        let id = {
+            let mut m = self.model.lock().unwrap();
+            m.opened.push(lang);
+            m.opened.len()
+        };
         if let Some(why) = self.see(|m| m.refuses.clone()) {
             bail!("{why}");
         }
-        Ok(Box::new(Own(self.clone())))
+        Ok(Box::new(Own { made: self.clone(), id, ready: false }))
     }
 
     fn load_timeout(&self) -> Duration {
@@ -90,27 +102,38 @@ impl Engine for Made {
 
 impl Hearing for Own {
     fn push(&mut self, samples: &[f32]) -> Result<()> {
-        let mut m = self.0.model.lock().unwrap();
+        let mut m = self.made.model.lock().unwrap();
         m.got.extend(samples);
-        match &mut *self.0.does.lock().unwrap() {
+        if !m.sounds.contains(&self.id) {
+            m.sounds.push(self.id);
+        }
+        match &mut *self.made.does.lock().unwrap() {
             Some(does) => does(&mut m, samples),
             None => Ok(()),
         }
     }
 
     fn poll(&mut self) -> Vec<Heard> {
-        let mut m = self.0.model.lock().unwrap();
+        let mut m = self.made.model.lock().unwrap();
         if m.crashes {
             drop(m);
             panic!("a made-up crash");
         }
-        std::mem::take(&mut m.says)
+        if !m.sounds.is_empty() && !m.sounds.contains(&self.id) {
+            return if m.ready && !std::mem::replace(&mut self.ready, true) { vec![Heard::Ready] } else { vec![] };
+        }
+        let mut says = std::mem::take(&mut m.says);
+        m.ready |= says.contains(&Heard::Ready);
+        if m.ready && !std::mem::replace(&mut self.ready, true) && !says.contains(&Heard::Ready) {
+            says.insert(0, Heard::Ready);
+        }
+        says
     }
 
     fn finish(self: Box<Self>) -> Vec<Heard> {
-        let wait = self.0.see(|m| m.finishes);
+        let wait = self.made.see(|m| m.finishes);
         std::thread::sleep(wait);
-        let mut m = self.0.model.lock().unwrap();
+        let mut m = self.made.model.lock().unwrap();
         let last = std::mem::take(&mut m.last);
         std::mem::take(&mut m.says).into_iter().chain(last).collect()
     }
@@ -119,7 +142,7 @@ impl Hearing for Own {
 impl Drop for Own {
     fn drop(&mut self) {
         // Not poisoned by the crash.
-        self.0.model.lock().unwrap_or_else(|e| e.into_inner()).dropped += 1;
+        self.made.model.lock().unwrap_or_else(|e| e.into_inner()).dropped += 1;
     }
 }
 
