@@ -37,11 +37,13 @@ use crate::interview::vet::{self, Basic, Done, Finding, Vet};
 use crate::interview::voice::{self, Pace, Tone, Trial, Voice};
 use crate::interview::yours::{self, Ask, Choice, Desk, Offer, Pick, Place};
 use crate::interview::{Agreed, Consent, Interview, Lang, Line, Log, Phase, Plan, Source, Who};
+use crate::notice::{self, Now};
 use crate::settings::Settings;
 use crate::tcc::{self, Status};
 
 mod account_view;
 mod facts_view;
+mod notice_view;
 mod score_view;
 
 const ORANGE: Color32 = Color32::from_rgb(0xff, 0x95, 0x00);
@@ -97,6 +99,8 @@ pub struct State {
     #[allow(dead_code)]
     backend: Option<Backend>,
     account: account_view::Desk,
+    /// The privacy notice and the terms are in place of the pages: see `notice_view`.
+    notice: Option<notice_view::Shown>,
     /// The key being typed in; gone once it is in the keychain.
     key: String,
     key_problem: Option<String>,
@@ -761,6 +765,7 @@ impl State {
             shown: false,
             backend: Backend::real(),
             account: account_view::Desk::default(),
+            notice: (to_ask() != Now::Agreed).then(Default::default),
             key: String::new(),
             key_problem: None,
             removing_key: false,
@@ -987,6 +992,8 @@ impl State {
         self.import = self.import.take().filter(|i| i.drafts.is_some());
         self.checking = self.checking.take().filter(|c| c.running.is_some() || c.typing(&self.cards));
         self.again();
+        // Without ticks.
+        self.notice = self.notice.take().map(|_| Default::default());
         self.shown = false;
     }
 
@@ -1252,6 +1259,9 @@ pub fn window(ui: &mut Ui, st: &mut State) {
     if log.as_ref().is_some_and(|l| l.phase != Phase::Listening) {
         st.marking = None;
     }
+    if log.is_none() && noticed(ui, st) {
+        return;
+    }
     // A practice that was being thought of doesn't begin behind another page.
     if log.is_some() || st.import.is_some() || st.looking.is_some() || st.checking.is_some() || st.facts.open {
         (st.asking, st.trial) = (None, None);
@@ -1268,6 +1278,45 @@ pub fn window(ui: &mut Ui, st: &mut State) {
         }
         None => prepare(ui, st),
     }
+}
+
+/// Whether they have agreed, as far as the window goes: one of a script only asks if
+/// it is told to.
+fn to_ask() -> Now {
+    if super::scripted() && notice::made_up().is_none() { Now::Agreed } else { notice::now() }
+}
+
+/// The privacy notice and the terms, in place of all else: then it returns true. Or that
+/// nothing goes without them.
+fn noticed(ui: &mut Ui, st: &mut State) -> bool {
+    let now = to_ask();
+    let Some(shown) = &mut st.notice else {
+        if now != Now::Agreed {
+            let frame = egui::Frame::NONE.fill(theme::pal(ui).sidebar).inner_margin(Margin { left: 16, right: 16, top: 4, bottom: 8 });
+            if egui::Panel::top("interview-notice").frame(frame).show(ui, |ui| notice_view::strip(ui, now)).inner {
+                st.notice = Some(Default::default());
+            }
+        }
+        return false;
+    };
+    // They agreed to these, and it is used: nothing has changed.
+    let now = if now == Now::Agreed { Now::Ask { again: false } } else { now };
+    let real = notice::real();
+    match notice_view::page(ui, shown, now, &real.texts()) {
+        Some(notice_view::Click::Agree) => match real.agree(shown.ticked, st.backend.as_ref().is_some_and(|b| b.account().signed_in())) {
+            Ok(()) => {
+                st.notice = None;
+                st.refresh();
+            }
+            Err(e) => {
+                eprintln!("rec: agreement.json can't be written: {e:#}");
+                shown.unsaved = true;
+            }
+        },
+        Some(notice_view::Click::NotNow) => st.notice = None,
+        None => {}
+    }
+    true
 }
 
 fn status(ui: &mut Ui, log: &Log) {
@@ -3518,10 +3567,19 @@ fn account(st: &mut State) {
 /// The key, the model and the money; with a service the account, and no money.
 fn claude(ui: &mut Ui, st: &mut State) {
     account(st);
+    if st.backend.is_some() && notice::real().left_behind() {
+        warning(ui, t(notice::LEFT_BEHIND));
+        ui.add_space(6.0);
+    }
     w::card(ui, |ui| {
         if let Some(b) = &st.backend {
-            if let Some(signed_in) = account_view::show(ui, &mut st.account.shown).and_then(|c| st.account.act(c, b)) {
-                st.has_key = signed_in;
+            match account_view::show(ui, &mut st.account.shown) {
+                Some(account_view::Click::SignIn) if notice::at_the_door() != Now::Agreed => st.notice = Some(Default::default()),
+                click => {
+                    if let Some(signed_in) = click.and_then(|c| st.account.act(c, b)) {
+                        st.has_key = signed_in;
+                    }
+                }
             }
         } else if st.has_key {
             w::row(ui, "API key: in the keychain", |ui| {
@@ -3632,7 +3690,7 @@ fn suggests(ui: &mut Ui, c: &Shown, sent: &[Card]) -> bool {
         // It is trying again.
         Ai::Failed(_) if c.thinking => {}
         Ai::Failed(e) => trouble(ui, silent(e)),
-        Ai::Stopped(e) if Trouble::says(e) => trouble(ui, t(e).into()),
+        Ai::Stopped(e) if Trouble::says(e) => trouble(ui, t(notice::while_it_runs(e)).into()),
         Ai::Stopped(e) => trouble(ui, tf("Claude is off: {}", &[&t(e)])),
     }
     let mut more = false;

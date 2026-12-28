@@ -2,13 +2,44 @@
 //! of cards. Reading happens on this Mac, and the person sees and can change
 //! the text before Claude gets it. A draft's points each come with the words
 //! they were made from, which must be in the text.
+//!
+//! What a file names elsewhere (a picture, a style sheet, a template) is never fetched,
+//! as that would tell somebody that it was opened, before the person agreed to anything:
+//!
+//! - `textutil` reads Word, RTF and OpenDocument. Its manual has `-noload`, "do not load subsidiary
+//!   resources", under the options for HTML and WebArchive only, and says nothing about the
+//!   other kinds: neither that they fetch nor that they don't. Without `-format` it goes
+//!   by what is in the file, so a page that is called `cv.docx` is read as a page.
+//! - So the kind is said each time (`-format`), by the file's first bytes ([`format_of`]): HTML and
+//!   anything unknown is refused with "This can't be read here. Paste the text instead.", and `-noload` stays.
+//! - And it always runs by [`without_network`]: `/usr/bin/sandbox-exec` with a profile that denies
+//!   `network*` to it and to what it starts. If that isn't there or doesn't work, the file
+//!   can't be read; it never runs without. Text can still be pasted.
+//!
+//! Known limits
+//!
+//! - Apple calls `sandbox-exec` deprecated and its profiles unsupported. That it works on the
+//!   macOS of today is only shown by the tests here, which run on macOS 26: whoever uses
+//!   another version, look at `nothing_gets_out_of_without_network` there.
+//! - It holds `textutil` itself, not another process of macOS that it might ask to fetch
+//!   something. Nothing says that it does.
+//! - A real `.doc` that names something elsewhere can't be made here. By hand on a Mac, once for
+//!   each macOS: in Word, insert a picture by "Link to File" from `http://127.0.0.1:8000/a.png`,
+//!   save as .doc, `python3 -m http.server` with that picture beside it for saving; then empty its
+//!   log, choose the file in the App, and see that nothing was asked for.
+//! - A PDF is read by PDFKit in the App, outside of all this. Its documentation doesn't say
+//!   whether taking the text out can fetch anything. By hand: the same with a PDF that has a remote
+//!   reference.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use objc2::msg_send;
 use objc2::rc::{Allocated, Retained};
 use objc2::runtime::{AnyClass, AnyObject};
@@ -20,6 +51,7 @@ use super::cards::Card;
 use super::coach::{Setup, holds, letters, plain};
 use super::service::Kind;
 use super::{Wake, once, secrets};
+use crate::notice;
 
 /// Letters that go to Claude at most.
 pub const ROOM: usize = 30_000;
@@ -53,7 +85,12 @@ pub fn read_file(path: &Path) -> Result<Page> {
     let kind = path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_lowercase();
     let text = match kind.as_str() {
         "pdf" => pdf(path)?,
-        "docx" | "doc" | "rtf" | "odt" => textutil(&["-convert", "txt", "-stdout"], Some(path), None)?,
+        "docx" | "doc" | "rtf" | "odt" => {
+            let mut first = vec![];
+            std::fs::File::open(path).and_then(|f| f.take(8).read_to_end(&mut first)).context("The file can't be read.")?;
+            let format = format_of(&kind, &first).context(NOT_HERE)?;
+            textutil(&["-convert", "txt", "-stdout", "-noload", "-format", format], Some(path), None)?
+        }
         "txt" | "md" | "text" => words(&std::fs::read(path).context("The file can't be read.")?)?,
         _ => bail!("Only PDF, Word and text files can be read."),
     };
@@ -92,6 +129,7 @@ pub fn read_url(url: &str) -> Result<Page> {
     let mut at = url;
     for _ in 0..6 {
         allowed(&at)?;
+        notice::may_go("GET", &at).map_err(|why| anyhow!(why.text()))?;
         let out = Command::new("/usr/bin/curl")
             .args(["-q", "-g", "-sS", "--proto", "=http,https", "--max-time", "20", "--max-filesize", &BYTES.to_string(), "-w", "%{http_code}\n%{content_type}\n%{redirect_url}", "-o"])
             .arg(&to.0)
@@ -148,9 +186,32 @@ impl Drop for Temp {
     }
 }
 
-/// macOS's own converter.
+/// What `textutil` is to take a file for that is called `kind` and begins with `first`. None: it
+/// is something else.
+fn format_of(kind: &str, first: &[u8]) -> Option<&'static str> {
+    match first {
+        [b'P', b'K', 3, 4, ..] => Some(if kind == "odt" { "odt" } else { "docx" }),
+        [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1, ..] => Some("doc"),
+        _ => first.starts_with(b"{\\rtf").then_some("rtf"),
+    }
+}
+
+/// Runs a program that gets to no network, nor does what it starts.
+fn without_network(program: &str) -> Command {
+    let mut c = Command::new("/usr/bin/sandbox-exec");
+    c.args(["-p", "(version 1)(allow default)(deny network*)", program]);
+    c
+}
+
+/// Whatever is wrong, there is always this way.
+const NOT_HERE: &str = "This can't be read here. Paste the text instead.";
+
+/// A long file takes a few seconds.
+const PATIENCE: Duration = Duration::from_secs(30);
+
+/// macOS's own converter. Whatever is wrong with it or its sandbox, they can paste the text.
 fn textutil(args: &[&str], file: Option<&Path>, input: Option<&Path>) -> Result<String> {
-    let mut c = Command::new("/usr/bin/textutil");
+    let mut c = without_network("/usr/bin/textutil");
     c.args(args);
     if let Some(f) = file {
         // A path that begins with "-" isn't an option.
@@ -160,9 +221,30 @@ fn textutil(args: &[&str], file: Option<&Path>, input: Option<&Path>) -> Result<
         Some(p) => Stdio::from(std::fs::File::open(p)?),
         None => Stdio::null(),
     });
-    let out = c.output().context("textutil")?;
-    ensure!(out.status.success() && !out.stdout.is_empty(), "The file can't be read.");
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    read_out(c, PATIENCE)
+}
+
+/// What it writes, if it ends well and in time.
+fn read_out(mut c: Command, patience: Duration) -> Result<String> {
+    let mut child = c.stdout(Stdio::piped()).stderr(Stdio::null()).spawn().context(NOT_HERE)?;
+    let mut out = child.stdout.take().context(NOT_HERE)?;
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        let mut all = vec![];
+        let _ = tx.send(out.read_to_end(&mut all).map(|_| all));
+    });
+    let all = rx.recv_timeout(patience);
+    if all.is_err() {
+        let _ = child.kill();
+    }
+    let status = child.wait().context(NOT_HERE)?;
+    match all {
+        Ok(Ok(all)) if status.success() && !all.is_empty() => Ok(String::from_utf8_lossy(&all).into_owned()),
+        _ => {
+            eprintln!("rec: textutil: {status}");
+            bail!(NOT_HERE)
+        }
+    }
 }
 
 pub(super) fn words(b: &[u8]) -> Result<String> {
@@ -800,6 +882,7 @@ mod tests {
 
     /// Answers every call with `reply`.
     fn server(reply: String) -> String {
+        crate::notice::for_tests::agreed();
         use std::io::{Read, Write};
         let s = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/", s.local_addr().unwrap());
@@ -933,13 +1016,14 @@ mod tests {
     fn read_raw(path: &Path) -> String {
         match path.extension().unwrap().to_str().unwrap() {
             "pdf" => pdf(path).unwrap(),
-            "docx" => textutil(&["-convert", "txt", "-stdout"], Some(path), None).unwrap(),
+            "docx" => textutil(&["-convert", "txt", "-stdout", "-format", "docx", "-noload"], Some(path), None).unwrap(),
             _ => std::fs::read_to_string(path).unwrap(),
         }
     }
 
     /// Like `server`, and keeps what it was asked.
     fn hearing(reply: String) -> (String, Arc<Mutex<Vec<String>>>) {
+        crate::notice::for_tests::agreed();
         use std::io::{Read, Write};
         let s = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let (url, asked) = (format!("http://{}/", s.local_addr().unwrap()), Arc::<Mutex<Vec<String>>>::default());
@@ -954,7 +1038,7 @@ mod tests {
                     let text = String::from_utf8_lossy(&got);
                     let whole = text.split_once("\r\n\r\n").is_some_and(|(head, body)| {
                         let long = head.lines().find_map(|l| l.to_lowercase().strip_prefix("content-length:").and_then(|n| n.trim().parse::<usize>().ok()));
-                        long.is_some_and(|n| body.len() >= n)
+                        long.is_none_or(|n| body.len() >= n)
                     });
                     if n == 0 || whole {
                         break;
@@ -965,6 +1049,162 @@ mod tests {
             }
         });
         (url, asked)
+    }
+
+    /// See `notice`.
+    #[test]
+    fn no_page_and_no_resume_goes_anywhere_before_they_agree() {
+        use crate::notice::{Stop, for_tests::alone};
+        let a = alone();
+        let page = format!("HTTP/1.1 200 OK\r\ncontent-type: text/plain; charset=utf-8\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{CV}", CV.len());
+        let (url, asked) = hearing(page.clone());
+        assert_eq!(read_url(&url).map(|_| ()).unwrap_err().to_string(), Stop::Unagreed.text());
+        for memory in [false, true] {
+            let book = std::env::temp_dir().join(format!("openwhy-import-notice-{}.json", std::process::id()));
+            let o = Organizer::with(Setup { url: url.clone(), book, key: Box::new(|| Ok(Some("k".into()))), service: None }, CV.into(), memory, Arc::new(|| {}));
+            let t = std::time::Instant::now();
+            while o.found().state == State::Working && t.elapsed().as_secs() < 10 {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert_eq!(o.found().state, State::Failed(Stop::Unagreed.text().into()));
+        }
+        assert!(asked.lock().unwrap().is_empty());
+        // What is on this Mac is read all the same.
+        let file = std::env::temp_dir().join(format!("openwhy-notice-{}.txt", std::process::id()));
+        std::fs::write(&file, CV).unwrap();
+        assert!(read_file(&file).unwrap().text.contains("架構師"));
+        std::fs::remove_file(&file).unwrap();
+        a.agree();
+        assert!(read_url(&server(page)).unwrap().text.contains("架構師"));
+    }
+
+    /// These parts as a zip file, which is what docx and odt are.
+    fn zipped(parts: &[(&str, String)]) -> Vec<u8> {
+        let crc = |b: &[u8]| !b.iter().fold(!0u32, |c, b| (0..8).fold(c ^ *b as u32, |c, _| if c & 1 == 1 { c >> 1 ^ 0xedb8_8320 } else { c >> 1 }));
+        let (mut out, mut list) = (vec![], vec![]);
+        for (name, text) in parts {
+            // Version, flags, not compressed, no time, 1980; the sum, both sizes, the lengths of the name and of nothing.
+            let mut about = [20u16, 0, 0, 0, 0x21].map(u16::to_le_bytes).concat();
+            about.extend([crc(text.as_bytes()), text.len() as u32, text.len() as u32].map(u32::to_le_bytes).concat());
+            about.extend([name.len() as u16, 0].map(u16::to_le_bytes).concat());
+            list.extend([&b"PK\x01\x02\x14\0"[..], &about, &[0; 10], &(out.len() as u32).to_le_bytes(), name.as_bytes()].concat());
+            out.extend([&b"PK\x03\x04"[..], &about, name.as_bytes(), text.as_bytes()].concat());
+        }
+        let (n, at) = ((parts.len() as u16).to_le_bytes(), out.len() as u32);
+        let end = [&b"PK\x05\x06\0\0\0\0"[..], &n, &n, &(list.len() as u32).to_le_bytes(), &at.to_le_bytes(), &[0; 2]].concat();
+        out.extend([list, end].concat());
+        out
+    }
+
+    const LETTERS: &str = "Lead engineer of a made-up company, eight people, three million documents a month";
+
+    /// Real ones, which name a picture and a template at `url`.
+    fn naming(url: &str) -> Vec<(&'static str, Vec<u8>)> {
+        const HEAD: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>";
+        const DOC: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+        const W: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+        const TYPES: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml";
+        let links = |all: &[(&str, &str, &str, bool)]| {
+            let each: String = all.iter().map(|(id, kind, to, out)| format!("<Relationship Id=\"{id}\" Type=\"{DOC}/{kind}\" Target=\"{to}\"{}/>", if *out { " TargetMode=\"External\"" } else { "" })).collect();
+            format!("{HEAD}<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">{each}</Relationships>")
+        };
+        let (picture, template) = (format!("{url}a.png"), format!("{url}a.dotx"));
+        let docx = zipped(&[
+            ("[Content_Types].xml", format!("{HEAD}<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/word/document.xml\" ContentType=\"{TYPES}.document.main+xml\"/><Override PartName=\"/word/settings.xml\" ContentType=\"{TYPES}.settings+xml\"/></Types>")),
+            ("_rels/.rels", links(&[("rId1", "officeDocument", "word/document.xml", false)])),
+            ("word/_rels/document.xml.rels", links(&[("rId1", "image", &picture, true), ("rId2", "settings", "settings.xml", false)])),
+            ("word/_rels/settings.xml.rels", links(&[("rId1", "attachedTemplate", &template, true)])),
+            ("word/settings.xml", format!("{HEAD}<w:settings xmlns:w=\"{W}\" xmlns:r=\"{DOC}\"><w:attachedTemplate r:id=\"rId1\"/></w:settings>")),
+            ("word/document.xml", format!("{HEAD}<w:document xmlns:w=\"{W}\" xmlns:r=\"{DOC}\" xmlns:v=\"urn:schemas-microsoft-com:vml\" xmlns:wp=\"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:pic=\"http://schemas.openxmlformats.org/drawingml/2006/picture\"><w:body><w:p><w:r><w:t>{LETTERS}</w:t></w:r></w:p><w:p><w:r><w:pict><v:shape style=\"width:9pt;height:9pt\"><v:imagedata r:id=\"rId1\" r:href=\"rId1\"/></v:shape></w:pict></w:r><w:r><w:drawing><wp:inline><wp:extent cx=\"9525\" cy=\"9525\"/><wp:docPr id=\"1\" name=\"a\"/><a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/picture\"><pic:pic><pic:nvPicPr><pic:cNvPr id=\"1\" name=\"a\"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:link=\"rId1\"/></pic:blipFill><pic:spPr/></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p></w:body></w:document>")),
+        ]);
+        let odt = zipped(&[
+            ("mimetype", "application/vnd.oasis.opendocument.text".into()),
+            ("META-INF/manifest.xml", format!("{HEAD}<manifest:manifest xmlns:manifest=\"urn:oasis:names:tc:opendocument:xmlns:manifest:1.0\"><manifest:file-entry manifest:full-path=\"/\" manifest:media-type=\"application/vnd.oasis.opendocument.text\"/><manifest:file-entry manifest:full-path=\"content.xml\" manifest:media-type=\"text/xml\"/></manifest:manifest>")),
+            ("content.xml", format!("{HEAD}<office:document-content xmlns:office=\"urn:oasis:names:tc:opendocument:xmlns:office:1.0\" xmlns:text=\"urn:oasis:names:tc:opendocument:xmlns:text:1.0\" xmlns:draw=\"urn:oasis:names:tc:opendocument:xmlns:drawing:1.0\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" office:version=\"1.2\"><office:body><office:text><text:p>{LETTERS}</text:p><text:p><draw:frame><draw:image xlink:href=\"{picture}\" xlink:type=\"simple\" xlink:show=\"embed\" xlink:actuate=\"onLoad\"/></draw:frame></text:p></office:text></office:body></office:document-content>")),
+        ]);
+        let rtf = format!("{{\\rtf1\\ansi{{\\*\\template {template}}}{{\\fonttbl\\f0 Helvetica;}}\\f0 {LETTERS}\\par{{\\field{{\\*\\fldinst INCLUDEPICTURE \"{picture}\" \\\\* MERGEFORMAT \\\\d}}{{\\fldrslt }}}}\\par}}");
+        vec![("docx", docx), ("odt", odt), ("rtf", rtf.clone().into_bytes()), ("doc", rtf.into_bytes())]
+    }
+
+    fn reading(kind: &str, bytes: &[u8]) -> Result<Page> {
+        let file = std::env::temp_dir().join(format!("openwhy-names-{}.{kind}", std::process::id()));
+        std::fs::write(&file, bytes).unwrap();
+        let r = read_file(&file);
+        std::fs::remove_file(&file).unwrap();
+        // It may be asked for a little later.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        r
+    }
+
+    #[test]
+    fn a_file_makes_nobody_fetch_what_it_names() {
+        let (url, asked) = hearing("HTTP/1.1 404 Not Found\r\nconnection: close\r\ncontent-length: 0\r\n\r\n".into());
+        for (kind, bytes) in naming(&url) {
+            assert!(reading(kind, &bytes).unwrap().text.contains("three million documents"), "{kind} is read");
+            assert!(asked.lock().unwrap().is_empty(), "{kind}: {:?}", asked.lock().unwrap());
+        }
+        // A page that only says it is a document.
+        let page = format!("<html><head><link rel=stylesheet href=\"{url}a.css\"></head><body><img src=\"{url}a.png\"><p>{LETTERS}</p></body></html>");
+        for kind in ["doc", "rtf", "odt", "docx"] {
+            let said = reading(kind, page.as_bytes()).map(|p| p.text).map_err(|e| e.to_string());
+            assert!(asked.lock().unwrap().is_empty(), "{kind}: {:?}", asked.lock().unwrap());
+            assert_eq!(said, Err("This can't be read here. Paste the text instead.".into()), "{kind}");
+        }
+    }
+
+    #[test]
+    fn a_file_is_what_it_begins_with_or_nothing() {
+        const OLE: &[u8] = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1 and more";
+        for (kind, first, is) in [
+            ("docx", &b"PK\x03\x04 and more"[..], Some("docx")), ("odt", b"PK\x03\x04 and more", Some("odt")), ("doc", OLE, Some("doc")), ("rtf", b"{\\rtf1\\ansi", Some("rtf")),
+            // Often called something else.
+            ("doc", b"{\\rtf1\\ansi", Some("rtf")), ("doc", b"PK\x03\x04 and more", Some("docx")), ("docx", OLE, Some("doc")),
+        ] {
+            assert_eq!(format_of(kind, first), is, "{kind} {first:?}");
+        }
+        for first in [&b"<html>"[..], b" <!DOCTYPE html>", b"\xef\xbb\xbf<html>", b"<?xml version=\"1.0\"?>", b"bplist00", b"From: x\nContent-Type: text/html", b"Lead engineer", b"PK\x05\x06", b"P", b""] {
+            for kind in ["doc", "docx", "rtf", "odt"] {
+                assert_eq!(format_of(kind, first), None, "{kind} {first:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn without_network_is_a_sandbox_and_nothing_less() {
+        let c = without_network("/usr/bin/textutil");
+        assert_eq!(c.get_program(), "/usr/bin/sandbox-exec");
+        assert_eq!(c.get_args().collect::<Vec<_>>(), ["-p", "(version 1)(allow default)(deny network*)", "/usr/bin/textutil"]);
+    }
+
+    #[test]
+    fn a_sandbox_that_is_missing_refuses_or_hangs_says_what_to_do() {
+        let sh = |what: &str| {
+            let mut c = Command::new("/bin/sh");
+            c.args(["-c", what]);
+            c
+        };
+        let t = std::time::Instant::now();
+        for c in [Command::new("/usr/bin/program-that-is-not-there"), sh("echo sandbox_apply >&2; exit 71"), sh("echo half; exit 1"), sh("true"), sh("exec sleep 60")] {
+            assert_eq!(read_out(c, Duration::from_millis(500)).unwrap_err().to_string(), "This can't be read here. Paste the text instead.");
+        }
+        assert!(t.elapsed() < Duration::from_secs(20));
+        assert_eq!(read_out(sh("echo ok"), PATIENCE).unwrap(), "ok\n");
+    }
+
+    /// That it does on this macOS what it is for.
+    #[test]
+    fn nothing_gets_out_of_without_network() {
+        let (url, asked) = hearing("HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: 2\r\n\r\nok".into());
+        let get = |mut c: Command| c.args(["-q", "-sS", "--max-time", "5", &url]).output().unwrap();
+        assert_eq!(get(Command::new("/usr/bin/curl")).stdout, b"ok", "it is there");
+        asked.lock().unwrap().clear();
+        assert!(!get(without_network("/usr/bin/curl")).status.success());
+        // Nor what it starts.
+        let mut c = without_network("/bin/sh");
+        assert!(!c.args(["-c", "/usr/bin/curl -q -sS --max-time 5 \"$0\"", &url]).output().unwrap().status.success());
+        assert!(asked.lock().unwrap().is_empty(), "{:?}", asked.lock().unwrap());
+        // And the rest works.
+        assert_eq!(without_network("/bin/echo").arg("ok").output().unwrap().stdout, b"ok\n");
     }
 
     #[test]

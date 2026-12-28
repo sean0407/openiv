@@ -173,6 +173,7 @@ const OUT: Fail = (401, "signed_out");
 
 impl Fake {
     pub fn new() -> Fake {
+        crate::notice::for_tests::agreed();
         static N: AtomicUsize = AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!("openwhy-service-{}-{}", std::process::id(), N.fetch_add(1, SeqCst)));
         let _ = std::fs::remove_dir_all(&dir);

@@ -148,6 +148,7 @@
 //!   `NoConnection` for every error of the network, no answer in time and one that
 //!   breaks off; `Other` for the rest; and `Late`, `Cancelled`, `Refused`, `Keychain`
 //!   (`account`), `Running` and `NotYours` (below); then `Locked`, `Unsure` and `Deleted`.
+//!   `Unmarked` and `Notice` are in `notice`.
 //! - For good, in an interview (`Stopped`): the first four and `Conflict`. The rest is
 //!   `Failed`: the next question is asked.
 //!
@@ -174,6 +175,7 @@ use super::cards::Card;
 use super::claude::{self, Call, Key, Out, Reply};
 use super::coach::{self, Setup};
 use super::{Source, address, budget};
+use crate::notice::{self, Stop};
 
 /// Where the service is, without a slash at the end.
 #[derive(Clone, Debug, PartialEq)]
@@ -253,6 +255,10 @@ pub enum Trouble {
     /// Whether the account is deleted.
     Unsure,
     Deleted,
+    /// What they agreed to can't be marked as used, so nobody is signed in: see `notice`.
+    Unmarked,
+    /// It never went, as they haven't agreed: see `notice`.
+    Notice(Stop),
 }
 
 /// What nothing says any more: a check looks out for it.
@@ -283,6 +289,8 @@ impl Trouble {
             Trouble::Locked => "The sign-in can't be read from this Mac's keychain. Allow OpenWhy to use it, then try again.",
             Trouble::Unsure => "The account may already be deleted. Try again in a moment, or sign in again to see.",
             Trouble::Deleted => "The account is deleted.",
+            Trouble::Unmarked => "What you agreed to can't be updated on this Mac, so you aren't signed in. Check that the disk isn't full, and try again.",
+            Trouble::Notice(why) => why.text(),
         }
     }
 
@@ -300,7 +308,7 @@ impl Trouble {
     /// say all there is to say.
     pub fn says(text: &str) -> bool {
         use Trouble::*;
-        [SignedOut, NoneLeft, DailyLimit, SpendLimit, TooFast(Duration::ZERO), Conflict, TooLarge, AiFailed, Unavailable, NoConnection, Other, Keychain, Locked].iter().any(|t| t.text() == text || t.elsewhere() == text)
+        [SignedOut, NoneLeft, DailyLimit, SpendLimit, TooFast(Duration::ZERO), Conflict, TooLarge, AiFailed, Unavailable, NoConnection, Other, Keychain, Locked, Notice(Stop::Unagreed), Notice(Stop::Unfinished)].iter().any(|t| t.text() == text || t.elsewhere() == text)
     }
 
     /// What this reply, which is no good one, means.
@@ -330,7 +338,7 @@ impl Trouble {
     fn as_said(&self, text: &str) -> claude::Trouble {
         let text = text.to_string();
         match self {
-            Trouble::SignedOut | Trouble::NoneLeft | Trouble::DailyLimit | Trouble::SpendLimit | Trouble::Conflict => claude::Trouble::Never(text),
+            Trouble::SignedOut | Trouble::NoneLeft | Trouble::DailyLimit | Trouble::SpendLimit | Trouble::Conflict | Trouble::Notice(_) => claude::Trouble::Never(text),
             Trouble::TooFast(wait) => claude::Trouble::Later(*wait, text),
             _ => claude::Trouble::Later(Duration::from_secs(1), text),
         }
@@ -649,7 +657,7 @@ impl Backend {
     fn send_ends(&self, stop: &dyn Fn() -> bool) {
         for n in self.notes().iter().filter(|n| n.owed) {
             // Without a connection the others won't get there either.
-            if stop() || matches!(self.finish(&n.id, stop), Err(Trouble::NoConnection | Trouble::SignedOut)) {
+            if stop() || matches!(self.finish(&n.id, stop), Err(Trouble::NoConnection | Trouble::SignedOut | Trouble::Notice(_))) {
                 break;
             }
         }
@@ -698,10 +706,13 @@ impl Backend {
     /// At once nobody is signed in on this Mac. Then it ends what is open, and tells
     /// the service.
     pub fn sign_out(&self) -> Result<(), Trouble> {
-        let kept = self.account().leave();
-        let had = kept.as_ref().ok().cloned().flatten();
-        self.end_all(true, |_| self.account().of(&had));
-        self.account().log_out(kept)
+        let _ = notice::use_up();
+        notice::leaving(|| {
+            let kept = self.account().leave();
+            let had = kept.as_ref().ok().cloned().flatten();
+            self.end_all(true, |_| self.account().of(&had));
+            self.account().log_out(kept)
+        })
     }
 
     /// Who is signed in. After a deletion that nobody knows about, that also says
@@ -722,6 +733,12 @@ impl Backend {
         r
     }
 
+    /// The same for somebody who is about to delete it, also without having agreed to
+    /// the notice.
+    pub fn who_leaves(&self) -> Result<Me, Trouble> {
+        notice::leaving(|| self.me())
+    }
+
     /// Whether the account may be deleted: `me` finds out.
     pub fn unsure(&self) -> bool {
         self.it.unsure.load(SeqCst)
@@ -734,41 +751,44 @@ impl Backend {
 
     /// `unsure` is called if it has to find out whether it is deleted.
     pub fn delete_or_ask(&self, me: &Me, typed: &str, unsure: &dyn Fn()) -> Result<(), Trouble> {
-        if !same_address(typed, &me.email) {
-            return Err(Trouble::NotYours);
-        }
-        // None begins meanwhile.
-        let turns = [Kind::Interview, Kind::Practice].map(|k| self.it.opening[k as usize].try_lock());
-        if turns.iter().any(|t| matches!(t, Err(TryLockError::WouldBlock))) || self.running() {
-            return Err(Trouble::Running);
-        }
-        let began = Instant::now();
-        let (trouble, lost) = match self.account().ask_for("DELETE", "/v1/me", Some(&json!({"confirm": me.email})), &|| false) {
-            Ok(r) if (200..300).contains(&r.status) => {
-                self.clear();
-                return Ok(());
+        notice::leaving(|| {
+            if !same_address(typed, &me.email) {
+                return Err(Trouble::NotYours);
             }
-            Ok(r) if r.status >= 500 || r.status == 408 => (Trouble::said(&r), false),
-            Ok(r) => return Err(Trouble::said(&r)),
-            Err((t, false)) => return Err(t),
-            Err((t, true)) => (t, true),
-        };
-        self.it.unsure.store(true, SeqCst);
-        unsure();
-        if lost {
-            // It may still be at it.
-            let _ = nap(AT_IT.saturating_sub(began.elapsed()), &|| false);
-        }
-        match self.me() {
-            Ok(_) => Err(trouble),
-            Err(Trouble::Deleted) => Ok(()),
-            Err(t) => Err(t),
-        }
+            // None begins meanwhile.
+            let turns = [Kind::Interview, Kind::Practice].map(|k| self.it.opening[k as usize].try_lock());
+            if turns.iter().any(|t| matches!(t, Err(TryLockError::WouldBlock))) || self.running() {
+                return Err(Trouble::Running);
+            }
+            let began = Instant::now();
+            let (trouble, lost) = match self.account().ask_for("DELETE", "/v1/me", Some(&json!({"confirm": me.email})), &|| false) {
+                Ok(r) if (200..300).contains(&r.status) => {
+                    self.clear();
+                    return Ok(());
+                }
+                Ok(r) if r.status >= 500 || r.status == 408 => (Trouble::said(&r), false),
+                Ok(r) => return Err(Trouble::said(&r)),
+                Err((t, false)) => return Err(t),
+                Err((t, true)) => (t, true),
+            };
+            self.it.unsure.store(true, SeqCst);
+            unsure();
+            if lost {
+                // It may still be at it.
+                let _ = nap(AT_IT.saturating_sub(began.elapsed()), &|| false);
+            }
+            match self.me() {
+                Ok(_) => Err(trouble),
+                Err(Trouble::Deleted) => Ok(()),
+                Err(t) => Err(t),
+            }
+        })
     }
 
     /// The account is deleted: nothing of it is left here.
     fn clear(&self) {
         self.it.unsure.store(false, SeqCst);
+        let _ = notice::use_up();
         self.account().forget();
         *self.it.prep.lock().unwrap() = None;
         let _disk = self.it.disk.lock().unwrap();
@@ -1055,6 +1075,14 @@ mod tests {
         assert_eq!(lines.len(), ALL.len() * 2);
         for (trouble, words) in ALL.iter().zip(lines.chunks(2)) {
             assert_eq!((trouble.text(), crate::i18n::translate(true, trouble.text())), (words[0], words[1]), "{trouble:?}");
+        }
+    }
+
+    /// See `notice`: it won't be any better in a moment.
+    #[test]
+    fn what_wasnt_agreed_to_isnt_tried_again() {
+        for stop in [crate::notice::Stop::Unagreed, crate::notice::Stop::Unfinished] {
+            assert!(matches!(Trouble::Notice(stop).in_a_call(), claude::Trouble::Never(why) if why == stop.text()));
         }
     }
 

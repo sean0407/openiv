@@ -68,6 +68,7 @@ use serde_json::{Value, json};
 
 use super::claude::{Client, Lost, Reply};
 use super::service::{Service, Trouble};
+use crate::notice;
 
 /// The service answers within 8 seconds, or not at all.
 const PATIENCE: Duration = Duration::from_secs(10);
@@ -223,6 +224,7 @@ impl Account {
 
     /// `open` shows an address in the browser. Takes as long as the person does.
     pub fn sign_in(&self, open: &dyn Fn(&str) -> Result<()>, patience: Duration, stop: &AtomicBool) -> Result<(), Trouble> {
+        notice::may_sign_in().map_err(Trouble::Notice)?;
         let end = Instant::now() + patience;
         let listener = TcpListener::bind("127.0.0.1:0").and_then(|l| l.set_nonblocking(true).map(|_| l)).map_err(|_| Trouble::Refused)?;
         let port = listener.local_addr().map_err(|_| Trouble::Refused)?.port();
@@ -235,6 +237,8 @@ impl Account {
             let r = self.fetch("POST", "/v1/auth/token", None, Some(&body), &|| stop.load(SeqCst))?;
             match r.status {
                 200 => {
+                    // Before anything of it is kept: see `notice`.
+                    notice::use_up().map_err(|_| Trouble::Unmarked)?;
                     let kept = Kept::read(&r.body).ok_or(Trouble::Other)?;
                     let mut state = self.state();
                     // The code is used up: it goes in, whoever else is at it.
@@ -313,7 +317,7 @@ impl Account {
     pub(super) fn ask_for(&self, method: &str, path: &str, body: Option<&Value>, stop: &dyn Fn() -> bool) -> Result<Reply, (Trouble, bool)> {
         let mut access = self.access().map_err(|t| (t, false))?;
         for last in [false, true] {
-            let r = self.0.client.fetch(method, path, Some(&access), body, PATIENCE, stop).map_err(|l| (why(l), l != Lost::Unsent))?;
+            let r = self.0.client.fetch(method, path, Some(&access), body, PATIENCE, stop).map_err(|l| (why(l), matches!(l, Lost::Maybe | Lost::Stopped)))?;
             if r.status != 401 {
                 return Ok(r);
             }
@@ -372,7 +376,8 @@ impl Account {
                 Err(t)
             }
         };
-        state.failed = r.as_ref().err().cloned();
+        // What wasn't let go says nothing to somebody who is signing out: see `notice`.
+        state.failed = r.as_ref().err().filter(|t| !matches!(t, Trouble::Notice(_))).cloned();
         self.0.renewals.fetch_add(1, SeqCst);
         r
     }
@@ -521,7 +526,7 @@ impl Account {
                 }
                 Err(Lost::Maybe) if !last => continue,
                 Err(Lost::Maybe) => Err(Trouble::SignedOut),
-                Err(_) => Err(Trouble::NoConnection),
+                Err(l) => Err(why(l)),
             };
         }
         Err(Trouble::SignedOut)
@@ -533,7 +538,11 @@ impl Account {
 }
 
 fn why(l: Lost) -> Trouble {
-    if l == Lost::Stopped { Trouble::Cancelled } else { Trouble::NoConnection }
+    match l {
+        Lost::Stopped => Trouble::Cancelled,
+        Lost::Notice(why) => Trouble::Notice(why),
+        Lost::Unsent | Lost::Maybe => Trouble::NoConnection,
+    }
 }
 
 /// Waits, unless `stop` says so.
@@ -644,8 +653,8 @@ fn random() -> String {
     b.iter().map(|b| ABC[(b & 63) as usize] as char).collect()
 }
 
-/// S256 of RFC 7636.
-fn challenge(verifier: &str) -> String {
+/// S256 of RFC 7636: the SHA-256 in 43 letters.
+pub(crate) fn challenge(verifier: &str) -> String {
     unsafe extern "C" {
         fn CC_SHA256(data: *const u8, len: u32, out: *mut u8) -> *mut u8;
     }

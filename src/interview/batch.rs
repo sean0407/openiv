@@ -328,6 +328,21 @@ mod tests {
         Ok(Some(format!(" {KEY}\n")))
     }
 
+    /// See `notice`.
+    #[test]
+    fn nothing_is_asked_before_they_agree() {
+        let a = crate::notice::for_tests::alone();
+        let f = Folder::new(&["你怎麼處理幻覺？"]);
+        let s = Stand::new(&["Q: 幻覺\n- [1] 準確率 92%"]);
+        let (said, end, _) = f.run(&[f.question("a", "甲卡", "zh-TW", 200.0)], 1.0, &s, key());
+        assert!(end.is_err() && said.contains(crate::notice::Stop::Unagreed.text()), "{said}");
+        assert!(s.asked().is_empty() && said.contains("US$0.00000 of"), "{said}");
+        a.agree();
+        let f = Folder::new(&["你怎麼處理幻覺？"]);
+        let (said, end, _) = f.run(&[f.question("b", "甲卡", "zh-TW", 200.0)], 1.0, &s, key());
+        assert!(end.is_ok() && s.asked().len() == 1, "{said}");
+    }
+
     #[test]
     fn the_key_is_read_once_and_no_question_knows_of_another() {
         let f = Folder::new(&["你怎麼處理幻覺？", "Why did you change the database?"]);

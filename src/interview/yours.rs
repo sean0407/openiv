@@ -912,6 +912,7 @@ pub(crate) mod stand {
         }
 
         fn start(answers: Vec<(String, String)>, waits: bool) -> Stand {
+            crate::notice::for_tests::agreed();
             static N: AtomicU32 = AtomicU32::new(0);
             let book = std::env::temp_dir().join(format!("openwhy-yours-{}-{}.json", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
             let s = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
