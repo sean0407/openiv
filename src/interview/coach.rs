@@ -1621,10 +1621,11 @@ fn follow(clock: Arc<dyn Clock>, setup: Setup, cards: Vec<Card>, job: String, lo
                 Err(e) => break Err(e),
             }
         } else if question && covered && loud.is_some_and(|t| ago(t) >= SOON) && !tried && !waits && in_vain < IN_VAIN && coach.now.is_none() && clock.now() >= wait_until {
-            tried = true;
             if let Err(e) = coach.ask_early(&talk, spoken(&last), since, seen.as_ref().map(|s| &*s.0)) {
                 break Err(e);
             }
+            // The call without words may only hold the room until it is over.
+            tried = coach.early().is_some() || coach.warm.is_none();
         }
         if let Err(e) = objc2::rc::autoreleasepool(|_| coach.keep_warm()) {
             break Err(e);
