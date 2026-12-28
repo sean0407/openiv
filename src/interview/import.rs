@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 use super::budget::Model;
 use super::cards::Card;
 use super::coach::{Setup, holds, letters, plain};
+use super::service::Kind;
 use super::{Wake, once, secrets};
 
 /// Letters that go to Claude at most.
@@ -539,7 +540,7 @@ pub fn most(text: &str, memory: bool) -> f64 {
 
 impl Organizer {
     pub fn start(text: String, memory: bool, wake: Wake) -> Organizer {
-        Organizer::with(Setup::real(), text, memory, wake)
+        Organizer::with(Setup::of(Kind::Prep), text, memory, wake)
     }
 
     fn with(setup: Setup, text: String, memory: bool, wake: Wake) -> Organizer {

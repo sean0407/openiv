@@ -102,7 +102,7 @@ pub(super) enum Click {
 }
 
 pub(super) fn show(ui: &mut Ui, _: &mut Shown) -> Option<Click> {
-    ui.add(Label::new(RichText::new(Trouble::Unbuilt.text())).wrap());
+    ui.add(Label::new(RichText::new(Trouble::Other.text())).wrap());
     None
 }
 

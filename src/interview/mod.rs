@@ -5,6 +5,7 @@
 //! [`Agreed`], which only [`Consent::agreed`] makes.
 
 pub mod account;
+mod address;
 pub mod batch;
 pub mod budget;
 pub mod cards;
@@ -85,6 +86,7 @@ use anyhow::{Context, Result, bail};
 use cards::Card;
 use listen::{RATE, Sound, SystemSound};
 use own::Own;
+use service::Kind;
 use terms::Terms;
 
 /// What the other side agreed to for this one interview, as the person says.
@@ -591,7 +593,11 @@ impl Interview {
     /// Start listening; `wake` is called whenever the log changes. It returns
     /// at once: `Phase` tells how it goes.
     pub fn start(agreed: Agreed, source: Source, plan: Plan, wake: Wake) -> Interview {
-        Interview::saving(transcriber(), coach::Setup::real(), agreed, source, plan, wake, past::dir())
+        let setup = coach::Setup::of(Kind::of(&source));
+        if agreed.cloud() {
+            service::warm(&setup, &plan.cards, &plan.job);
+        }
+        Interview::saving(transcriber(), setup, agreed, source, plan, wake, past::dir())
     }
 
     /// One whose last words come a second after it was told to stop.

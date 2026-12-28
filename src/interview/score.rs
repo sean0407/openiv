@@ -74,9 +74,9 @@ use serde_json::{Value, json};
 
 use super::budget::Model;
 use super::cards::Card;
-use super::claude::{Client, Trouble};
+use super::claude::Trouble;
 use super::coach::{Setup, about, holds, holds_or_lists, letters, plain};
-use super::once::{self, End};
+use super::once::{self, End, Line as Way};
 use super::{Agreed, Line, Log, Phase, Wake, Who, past, practice};
 
 const MODEL: Model = Model::Sonnet;
@@ -435,14 +435,13 @@ impl Talk {
     /// Asks for it until `until`; `paid` hears what each call cost.
     fn score(&self, setup: Setup, until: Instant, stop: &AtomicBool, paid: impl Fn(f64)) -> Result<Score, Why> {
         let other = |e: anyhow::Error| Why::Refused(format!("{e:#}"));
-        let key = (setup.key)().map_err(other)?.filter(|k| !k.trim().is_empty()).ok_or(Why::NoKey)?;
         // It is `until` that ends it.
-        let client = Client::new(&setup.url, key.trim().into(), Duration::from_secs(300)).map_err(other)?;
+        let line = Way::open(setup).map_err(other)?.ok_or(Why::NoKey)?;
         let body = self.request();
         let over = || stop.load(Ordering::SeqCst) || Instant::now() >= until;
         for left in (0..TRIES).rev() {
             let mut text = String::new();
-            let (end, dollars) = once::call(&client, &setup.book, MODEL, &body, over, |t| text += t).map_err(other)?.ok_or(Why::Limit)?;
+            let (end, dollars) = line.call(MODEL, &body, over, |t| text += t).map_err(other)?.ok_or(Why::Limit)?;
             paid(dollars);
             match end {
                 End::Stopped => return Err(Why::Late),

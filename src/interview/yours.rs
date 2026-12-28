@@ -108,6 +108,7 @@ use super::import::State;
 use super::memory::whole;
 use super::once::{self, Running};
 use super::secrets::GONE;
+use super::service::Kind;
 use super::Wake;
 use crate::i18n::t;
 
@@ -621,7 +622,7 @@ pub struct Desk {
 
 impl Default for Desk {
     fn default() -> Desk {
-        Desk::with(Setup::real)
+        Desk::with(|| Setup::of(Kind::Prep))
     }
 }
 

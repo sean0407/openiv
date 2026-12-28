@@ -421,7 +421,7 @@ pub fn check(cards: &[Card], resume: &str, job: &str, cloud: bool) -> Result<()>
     }
     if cloud {
         println!("at most ${:.3}", sent(cards, resume, job).1);
-        let r = start(Setup::real(), cards, resume, job, &Vet::default(), std::sync::Arc::new(|| {}));
+        let r = start(Setup::of(super::service::Kind::Prep), cards, resume, job, &Vet::default(), std::sync::Arc::new(|| {}));
         while r.now().1 == super::import::State::Working {
             std::thread::sleep(std::time::Duration::from_millis(50));
         }

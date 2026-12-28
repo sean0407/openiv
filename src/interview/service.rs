@@ -1,16 +1,14 @@
 //! Claude by way of the service, for a build that has one: sessions, questions,
-//! their end, and what is said when something is in the way.
-//!
-//! **Not built yet**: what is here says what it will do, and every function
-//! answers [`Trouble::Unbuilt`], which goes once all of it is there. The other
-//! side is the service's contract ("HTTP" and "扣場規則"); `fake` stands in for it.
+//! their end, and what is said when something is in the way. The other side is the
+//! service's contract ("HTTP" and "扣場規則"); `fake` stands in for it.
 //!
 //! **Which build it is.** `OPENWHY_API` at compile time is the service's address:
-//! `https://…`, or `http://127.0.0.1:<port>` for a test build. Without it the App
-//! asks Claude itself with the person's own key, and nothing of this is ever used
-//! or shown. Another address isn't taken for "none": `build.rs` stops there. Only
-//! [`Service::built`] looks at the constant, and everything else goes by whether
-//! there is a [`Backend`], so that one test program has both.
+//! `https://…`, or `http://127.0.0.1:<port>` for a debug build (see `address`).
+//! Without it the App asks Claude itself with the person's own key, and nothing of
+//! this is ever used or shown. Another address isn't taken for "none": `build.rs`
+//! stops there. Everything goes by whether there is a [`Backend`], so that one test
+//! program has both; only [`Service::built`] looks at the constant, and
+//! `claude::DIRECT`, for the next line.
 //! - In a build with a service Claude's own address, the header with the key and
 //!   the beginning of such keys aren't in the program at all.
 //!
@@ -26,7 +24,11 @@
 //!   private is in it. It goes to `POST /v1/interviews/<id>/messages` with
 //!   `Authorization: Bearer`, and with no key.
 //! - The call without words (`pace`) doesn't go: the service only takes streamed
-//!   ones of a token or more. Early calls do.
+//!   ones of a token or more. Early calls do. In its place [`warm`] has one word
+//!   written as the App begins an interview, once, so that the first question
+//!   finds its beginning in Anthropic's cache. That goes by [`Kind::Prep`], as the
+//!   first word in an interview's own session is what it is charged for. Nobody
+//!   waits for it or hears of it if it fails.
 //! - The month's limit in dollars doesn't count and nothing is written into the
 //!   book: it isn't the person's money. Only the model is taken from there. `Shown`
 //!   has no costs.
@@ -51,9 +53,10 @@
 //!   before each new session. Owed ones are never gone on with. A 404 is as good
 //!   as an end. Then it is out of the file.
 //! - What is `Prep` shares one session, one after the other or at once, as there
-//!   are only ten a day: until it is 3.5 hours old or the service says 409 (then
-//!   there is a new one, and the question goes again, once). It ends when the App
-//!   quits ([`Backend::close`], 3 seconds at most).
+//!   are only ten a day: until it is 3.5 hours old or the service says 409 or 404
+//!   (then there is a new one, and the question goes again, once). It ends when the
+//!   App quits ([`Backend::close`], 3 seconds at most), as does everything else that
+//!   is open. A practice's isn't gone on with after 3.5 hours either.
 //!
 //! **A question** ([`Seat::send`])
 //! - The events are read exactly as Claude's own. Dropping the call hangs up at once:
@@ -61,6 +64,13 @@
 //! - One that failed goes once more at most, as with Claude directly, and in the
 //!   same session. After "too fast" nothing goes until the seconds are over that
 //!   the service said.
+//! - During an interview the credentials are renewed before they run out, and not
+//!   when a question waits for it.
+//!
+//! **A practice** takes one of the few of the day, so that is what is asked for
+//! first ([`Setup::for_a_practice`]): with none left it says so before anything went
+//! to Claude. The session waits in the file, and the practice goes on with it once it
+//! begins. If the questions don't come, or the score, another try takes no other.
 //!
 //! **When something is in the way** nothing else of an interview changes: the text
 //! goes on, cards come up, what is there stays. `Ai::Stopped` or `Ai::Failed` has
@@ -120,19 +130,20 @@
 //! store is empty and `file` is gone. If the service couldn't do it, the person is
 //! still signed in. Cards, saved interviews and all else on this Mac stay.
 
-#![allow(dead_code)]
-
+use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::time::{Duration, Instant};
 
-use anyhow::{Result, bail};
-use serde_json::Value;
+use anyhow::Result;
+use serde_json::{Value, json};
 
-use super::account::{Account, Me};
-use super::claude::Call;
-use super::coach::Setup;
-use super::{Source, budget};
+use super::account::{Account, Me, Secret, Store, nap};
+use super::cards::Card;
+use super::claude::{self, Call, Key, Out, Reply};
+use super::coach::{self, Setup};
+use super::{Source, address, budget};
 
 /// Where the service is, without a slash at the end.
 #[derive(Clone, Debug, PartialEq)]
@@ -141,16 +152,16 @@ pub struct Service(String);
 impl Service {
     /// The one that this program was built for.
     pub fn built() -> Option<Service> {
-        None
+        Service::of(option_env!("OPENWHY_API")).expect("build.rs looked at it")
     }
 
     /// What `OPENWHY_API` means.
-    pub fn of(_built: Option<&str>) -> Result<Option<Service>> {
-        bail!("not built yet")
+    pub fn of(built: Option<&str>) -> Result<Option<Service>> {
+        built.map(Service::at).transpose()
     }
 
     pub fn at(url: &str) -> Result<Service> {
-        Ok(Service(url.into()))
+        address::checked(url, true).map(|u| Service(u.into())).map_err(anyhow::Error::msg)
     }
 
     pub fn url(&self) -> &str {
@@ -158,7 +169,8 @@ impl Service {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Kind {
     Interview,
     Practice,
@@ -166,11 +178,20 @@ pub enum Kind {
 }
 
 impl Kind {
-    /// Of an interview with this sound. Not built yet: always `Prep`.
-    pub fn of(_: &Source) -> Kind {
-        Kind::Prep
+    /// Of an interview with this sound.
+    pub fn of(source: &Source) -> Kind {
+        if matches!(source, Source::Practice(..)) { Kind::Practice } else { Kind::Interview }
+    }
+
+    /// How old one may be, in milliseconds, to go on with it. The service ends all of
+    /// them after 4 hours. For an interview that is taken to its end, as another
+    /// session would be another interview.
+    fn good_for(self) -> u64 {
+        if self == Kind::Interview { FOUR_HOURS } else { FOUR_HOURS / 8 * 7 }
     }
 }
+
+const FOUR_HOURS: u64 = 4 * 3600 * 1000;
 
 /// Why it didn't work.
 #[derive(Clone, Debug, PartialEq)]
@@ -193,63 +214,439 @@ pub enum Trouble {
     Keychain,
     Running,
     NotYours,
-    /// Until all of this is there.
-    Unbuilt,
 }
 
+/// What nothing says any more: a check looks out for it.
+#[cfg(test)]
 const UNBUILT: &str = "The service isn't built yet";
 
 impl Trouble {
     /// In plain words: a key for `i18n`.
     pub fn text(&self) -> &'static str {
-        UNBUILT
+        match self {
+            Trouble::SignedOut => "You are signed out, so there are no suggestions. Text and cards go on. Sign in again before the next interview.",
+            Trouble::NoneLeft => "There are no interviews left, so there are no suggestions. Text and cards go on.",
+            Trouble::DailyLimit => "Today's uses are used up. There are more tomorrow. Text and cards go on.",
+            Trouble::SpendLimit => "Today's limit for the AI is reached. It works again tomorrow. Text and cards go on.",
+            Trouble::TooFast(_) => "Too many questions in a short time. It goes on in a moment.",
+            Trouble::Conflict => "This session is over, or too many are open at once. Text and cards go on.",
+            Trouble::TooLarge => "That was too much to send at once. Send less and try again.",
+            Trouble::AiFailed => "The AI didn't answer. Try again in a moment.",
+            Trouble::Unavailable => "The service isn't available right now. Try again in a moment.",
+            Trouble::NoConnection => "The service can't be reached. Check the network and try again.",
+            Trouble::Other => "The service couldn't do this. Try again later.",
+            Trouble::Late => "The browser didn't come back in time. Sign in again.",
+            Trouble::Cancelled => "Signing in was cancelled.",
+            Trouble::Refused => "Signing in didn't work. Sign in again.",
+            Trouble::Keychain => "The sign-in can't be kept in this Mac's keychain, so you aren't signed in.",
+            Trouble::Running => "An interview is running. End it before you delete the account.",
+            Trouble::NotYours => "That isn't the account's email address.",
+        }
+    }
+
+    /// Whether this text is one of a question that went through the service. Those
+    /// say all there is to say.
+    pub fn says(text: &str) -> bool {
+        use Trouble::*;
+        [SignedOut, NoneLeft, DailyLimit, SpendLimit, TooFast(Duration::ZERO), Conflict, TooLarge, AiFailed, Unavailable, NoConnection, Other, Keychain].iter().any(|t| t.text() == text)
+    }
+
+    /// What this reply, which is no good one, means.
+    pub(super) fn said(r: &Reply) -> Trouble {
+        let v: Value = serde_json::from_slice(&r.body).unwrap_or_default();
+        // Its own words may repeat what was sent.
+        eprintln!("rec: interview: the service refused ({})", r.status);
+        match (r.status, v["error"]["code"].as_str().unwrap_or_default()) {
+            (401, _) => Trouble::SignedOut,
+            (402, _) => Trouble::NoneLeft,
+            (409, _) => Trouble::Conflict,
+            (413, _) => Trouble::TooLarge,
+            (429, "daily_limit") => Trouble::DailyLimit,
+            (429, "spend_limit") => Trouble::SpendLimit,
+            (429, _) => Trouble::TooFast(Duration::from_secs(r.wait.unwrap_or(2).clamp(1, 300))),
+            (502, _) => Trouble::AiFailed,
+            (503, _) => Trouble::Unavailable,
+            _ => Trouble::Other,
+        }
+    }
+
+    /// As whoever asks Claude knows it: for good, or for now.
+    pub(super) fn in_a_call(&self) -> claude::Trouble {
+        let text = self.text().to_string();
+        match self {
+            Trouble::SignedOut | Trouble::NoneLeft | Trouble::DailyLimit | Trouble::SpendLimit | Trouble::Conflict => claude::Trouble::Never(text),
+            Trouble::TooFast(wait) => claude::Trouble::Later(*wait, text),
+            _ => claude::Trouble::Later(Duration::from_secs(1), text),
+        }
     }
 }
 
-/// The service, for the account of this Mac. A clone is the same one.
-#[derive(Clone, Debug)]
-pub struct Backend {
+impl Reply {
+    /// It, if it is a good one.
+    pub(super) fn done(self) -> Result<Reply, Trouble> {
+        if (200..300).contains(&self.status) { Ok(self) } else { Err(Trouble::said(&self)) }
+    }
+}
+
+/// A session that may be open, as the file has it.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+struct Note {
+    id: String,
+    kind: Kind,
+    /// When it was made: milliseconds since 1970.
+    at: u64,
+    /// It is over, and the service doesn't know yet.
+    #[serde(default)]
+    owed: bool,
+}
+
+struct In {
     account: Account,
     file: PathBuf,
+    /// Interviews and practices that are on.
+    on: Mutex<HashSet<String>>,
+    /// What all of `Prep` shares, and when it was made.
+    prep: Mutex<Option<(String, u64)>>,
+    /// Those that weren't there after all three tries.
+    tried: Mutex<HashSet<String>>,
+    /// Held while one opens, of each kind.
+    opening: [Mutex<()>; 3],
+    disk: Mutex<()>,
+}
+
+/// The service, for the account of this Mac. A clone is the same one.
+#[derive(Clone)]
+pub struct Backend {
+    it: Arc<In>,
+    /// What is asked is for a practice, which has to have its place first.
+    practice: bool,
+}
+
+impl std::fmt::Debug for Backend {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("Backend")
+    }
+}
+
+/// The login keychain, for the credentials. No test gets there.
+struct Keychain;
+
+const ACCOUNT: Key = Key("OpenIV account");
+
+impl Store for Keychain {
+    fn exists(&self) -> bool {
+        ACCOUNT.exists()
+    }
+    fn read(&self) -> Result<Option<String>> {
+        ACCOUNT.read()
+    }
+    fn save(&self, text: &str) -> Result<()> {
+        ACCOUNT.save(text)
+    }
+    fn remove(&self) -> Result<()> {
+        ACCOUNT.remove()
+    }
+}
+
+/// Nothing, for pictures of the window.
+struct Nowhere;
+
+impl Store for Nowhere {
+    fn exists(&self) -> bool {
+        false
+    }
+    fn read(&self) -> Result<Option<String>> {
+        Ok(None)
+    }
+    fn save(&self, _: &str) -> Result<()> {
+        anyhow::bail!("only for a picture")
+    }
+    fn remove(&self) -> Result<()> {
+        Ok(())
+    }
 }
 
 impl Backend {
+    /// For the window's self-test: no service, no keychain.
+    pub fn nowhere() -> Backend {
+        let account = Account::new(Service("http://127.0.0.1:9".into()), Arc::new(Nowhere), Arc::new(|| 0));
+        Backend::new(account, std::env::temp_dir().join(format!("openiv-nowhere-{}.json", std::process::id())))
+    }
+
     /// `file`: where it remembers sessions that aren't over.
     pub fn new(account: Account, file: PathBuf) -> Backend {
-        Backend { account, file }
+        let it = In { account, file, on: Mutex::default(), prep: Mutex::default(), tried: Mutex::default(), opening: Default::default(), disk: Mutex::default() };
+        Backend { it: Arc::new(it), practice: false }
     }
 
     /// The App's own, if it was built for a service: with the keychain, and a
     /// file beside the settings.
     pub fn real() -> Option<Backend> {
-        None
+        static ONE: std::sync::OnceLock<Option<Backend>> = std::sync::OnceLock::new();
+        ONE.get_or_init(|| {
+            let service = Service::built()?;
+            let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+            Some(Backend::new(Account::new(service, Arc::new(Keychain), Arc::new(now)), crate::settings::Settings::path().with_file_name("sessions.json")))
+        })
+        .clone()
     }
 
     pub fn account(&self) -> &Account {
-        &self.account
+        &self.it.account
     }
 
     /// An open session of this kind; may take a while. `stop` gives it up.
-    pub fn seat(&self, _kind: Kind, _stop: &AtomicBool) -> Result<Seat, Trouble> {
-        Err(Trouble::Unbuilt)
+    pub fn seat(&self, kind: Kind, stop: &AtomicBool) -> Result<Seat, Trouble> {
+        self.seat_until(kind, &|| stop.load(SeqCst))
+    }
+
+    pub(super) fn seat_until(&self, kind: Kind, stop: &dyn Fn() -> bool) -> Result<Seat, Trouble> {
+        let _turn = self.turn(kind, stop)?;
+        let seat = |id: String| Seat { id, kind, backend: self.clone(), over: kind == Kind::Prep };
+        if kind == Kind::Prep {
+            let mut prep = self.it.prep.lock().unwrap();
+            match &*prep {
+                Some((id, at)) if self.account().now() < at + kind.good_for() => return Ok(seat(id.clone())),
+                Some((id, _)) => self.owe(id),
+                None => {}
+            }
+            *prep = None;
+        }
+        // Those that are over may be in its way.
+        let t = Instant::now();
+        self.send_ends(&|| stop() || t.elapsed() > Duration::from_secs(3));
+        let (mut id, mut at, old) = self.claim(kind);
+        let mut r = self.open(&id, kind, stop);
+        if r == Err(Trouble::Conflict) && old {
+            self.give_back(&id, true);
+            (id, at, _) = self.claim(kind);
+            r = self.open(&id, kind, stop);
+        }
+        if let Err(t) = r {
+            // Not certain that it isn't open: then it is this one next time.
+            let for_good = !matches!(t, Trouble::SignedOut | Trouble::TooFast(_) | Trouble::Unavailable | Trouble::NoConnection | Trouble::Cancelled | Trouble::Keychain);
+            self.give_back(&id, for_good);
+            return Err(t);
+        }
+        if kind == Kind::Prep {
+            *self.it.prep.lock().unwrap() = Some((id.clone(), at));
+        }
+        Ok(seat(id))
+    }
+
+    /// One at a time of a kind.
+    fn turn(&self, kind: Kind, stop: &dyn Fn() -> bool) -> Result<MutexGuard<'_, ()>, Trouble> {
+        loop {
+            match self.it.opening[kind as usize].try_lock() {
+                Ok(turn) => return Ok(turn),
+                Err(TryLockError::Poisoned(e)) => return Ok(e.into_inner()),
+                Err(TryLockError::WouldBlock) => nap(Duration::from_millis(10), stop)?,
+            }
+        }
+    }
+
+    /// The id for a session: of one that the file has and nobody uses (then it is
+    /// `old`), or a new one, which is in the file before this returns. And when it
+    /// was made.
+    fn claim(&self, kind: Kind) -> (String, u64, bool) {
+        let now = self.account().now();
+        let mut on = self.it.on.lock().unwrap();
+        let (id, at, old) = self.change(|notes| {
+            notes.retain(|n| n.owed || now < n.at + FOUR_HOURS);
+            let mut found = None;
+            for n in notes.iter_mut().filter(|n| !n.owed && n.kind == kind && !on.contains(&n.id)) {
+                if now >= n.at + kind.good_for() {
+                    n.owed = true;
+                } else {
+                    found = Some((n.id.clone(), n.at, true));
+                }
+            }
+            found.unwrap_or_else(|| {
+                let id = uuid();
+                notes.push(Note { id: id.clone(), kind, at: now, owed: false });
+                (id, now, false)
+            })
+        });
+        if kind != Kind::Prep {
+            on.insert(id.clone());
+        }
+        (id, at, old)
+    }
+
+    /// It isn't used here. `gone`: nor is it open over there.
+    fn give_back(&self, id: &str, gone: bool) {
+        self.it.on.lock().unwrap().remove(id);
+        if gone {
+            self.forget(id);
+        }
+    }
+
+    /// Asks for it until it is there: three times, or only once if that didn't help
+    /// before.
+    fn open(&self, id: &str, kind: Kind, stop: &dyn Fn() -> bool) -> Result<(), Trouble> {
+        let mut left = if self.it.tried.lock().unwrap().contains(id) { 0 } else { 2 };
+        loop {
+            let r = self.account().ask("PUT", &format!("/v1/interviews/{id}"), Some(&json!({"kind": kind})), stop).and_then(Reply::done);
+            match r {
+                Err(Trouble::Unavailable | Trouble::NoConnection) if left > 0 => {
+                    left -= 1;
+                    nap(Duration::from_millis(700), stop)?;
+                }
+                Err(t) => {
+                    if matches!(t, Trouble::Unavailable | Trouble::NoConnection) {
+                        self.it.tried.lock().unwrap().insert(id.into());
+                    }
+                    return Err(t);
+                }
+                Ok(_) => return Ok(()),
+            }
+        }
     }
 
     /// An interview or a practice is on.
     pub fn running(&self) -> bool {
-        false
+        !self.it.on.lock().unwrap().is_empty()
     }
 
     /// Sends the ends that are owed. Returns how many still are.
     pub fn catch_up(&self) -> usize {
-        usize::MAX
+        self.send_ends(&|| false);
+        self.notes().iter().filter(|n| n.owed).count()
+    }
+
+    fn send_ends(&self, stop: &dyn Fn() -> bool) {
+        for n in self.notes().iter().filter(|n| n.owed) {
+            // Without a connection the others won't get there either.
+            if stop() || matches!(self.finish(&n.id, stop), Err(Trouble::NoConnection | Trouble::SignedOut)) {
+                break;
+            }
+        }
+    }
+
+    /// Sends the end of one that is owed.
+    fn finish(&self, id: &str, stop: &dyn Fn() -> bool) -> Result<(), Trouble> {
+        self.ended(id, self.account().ask("POST", &end_of(id), None, stop)?)
+    }
+
+    fn ended(&self, id: &str, r: Reply) -> Result<(), Trouble> {
+        // It is over, or they know none like it.
+        if !matches!(r.status, 404 | 409) {
+            r.done()?;
+        }
+        self.forget(id);
+        Ok(())
     }
 
     /// The App quits.
-    pub fn close(&self) {}
-
-    pub fn delete(&self, _me: &Me, _typed: &str) -> Result<(), Trouble> {
-        Err(Trouble::Unbuilt)
+    pub fn close(&self) {
+        // Nothing is renewed now: see there.
+        self.end_all(|stop| self.account().at_hand(stop));
     }
+
+    /// Within 3 seconds.
+    fn end_all(&self, access: impl Fn(&dyn Fn() -> bool) -> Option<Secret>) {
+        let t = Instant::now();
+        let stop = || t.elapsed() >= Duration::from_secs(3);
+        let prep = self.it.prep.lock().unwrap().take().map(|p| p.0);
+        let on = std::mem::take(&mut *self.it.on.lock().unwrap());
+        // A practice that never began, too.
+        self.change(|notes| notes.iter_mut().filter(|n| on.contains(&n.id) || prep.as_ref() == Some(&n.id) || n.kind == Kind::Practice).for_each(|n| n.owed = true));
+        for n in self.notes().iter().filter(|n| n.owed) {
+            let Some(access) = access(&stop) else { return };
+            let left = Duration::from_secs(3).saturating_sub(t.elapsed());
+            if let Ok(r) = self.account().client().fetch("POST", &end_of(&n.id), Some(&access), None, left, &stop) {
+                let _ = self.ended(&n.id, r);
+            }
+            if stop() {
+                return;
+            }
+        }
+    }
+
+    /// At once nobody is signed in on this Mac. Then it ends what is open, and tells
+    /// the service.
+    pub fn sign_out(&self) -> Result<(), Trouble> {
+        let kept = self.account().leave();
+        self.end_all(|_| self.account().of(&kept));
+        self.account().log_out(kept)
+    }
+
+    pub fn delete(&self, me: &Me, typed: &str) -> Result<(), Trouble> {
+        if !same_address(typed, &me.email) {
+            return Err(Trouble::NotYours);
+        }
+        // None begins meanwhile.
+        let turns = [Kind::Interview, Kind::Practice].map(|k| self.it.opening[k as usize].try_lock());
+        if turns.iter().any(|t| matches!(t, Err(TryLockError::WouldBlock))) || self.running() {
+            return Err(Trouble::Running);
+        }
+        self.account().ask("DELETE", "/v1/me", Some(&json!({"confirm": me.email})), &|| false)?.done()?;
+        self.account().forget();
+        *self.it.prep.lock().unwrap() = None;
+        let _disk = self.it.disk.lock().unwrap();
+        match std::fs::remove_file(&self.it.file) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => eprintln!("rec: interview: sessions.json is still there: {e}"),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// The service says that this one of `Prep` is over: the next one is another.
+    fn lost(&self, id: &str) {
+        let mut prep = self.it.prep.lock().unwrap();
+        if prep.as_ref().is_some_and(|p| p.0 == id) {
+            *prep = None;
+        }
+        drop(prep);
+        self.forget(id);
+    }
+
+    fn owe(&self, id: &str) {
+        self.change(|notes| notes.iter_mut().filter(|n| n.id == id).for_each(|n| n.owed = true));
+    }
+
+    fn forget(&self, id: &str) {
+        self.change(|notes| notes.retain(|n| n.id != id));
+    }
+
+    /// What the file has. One that can't be read has nothing.
+    fn notes(&self) -> Vec<Note> {
+        let all: Vec<Note> = std::fs::read(&self.it.file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        // They go into addresses.
+        all.into_iter().filter(|n| n.id.len() == 36 && n.id.bytes().all(|b| b == b'-' || b.is_ascii_hexdigit())).collect()
+    }
+
+    fn change<T>(&self, change: impl FnOnce(&mut Vec<Note>) -> T) -> T {
+        let _disk = self.it.disk.lock().unwrap();
+        let old = self.notes();
+        let mut notes = old.clone();
+        let r = change(&mut notes);
+        if notes != old
+            && let Err(e) = serde_json::to_vec(&notes).map_err(Into::into).and_then(|b| budget::write_private(&self.it.file, &b))
+        {
+            eprintln!("rec: interview: sessions.json can't be written: {e:#}");
+        }
+        r
+    }
+}
+
+fn end_of(id: &str) -> String {
+    format!("/v1/interviews/{id}/end")
+}
+
+/// Whether they typed that address; blanks around it and capitals don't matter.
+pub fn same_address(typed: &str, email: &str) -> bool {
+    !email.is_empty() && typed.trim().to_lowercase() == email.trim().to_lowercase()
+}
+
+/// A random one (version 4), in lower case.
+fn uuid() -> String {
+    let mut b = [0u8; 16];
+    // SAFETY: it writes as many bytes as it is told.
+    unsafe { libc::arc4random_buf(b.as_mut_ptr().cast(), b.len()) };
+    (b[6], b[8]) = (b[6] & 0x0f | 0x40, b[8] & 0x3f | 0x80);
+    let h: String = b.iter().map(|b| format!("{b:02x}")).collect();
+    [&h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..]].join("-")
 }
 
 /// A place in an open session. Dropping it ends an interview or a practice,
@@ -258,38 +655,130 @@ impl Backend {
 pub struct Seat {
     id: String,
     kind: Kind,
+    backend: Backend,
+    /// Nothing is left to be done about it.
+    over: bool,
 }
 
 impl Seat {
+    #[cfg(test)]
     pub fn id(&self) -> &str {
         &self.id
     }
 
-    pub fn kind(&self) -> Kind {
-        self.kind
-    }
-
     /// Dropping the call hangs up. An error here is one from before it went.
-    pub fn send(&self, _body: &Value) -> Result<Call, Trouble> {
-        Err(Trouble::Unbuilt)
+    pub fn send(&self, body: &Value) -> Result<Call, Trouble> {
+        let account = self.backend.account();
+        let access = account.access()?;
+        // As long as with Claude directly.
+        let patience = Duration::from_secs(if self.kind == Kind::Prep { 300 } else { 30 });
+        let (again, old) = (account.clone(), access.clone());
+        let renew = Box::new(move || {
+            let (tx, rx) = std::sync::mpsc::channel::<Result<Secret, Trouble>>();
+            std::thread::spawn(move || tx.send(again.renewed(Some(&old))));
+            rx
+        });
+        Ok(account.client().ask(&format!("/v1/interviews/{}/messages", self.id), &access, body, patience, renew))
     }
 
     /// Ends it, and waits for that.
-    pub fn end(self) -> Result<(), Trouble> {
-        Err(Trouble::Unbuilt)
+    #[cfg(test)]
+    pub fn end(mut self) -> Result<(), Trouble> {
+        self.leave();
+        self.backend.finish(&self.id, &|| false)
+    }
+
+    /// Stays open, for whoever is next.
+    fn keep(mut self) {
+        self.over = true;
+        self.backend.give_back(&self.id, false);
+    }
+
+    fn leave(&mut self) {
+        self.over = true;
+        self.backend.owe(&self.id);
+        self.backend.give_back(&self.id, false);
+    }
+
+    /// The service says that it is over.
+    pub(super) fn lost(&self) {
+        self.backend.lost(&self.id);
+    }
+}
+
+impl Drop for Seat {
+    fn drop(&mut self) {
+        if self.over {
+            return;
+        }
+        self.leave();
+        let (backend, id) = (self.backend.clone(), self.id.clone());
+        std::thread::spawn(move || {
+            for wait in [2, 5, 0] {
+                // What isn't sent by then is owed.
+                if backend.finish(&id, &|| false).is_ok() || wait == 0 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_secs(wait));
+            }
+        });
     }
 }
 
 impl Setup {
     /// For whatever the App asks Claude.
-    pub fn of(_kind: Kind) -> Setup {
-        Setup::real()
+    pub fn of(kind: Kind) -> Setup {
+        Backend::real().map_or_else(Setup::real, |b| Setup::through(&b, kind))
     }
 
     pub fn through(backend: &Backend, kind: Kind) -> Setup {
         let book = if cfg!(test) { std::env::temp_dir().join("openiv-claude-test.json") } else { budget::Book::path() };
-        Setup { url: String::new(), book, key: Box::new(|| bail!(UNBUILT)), service: Some((backend.clone(), kind)) }
+        Setup { url: String::new(), book, key: Box::new(|| Ok(None)), service: Some((backend.clone(), kind)) }
     }
+
+    /// What it asks is for a practice, which takes its place among the day's before
+    /// that. Without a service there is no such thing.
+    pub fn for_a_practice(mut self) -> Setup {
+        if let Some((b, _)) = &mut self.service {
+            b.practice = true;
+        }
+        self
+    }
+}
+
+impl Backend {
+    /// If it is for a practice: that has a place, for when it begins.
+    pub(super) fn practice_first(&self, stop: &dyn Fn() -> bool) -> Result<(), Trouble> {
+        if self.practice {
+            self.seat_until(Kind::Practice, stop)?.keep();
+        }
+        Ok(())
+    }
+}
+
+/// How long the cache may take, and nobody waits for it.
+const WARMING: Duration = Duration::from_secs(20);
+
+/// Has the beginning that every question of this interview has put into
+/// Anthropic's cache, by the way: see "Who asks" above. Nothing without a service.
+pub fn warm(setup: &Setup, cards: &[Card], job: &str) {
+    let Some((backend, _)) = setup.service.clone() else { return };
+    let (cards, job, book) = (coach::useful(cards.to_vec()), job.to_string(), setup.book.clone());
+    if cards.is_empty() {
+        return;
+    }
+    std::thread::spawn(move || {
+        objc2::rc::autoreleasepool(|_| {
+            let t = Instant::now();
+            let stop = || t.elapsed() > WARMING;
+            let Ok(book) = budget::Book::load(&book) else { return };
+            let body = coach::one_word(book.model, &cards, &job);
+            let Ok(mut call) = backend.seat_until(Kind::Prep, &stop).and_then(|s| s.send(&body)) else { return };
+            while !stop() && !call.poll().iter().any(|o| matches!(o, Out::Done(_) | Out::Failed(_))) {
+                std::thread::sleep(Duration::from_millis(30));
+            }
+        });
+    });
 }
 
 #[cfg(test)]
@@ -1007,6 +1496,177 @@ mod tests {
         }
         let start = include_str!("mod.rs").split("pub fn start(agreed: Agreed").nth(1).unwrap().split("\n    }").next().unwrap();
         assert!(start.contains("Setup::of(Kind::of(&source))") && !start.contains("Setup::real"), "{start}");
+    }
+
+    fn messages(f: &Fake) -> usize {
+        f.asked("messages").len()
+    }
+
+    /// Kinds of the sessions that were asked for, in their order.
+    fn kinds(f: &Fake) -> Vec<String> {
+        f.asked("open").iter().map(|a| a.body["kind"].as_str().unwrap().to_string()).collect()
+    }
+
+    #[test]
+    fn the_cache_is_warmed_once_and_takes_no_interview() {
+        let f = Fake::new();
+        let b = f.ready();
+        warm(&setup(&f, &b, Kind::Interview), &cards(), "虛構的職缺");
+        until("the call", 5, || messages(&f) == 1);
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!((kinds(&f), messages(&f), f.left()), (vec!["prep".to_string()], 1, 5));
+        assert!(!b.running() && f.asked("end").is_empty(), "the next preparation has the session");
+        let warming = f.asked("messages").remove(0).body;
+        assert_eq!((&warming["max_tokens"], &warming["stream"]), (&json!(1), &json!(true)), "the service takes nothing less");
+        assert!(!warming.to_string().contains("stg_key"), "a secret on a card stays here");
+        // It fails: nobody hears of it, and it isn't tried again.
+        for (what, plan) in [("open", Plan::Say(429, "daily_limit", None)), ("messages", Plan::Say(503, "unavailable", None)), ("messages", Plan::Drop)] {
+            let f = Fake::new();
+            let b = f.ready();
+            f.plan(what, &[plan]);
+            warm(&setup(&f, &b, Kind::Interview), &cards(), "");
+            until("the try", 5, || !f.asked(what).is_empty());
+            std::thread::sleep(Duration::from_secs(1));
+            assert!(f.asked("open").len() == 1 && messages(&f) <= 1 && f.left() == 5);
+            open(&b, Kind::Interview).end().unwrap();
+        }
+        // Nothing to warm, and nobody to ask.
+        let f = Fake::new();
+        let b = f.ready();
+        warm(&setup(&f, &b, Kind::Interview), &[Card { title: "空的".into(), ..Card::default() }], "職缺");
+        warm(&directly(&f), &cards(), "職缺");
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(f.asked("open").is_empty() && f.asked("messages").is_empty() && f.asked("direct").is_empty());
+        // Once an interview, and only if Claude may be asked.
+        let start = include_str!("mod.rs").split("pub fn start(agreed: Agreed").nth(1).unwrap().split("\n    }").next().unwrap();
+        assert!(start.matches("service::warm(").count() == 1 && start.contains("if agreed.cloud() {\n            service::warm("), "{start}");
+    }
+
+    /// The beginning that is in the cache is the one that the question has.
+    #[test]
+    fn a_question_begins_as_the_cache_was_warmed() {
+        let f = Fake::new();
+        let b = f.ready();
+        let s = setup(&f, &b, Kind::Interview);
+        warm(&s, &cards(), "");
+        until("the call", 5, || messages(&f) == 1);
+        let iv = listen(&f, s, true, &[(0.3, Q1)]);
+        see(&iv, "the answer", 10, answered);
+        end(iv);
+        let asked = f.asked("messages");
+        let [mut warming, mut question] = [asked[0].body.clone(), asked[1].body.clone()];
+        for b in [&mut warming, &mut question] {
+            b.as_object_mut().unwrap().remove("max_tokens");
+            assert!(b.as_object_mut().unwrap().remove("messages").is_some());
+        }
+        assert_eq!(warming, question);
+        assert_eq!((kinds(&f), f.left()), (vec!["prep".to_string(), "interview".into()], 4), "one interview, for the question");
+    }
+
+    #[test]
+    fn a_practice_has_its_place_before_anything_goes_to_claude() {
+        let ask = |f: &Fake, b: &Backend| {
+            let r = practice::questions(setup(f, b, Kind::Prep).for_a_practice(), &cards(), "虛構的職缺", Lang::Chinese, Arc::new(|| {}));
+            until("the end of it", 10, || !matches!(r.now().1, State::Working));
+            r.now().1
+        };
+        // None left today: nothing went to Claude.
+        let f = Fake::new();
+        let b = f.ready();
+        f.always("open", Plan::Say(429, "daily_limit", None));
+        assert_eq!(ask(&f, &b), State::Failed(Trouble::DailyLimit.text().into()));
+        assert_eq!((kinds(&f), messages(&f)), (vec!["practice".to_string()], 0));
+        // The questions don't come: another try takes no other place.
+        f.always("open", Plan::Pass);
+        f.plan("messages", &[Plan::Say(502, "ai_failed", None)]);
+        assert_eq!(ask(&f, &b), State::Failed(Trouble::AiFailed.text().into()));
+        assert_eq!(ask(&f, &b), State::Done(true));
+        let places = |f: &Fake| f.asked("open").into_iter().filter(|a| a.body["kind"] == "practice").skip(1).map(|a| a.id).collect::<HashSet<_>>();
+        assert_eq!(places(&f).len(), 1);
+        assert_eq!(kinds(&f)[1..3], ["practice", "prep"]);
+        assert!(!b.running() && f.asked("end").is_empty(), "it hasn't begun");
+        // It begins, with that one, and ends it.
+        let s = open(&b, Kind::Practice);
+        assert!(places(&f) == HashSet::from([s.id().to_string()]) && b.running());
+        // Its score, twice.
+        for _ in 0..2 {
+            assert!(once::ask(setup(&f, &b, Kind::Prep), budget::Model::Sonnet, &body("評分"), &go(), |_| {}).is_ok());
+        }
+        assert_eq!((places(&f).len(), kinds(&f).iter().filter(|k| *k == "prep").count(), f.left()), (1, 1, 5));
+        s.end().unwrap();
+        // Another practice is another place. It never begins: the App ends it.
+        assert_eq!(ask(&f, &b), State::Done(true));
+        assert_eq!(places(&f).len(), 2);
+        b.close();
+        assert_eq!((ids(&f.asked("end")).len(), f.files().contains("practice")), (3, false), "both practices and the preparation");
+        // The window does it so.
+        let window = include_str!("../app/interview.rs");
+        assert_eq!(window.matches("practice::questions(prep(&st.backend).for_a_practice(),").count(), 1);
+        // Without a service there are no places.
+        assert!(directly(&f).for_a_practice().service.is_none());
+    }
+
+    #[test]
+    fn a_preparation_that_the_service_forgot_goes_on_with_another() {
+        for (status, code) in [(404, "not_found"), (409, "conflict")] {
+            let f = Fake::new();
+            let b = f.ready();
+            let first = open(&b, Kind::Prep).id().to_string();
+            f.plan("messages", &[Plan::Say(status, code, None)]);
+            assert!(once::ask(setup(&f, &b, Kind::Prep), budget::Model::Haiku, &body("整理"), &go(), |_| {}).unwrap());
+            assert_eq!((ids(&f.asked("open")).len(), messages(&f)), (2, 2));
+            assert!(!f.files().contains(&first));
+            // Not for ever.
+            f.always("messages", Plan::Say(status, code, None));
+            assert!(once::ask(setup(&f, &b, Kind::Prep), budget::Model::Haiku, &body("整理"), &go(), |_| {}).is_err());
+            assert!(f.asked("open").len() <= 3 && messages(&f) <= 4, "{} {}", f.asked("open").len(), messages(&f));
+        }
+    }
+
+    #[test]
+    fn signing_out_ends_what_is_open_and_empties_the_keychain_first() {
+        let f = Fake::new();
+        let b = f.ready();
+        let prep = open(&b, Kind::Prep).id().to_string();
+        assert_eq!(b.sign_out(), Ok(()));
+        assert!(!b.account().signed_in() && f.kept().is_none() && f.asked("logout").len() == 1);
+        assert_eq!(ids(&f.asked("end")), HashSet::from([prep]));
+        // The service doesn't answer: here it is over at once.
+        let f = Fake::new();
+        let b = f.ready();
+        open(&b, Kind::Prep);
+        f.always("end", Plan::Never);
+        f.always("logout", Plan::Say(503, "unavailable", None));
+        std::thread::scope(|s| {
+            let out = s.spawn(|| b.sign_out());
+            until("nothing in the keychain", 1, || f.kept().is_none());
+            assert!(!b.account().signed_in());
+            assert_eq!(out.join().unwrap(), Err(Trouble::Unavailable));
+        });
+        // Nobody there.
+        let away = Backend::new(Account::new(Service::at("http://127.0.0.1:1").unwrap(), f.store(), f.now()), f.file());
+        f.signed_in();
+        assert_eq!(away.sign_out(), Err(Trouble::NoConnection));
+        assert!(f.kept().is_none());
+    }
+
+    /// During an interview nobody waits for a renewal.
+    #[test]
+    fn the_sign_in_is_renewed_before_a_question_needs_it() {
+        let f = Fake::new();
+        let b = f.ready();
+        let access = b.account().access().unwrap();
+        b.account().keep_fresh();
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(f.asked("refresh").is_empty(), "it has a while left");
+        f.later(Duration::from_secs(3600));
+        for _ in 0..5 {
+            b.account().keep_fresh();
+        }
+        until("the renewal", 5, || f.asked("refresh").len() == 1);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_ne!(b.account().access().unwrap(), access);
+        assert_eq!(f.asked("refresh").len(), 1);
     }
 
     /// Only for the test below, in a process of its own: what goes wrong is

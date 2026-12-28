@@ -1,9 +1,6 @@
 //! The account at the service, in a build that has one (see `service`): signing
-//! in with the browser, the credentials, who it is, signing out.
-//!
-//! **Not built yet**: what is here says what it will do, and every function
-//! answers [`Trouble::Unbuilt`]. That one goes once all of it is there. The
-//! other side is the service's contract ("HTTP" and "登入規則").
+//! in with the browser, the credentials, who it is, signing out. The other side is
+//! the service's contract ("HTTP" and "登入規則").
 //!
 //! **Signing in** ([`Account::sign_in`])
 //! - It listens on 127.0.0.1 only, at a port of the Mac's choice, and has `open`
@@ -35,7 +32,10 @@
 //! - [`Account::access`] renews the first one when it has a minute or less left,
 //!   by `now` (milliseconds since 1970). Only one renewal at a time: who comes
 //!   meanwhile waits for it and gets the same one. The new ones are in the
-//!   store before anybody uses them.
+//!   store before anybody uses them. During an interview [`Account::keep_fresh`]
+//!   has it done before there is a question that would wait for it.
+//! - One that has run out as soon as it comes is one by a wrong clock: it is used
+//!   until the service says 401.
 //! - A 401 for one that should still do (this Mac's clock may be wrong) has it
 //!   renewed once, and what was asked is asked once more. A second 401 is
 //!   [`Trouble::SignedOut`].
@@ -44,18 +44,27 @@
 //!   in again. At most one more try goes before that. A 503, or no
 //!   connection in the first place, changes nothing: later it works again.
 //!
-//! **Signing out** empties the store in any case, also when the service can't be
-//! told; then that is what it returns.
+//! **Signing out** empties the store in any case, and first, also when the service
+//! can't be told; then that is what it returns. The App does it by
+//! `Backend::sign_out`, which also ends what is open.
 
-#![allow(dead_code)]
-
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-use std::time::Duration;
+use std::io::{Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
+use serde_json::{Value, json};
 
+use super::claude::{Client, Lost, Reply};
 use super::service::{Service, Trouble};
+
+/// The service answers within 8 seconds, or not at all.
+const PATIENCE: Duration = Duration::from_secs(10);
+/// The first credentials are renewed when they have this much left, in
+/// milliseconds.
+const LEFT: u64 = 60_000;
 
 /// Something that is never to be seen, not even by `{:?}`.
 #[derive(Clone, PartialEq)]
@@ -97,13 +106,53 @@ pub struct Me {
     pub interviews_left: u32,
 }
 
-/// The one of this Mac. A clone is the same one.
+/// Both credentials.
 #[derive(Clone)]
-pub struct Account {
+pub(super) struct Kept {
+    access: Secret,
+    /// When that runs out.
+    until: u64,
+    refresh: Secret,
+    /// This Mac's clock can't tell when.
+    clockless: bool,
+}
+
+impl Kept {
+    /// From the service's answer, or from the store, which has the same.
+    fn read(text: &[u8]) -> Option<Kept> {
+        let v: Value = serde_json::from_slice(text).ok()?;
+        // They go into a header.
+        let word = |k: &str| v[k].as_str().filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_graphic())).map(|s| Secret::new(s.into()));
+        Some(Kept { access: word("access")?, until: v["access_expires_at"].as_u64()?, refresh: word("refresh")?, clockless: false })
+    }
+
+    fn text(&self) -> String {
+        json!({"access": self.access.0, "access_expires_at": self.until, "refresh": self.refresh.0}).to_string()
+    }
+}
+
+/// What is in the store, once it was read.
+#[derive(Default)]
+struct Held {
+    kept: Option<Kept>,
+    /// How the last renewal failed.
+    failed: Option<Trouble>,
+}
+
+struct In {
     service: Service,
     store: Arc<dyn Store>,
     now: Now,
+    client: Arc<Client>,
+    /// Held while it is renewed.
+    state: Mutex<Held>,
+    /// Renewals that are over.
+    renewals: AtomicU64,
 }
+
+/// The one of this Mac. A clone is the same one.
+#[derive(Clone)]
+pub struct Account(Arc<In>);
 
 impl std::fmt::Debug for Account {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
@@ -113,30 +162,368 @@ impl std::fmt::Debug for Account {
 
 impl Account {
     pub fn new(service: Service, store: Arc<dyn Store>, now: Now) -> Account {
-        Account { service, store, now }
+        // Its patience is for the longest call there is: each has its own.
+        let client = Client::new(service.url(), String::new(), Duration::from_secs(300)).expect("an address");
+        Account(Arc::new(In { service, store, now, client: Arc::new(client), state: Mutex::default(), renewals: AtomicU64::new(0) }))
     }
 
+    pub(super) fn client(&self) -> &Arc<Client> {
+        &self.0.client
+    }
+
+    pub(super) fn now(&self) -> u64 {
+        (self.0.now)()
+    }
+
+    pub fn service(&self) -> &Service {
+        &self.0.service
+    }
+
+    /// Looks into the store, without reading it.
     pub fn signed_in(&self) -> bool {
-        false
+        self.0.store.exists()
     }
 
     /// `open` shows an address in the browser. Takes as long as the person does.
-    pub fn sign_in(&self, _open: &dyn Fn(&str) -> Result<()>, _patience: Duration, _stop: &AtomicBool) -> Result<(), Trouble> {
-        Err(Trouble::Unbuilt)
+    pub fn sign_in(&self, open: &dyn Fn(&str) -> Result<()>, patience: Duration, stop: &AtomicBool) -> Result<(), Trouble> {
+        let end = Instant::now() + patience;
+        let listener = TcpListener::bind("127.0.0.1:0").and_then(|l| l.set_nonblocking(true).map(|_| l)).map_err(|_| Trouble::Refused)?;
+        let port = listener.local_addr().map_err(|_| Trouble::Refused)?.port();
+        let (verifier, state) = (random(), random());
+        open(&format!("{}/v1/auth/start?challenge={}&port={port}&state={state}", self.0.service.url(), challenge(&verifier))).map_err(|_| Trouble::Refused)?;
+        let code = come_back(&listener, &state, end, stop)?;
+        drop(listener);
+        let body = json!({"code": code, "verifier": verifier});
+        for left in (0..3).rev() {
+            let r = self.fetch("POST", "/v1/auth/token", None, Some(&body), &|| stop.load(SeqCst))?;
+            match r.status {
+                200 => {
+                    let kept = Kept::read(&r.body).ok_or(Trouble::Other)?;
+                    return self.keep(&mut self.state(), kept).map(|_| ());
+                }
+                400 => return Err(Trouble::Refused),
+                503 if left > 0 => nap(Duration::from_millis(500), &|| stop.load(SeqCst))?,
+                _ => return Err(Trouble::said(&r)),
+            }
+        }
+        Err(Trouble::Unavailable)
     }
 
     /// What goes behind "Bearer", good for another minute at least.
     pub fn access(&self) -> Result<Secret, Trouble> {
-        Err(Trouble::Unbuilt)
+        self.renewed(None)
     }
 
     pub fn me(&self) -> Result<Me, Trouble> {
-        Err(Trouble::Unbuilt)
+        let r = self.ask("GET", "/v1/me", None, &|| false)?.done()?;
+        let v: Value = serde_json::from_slice(&r.body).unwrap_or_default();
+        let word = |k: &str| v[k].as_str().map(String::from).ok_or(Trouble::Other);
+        Ok(Me { id: word("id")?, email: word("email")?, interviews_left: v["interviews_left"].as_i64().ok_or(Trouble::Other)?.clamp(0, u32::MAX as i64) as u32 })
     }
 
+    #[cfg(test)]
     pub fn sign_out(&self) -> Result<(), Trouble> {
-        Err(Trouble::Unbuilt)
+        self.log_out(self.leave())
     }
+
+    /// Nobody is signed in here any more. Returns what there was, for [`Account::log_out`].
+    pub(super) fn leave(&self) -> Option<Kept> {
+        let mut state = self.state();
+        let kept = self.look(&mut state);
+        self.empty(&mut state);
+        kept.ok().flatten()
+    }
+
+    /// Tells the service.
+    pub(super) fn log_out(&self, kept: Option<Kept>) -> Result<(), Trouble> {
+        // One that is out over there is out.
+        let Some(mut kept) = kept else { return Ok(()) };
+        for last in [false, true] {
+            if last || self.good(&kept) {
+                let r = self.fetch("POST", "/v1/auth/logout", Some(&kept.access), None, &|| false)?;
+                if r.status != 401 {
+                    return r.done().map(|_| ());
+                }
+            }
+            if !last {
+                kept = match self.fresh(&kept.refresh) {
+                    Err(Trouble::SignedOut) => return Ok(()),
+                    r => r?,
+                };
+            }
+        }
+        Ok(())
+    }
+
+    /// Nothing is left of it here.
+    pub(super) fn forget(&self) {
+        self.empty(&mut self.state());
+    }
+
+    /// Asks with the credentials, and once more after a 401 with new ones. What
+    /// else the service says is in the reply.
+    pub(super) fn ask(&self, method: &str, path: &str, body: Option<&Value>, stop: &dyn Fn() -> bool) -> Result<Reply, Trouble> {
+        let mut access = self.access()?;
+        for last in [false, true] {
+            let r = self.fetch(method, path, Some(&access), body, stop)?;
+            if r.status != 401 {
+                return Ok(r);
+            }
+            if !last {
+                access = self.renewed(Some(&access))?;
+            }
+        }
+        self.refused(&access);
+        Err(Trouble::SignedOut)
+    }
+
+    /// Also this new one got a 401: they are out.
+    fn refused(&self, access: &Secret) {
+        let mut state = self.state();
+        // Unless somebody signed in meanwhile.
+        if state.kept.as_ref().is_some_and(|k| k.access == *access) {
+            self.empty(&mut state);
+        }
+    }
+
+    /// `not`: the service doesn't take this one.
+    pub(super) fn renewed(&self, not: Option<&Secret>) -> Result<Secret, Trouble> {
+        let before = self.0.renewals.load(SeqCst);
+        let mut state = self.state();
+        let Some(kept) = self.look(&mut state)? else { return Err(Trouble::SignedOut) };
+        if not != Some(&kept.access) && self.good(&kept) {
+            return Ok(kept.access);
+        }
+        // It was tried while this one waited.
+        if self.0.renewals.load(SeqCst) != before
+            && let Some(t) = &state.failed
+        {
+            return Err(t.clone());
+        }
+        let r = match self.fresh(&kept.refresh) {
+            Ok(new) => self.keep(&mut state, new),
+            Err(t) => {
+                if t == Trouble::SignedOut {
+                    self.empty(&mut state);
+                }
+                Err(t)
+            }
+        };
+        state.failed = r.as_ref().err().cloned();
+        self.0.renewals.fetch_add(1, SeqCst);
+        r
+    }
+
+    /// If it runs out within a minute, renews it now, on a thread of its own.
+    /// Not for every frame.
+    pub fn keep_fresh(&self) {
+        let runs_out = self.0.state.try_lock().is_ok_and(|s| s.kept.as_ref().is_some_and(|k| !self.good(k)));
+        if runs_out {
+            let me = self.clone();
+            std::thread::spawn(move || {
+                let _ = me.access();
+            });
+        }
+    }
+
+    /// The one there is, if it is good as it is; only waits for a renewal that is
+    /// under way. For when the App quits: one that was cut off would sign them out.
+    pub(super) fn at_hand(&self, stop: &dyn Fn() -> bool) -> Option<Secret> {
+        loop {
+            match self.0.state.try_lock() {
+                Ok(s) => return self.of(&s.kept),
+                Err(TryLockError::WouldBlock) if !stop() => std::thread::sleep(Duration::from_millis(10)),
+                Err(_) => return None,
+            }
+        }
+    }
+
+    fn state(&self) -> MutexGuard<'_, Held> {
+        self.0.state.lock().unwrap()
+    }
+
+    /// Its first one, if it is good as it is.
+    pub(super) fn of(&self, kept: &Option<Kept>) -> Option<Secret> {
+        kept.as_ref().filter(|k| self.good(k)).map(|k| k.access.clone())
+    }
+
+    fn good(&self, k: &Kept) -> bool {
+        k.clockless || k.until > self.now() + LEFT
+    }
+
+    /// What is in the store, read once.
+    fn look(&self, state: &mut Held) -> Result<Option<Kept>, Trouble> {
+        if state.kept.is_none() {
+            state.kept = self.0.store.read().map_err(|_| Trouble::Keychain)?.and_then(|t| Kept::read(t.as_bytes()));
+        }
+        Ok(state.kept.clone())
+    }
+
+    /// Into the store first.
+    fn keep(&self, state: &mut Held, mut new: Kept) -> Result<Secret, Trouble> {
+        if self.0.store.save(&new.text()).is_err() {
+            self.empty(state);
+            return Err(Trouble::Keychain);
+        }
+        new.clockless = !self.good(&new);
+        let access = new.access.clone();
+        *state = Held { kept: Some(new), failed: None };
+        Ok(access)
+    }
+
+    fn empty(&self, state: &mut Held) {
+        state.kept = None;
+        if self.0.store.remove().is_err() {
+            eprintln!("rec: interview: the sign-in can't be taken out of the keychain");
+            // Then at least it is of no use.
+            let _ = self.0.store.save("");
+        }
+    }
+
+    /// New ones for this one, which is void after that. If the answer gets lost,
+    /// it goes once more: the service may never have seen it.
+    fn fresh(&self, refresh: &Secret) -> Result<Kept, Trouble> {
+        let body = json!({"refresh": refresh.0});
+        for last in [false, true] {
+            // Never given up half-way: that would sign them out.
+            return match self.0.client.fetch("POST", "/v1/auth/refresh", None, Some(&body), PATIENCE, &|| false) {
+                Ok(r) if r.status == 200 => Kept::read(&r.body).ok_or(Trouble::SignedOut),
+                Ok(r) => Err(Trouble::said(&r)),
+                Err(Lost::Maybe) if !last => continue,
+                Err(Lost::Maybe) => Err(Trouble::SignedOut),
+                Err(_) => Err(Trouble::NoConnection),
+            };
+        }
+        Err(Trouble::SignedOut)
+    }
+
+    fn fetch(&self, method: &str, path: &str, access: Option<&Secret>, body: Option<&Value>, stop: &dyn Fn() -> bool) -> Result<Reply, Trouble> {
+        self.0.client.fetch(method, path, access, body, PATIENCE, stop).map_err(|l| if l == Lost::Stopped { Trouble::Cancelled } else { Trouble::NoConnection })
+    }
+}
+
+/// Waits, unless `stop` says so.
+pub(super) fn nap(long: Duration, stop: &dyn Fn() -> bool) -> Result<(), Trouble> {
+    let end = Instant::now() + long;
+    while Instant::now() < end {
+        if stop() {
+            return Err(Trouble::Cancelled);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
+}
+
+/// Somebody who connected, and what they said so far.
+struct Guest {
+    line: TcpStream,
+    said: Vec<u8>,
+}
+
+/// Connections at a time, and bytes of a request: a browser needs a few.
+const GUESTS: usize = 32;
+const LONG: usize = 16_384;
+
+/// Until the browser brings the code.
+fn come_back(listener: &TcpListener, state: &str, end: Instant, stop: &AtomicBool) -> Result<String, Trouble> {
+    let mut guests: Vec<Guest> = vec![];
+    loop {
+        if stop.load(SeqCst) {
+            return Err(Trouble::Cancelled);
+        }
+        if Instant::now() >= end {
+            return Err(Trouble::Late);
+        }
+        while let Ok((line, _)) = listener.accept() {
+            // Those that say nothing make room.
+            if guests.len() >= GUESTS {
+                guests.remove(0);
+            }
+            if line.set_nonblocking(true).is_ok() {
+                guests.push(Guest { line, said: vec![] });
+            }
+        }
+        let mut i = 0;
+        while i < guests.len() {
+            let g = &mut guests[i];
+            let mut b = [0; 4096];
+            let stays = match g.line.read(&mut b) {
+                Ok(0) => false,
+                Ok(n) => {
+                    g.said.extend(&b[..n]);
+                    g.said.len() <= LONG
+                }
+                Err(e) => e.kind() == std::io::ErrorKind::WouldBlock,
+            };
+            if !g.said.windows(4).any(|w| w == b"\r\n\r\n") {
+                if stays { i += 1 } else { drop(guests.remove(i)) }
+                continue;
+            }
+            let mut g = guests.remove(i);
+            let said = String::from_utf8_lossy(&g.said).into_owned();
+            let query = said.strip_prefix("GET /?").and_then(|s| s.split_whitespace().next()).unwrap_or_default();
+            let of = |name: &str| query.split('&').find_map(|p| p.strip_prefix(name)?.strip_prefix('=')).and_then(decoded).filter(|v| !v.is_empty());
+            let (Some(code), Some(theirs)) = (of("code"), of("state")) else {
+                answer(&mut g.line, "404 Not Found", "");
+                continue;
+            };
+            let right = theirs == state;
+            answer(&mut g.line, "200 OK", PAGE);
+            return if right { Ok(code) } else { Err(Trouble::Refused) };
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Neither in the page nor, after it, in the address is anything of the code.
+const PAGE: &str = "<!doctype html><html lang=\"zh-Hant\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><title>OpenIV</title>\
+<body style=\"font: 17px/1.6 -apple-system, sans-serif; margin: 20vh auto; max-width: 24em; padding: 0 1em; text-align: center; color-scheme: light dark\">\
+<p>請回到 OpenIV，這個分頁可以關閉了。</p><p lang=\"en\">Go back to OpenIV. You can close this tab.</p><script>history.replaceState(null, \"\", \"/\")</script></body></html>";
+
+fn answer(to: &mut TcpStream, status: &str, page: &str) {
+    let head = format!("HTTP/1.1 {status}\r\ncontent-type: text/html; charset=utf-8\r\ncontent-length: {}\r\ncache-control: no-store\r\nreferrer-policy: no-referrer\r\nconnection: close\r\n\r\n", page.len());
+    let _ = to.write_all((head + page).as_bytes());
+    let _ = to.shutdown(Shutdown::Write);
+}
+
+/// A part of an address as it was meant.
+fn decoded(s: &str) -> Option<String> {
+    let (mut out, mut at) = (vec![], s.bytes());
+    while let Some(b) = at.next() {
+        out.push(if b == b'%' {
+            let mut half = || (at.next()? as char).to_digit(16);
+            (half()? * 16 + half()?) as u8
+        } else {
+            b
+        });
+    }
+    String::from_utf8(out).ok()
+}
+
+const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+/// 64 letters, 6 random bits each, from the system.
+fn random() -> String {
+    let mut b = [0u8; 64];
+    // SAFETY: it writes as many bytes as it is told.
+    unsafe { libc::arc4random_buf(b.as_mut_ptr().cast(), b.len()) };
+    b.iter().map(|b| ABC[(b & 63) as usize] as char).collect()
+}
+
+/// S256 of RFC 7636.
+fn challenge(verifier: &str) -> String {
+    unsafe extern "C" {
+        fn CC_SHA256(data: *const u8, len: u32, out: *mut u8) -> *mut u8;
+    }
+    // One more, so that it is made of whole threes.
+    let mut sum = [0u8; 33];
+    // SAFETY: it reads as many bytes as it is told, and writes 32.
+    unsafe { CC_SHA256(verifier.as_ptr(), verifier.len() as u32, sum.as_mut_ptr()) };
+    let all = sum.chunks(3).flat_map(|c| {
+        let n = u32::from_be_bytes([0, c[0], c[1], c[2]]);
+        [18, 12, 6, 0].map(|by| ABC[(n >> by & 63) as usize] as char)
+    });
+    all.take(43).collect()
 }
 
 #[cfg(test)]
