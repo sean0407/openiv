@@ -108,6 +108,7 @@ use super::import::State;
 use super::memory::whole;
 use super::once::{self, Running};
 use super::secrets::GONE;
+use super::service::Kind;
 use super::Wake;
 use crate::i18n::t;
 
@@ -621,7 +622,7 @@ pub struct Desk {
 
 impl Default for Desk {
     fn default() -> Desk {
-        Desk::with(Setup::real)
+        Desk::with(|| Setup::of(Kind::Prep))
     }
 }
 
@@ -1014,7 +1015,7 @@ pub(crate) mod stand {
         /// The key is made up.
         pub fn setup(&self) -> impl Fn() -> Setup + 'static {
             let (url, book) = (self.url.clone(), self.book.clone());
-            move || Setup { url: url.clone(), book: book.clone(), key: Box::new(|| Ok(Some("k".into()))) }
+            move || Setup { url: url.clone(), book: book.clone(), key: Box::new(|| Ok(Some("k".into()))), service: None }
         }
 
         pub fn asked(&self) -> Vec<Value> {

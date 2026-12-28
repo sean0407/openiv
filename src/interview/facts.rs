@@ -2881,7 +2881,7 @@ pub(crate) mod tests {
         let key = std::env::var("OPENIV_FACTS_KEY").expect("OPENIV_FACTS_KEY: an API key; this costs money");
         let book = std::env::temp_dir().join(format!("openiv-facts-real-{}-{name}", std::process::id())).join("claude.json");
         Book::update(&book, |b| b.limit = 1.0).unwrap();
-        move || Setup { url: "https://api.anthropic.com/v1/messages".into(), book: book.clone(), key: Box::new({ let k = key.clone(); move || Ok(Some(k)) }) }
+        move || Setup { url: "https://api.anthropic.com/v1/messages".into(), book: book.clone(), key: Box::new({ let k = key.clone(); move || Ok(Some(k)) }), service: None }
     }
 
     fn asked(setup: Setup, cards: Vec<Card>, question: &str) -> coach::Answer {

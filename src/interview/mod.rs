@@ -4,12 +4,16 @@
 //! Nothing listens until an [`Interview`] starts, and it only starts with an
 //! [`Agreed`], which only [`Consent::agreed`] makes.
 
+pub mod account;
+mod address;
 pub mod batch;
 pub mod budget;
 pub mod cards;
 pub mod claude;
 pub mod coach;
 pub mod facts;
+#[cfg(test)]
+pub(crate) mod fake;
 pub mod import;
 pub mod listen;
 pub mod look;
@@ -23,6 +27,7 @@ pub mod prefs;
 pub mod review;
 pub mod score;
 pub mod secrets;
+pub mod service;
 pub mod terms;
 pub mod vet;
 pub mod voice;
@@ -81,6 +86,7 @@ use anyhow::{Context, Result, bail};
 use cards::Card;
 use listen::{RATE, Sound, SystemSound};
 use own::Own;
+use service::Kind;
 use terms::Terms;
 
 /// What the other side agreed to for this one interview, as the person says.
@@ -587,7 +593,11 @@ impl Interview {
     /// Start listening; `wake` is called whenever the log changes. It returns
     /// at once: `Phase` tells how it goes.
     pub fn start(agreed: Agreed, source: Source, plan: Plan, wake: Wake) -> Interview {
-        Interview::saving(transcriber(), coach::Setup::real(), agreed, source, plan, wake, past::dir())
+        let setup = coach::Setup::of(Kind::of(&source));
+        if agreed.cloud() {
+            service::warm(&setup, &plan.cards, &plan.job);
+        }
+        Interview::saving(transcriber(), setup, agreed, source, plan, wake, past::dir())
     }
 
     /// One whose last words come a second after it was told to stop.
@@ -714,6 +724,14 @@ impl Interview {
         drop(l);
         if last {
             self.stop();
+        }
+    }
+
+    /// They want suggestions again, for one more interview: see `coach::Offer`. Once.
+    pub fn go_on(&self) {
+        let mut l = self.log();
+        if l.coach.offer == coach::Offer::Open {
+            l.coach.offer = coach::Offer::Taken;
         }
     }
 
@@ -1627,7 +1645,7 @@ mod tests {
         serve(server, reply, tx);
         let book = std::env::temp_dir().join(format!("openiv-api-{}-{}.json", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
         budget::Book::update(&book, |b| b.limit = limit).unwrap();
-        (rx, coach::Setup { url, book, key: Box::new(|| Ok(Some("sk-test".into()))) })
+        (rx, coach::Setup { url, book, key: Box::new(|| Ok(Some("sk-test".into()))), service: None })
     }
 
     fn stream(text: &str) -> String {

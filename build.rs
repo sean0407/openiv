@@ -1,7 +1,20 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[path = "src/interview/address.rs"]
+mod address;
+
 fn main() {
+    // The service that this build is for, if any: see `service`. Another address
+    // isn't taken for "none", as the App would then ask for a key.
+    println!("cargo:rerun-if-env-changed=OPENWHY_API");
+    if let Some(url) = std::env::var_os("OPENWHY_API") {
+        let debug = std::env::var("PROFILE").is_ok_and(|p| p == "debug");
+        let url = url.into_string().expect("OPENWHY_API is text");
+        if let Err(why) = address::checked(&url, debug) {
+            panic!("OPENWHY_API can't be used: {why}");
+        }
+    }
     // Embed Info.plist into the Mach-O so TCC finds usage strings and a stable
     // bundle identifier even when the binary runs outside an .app bundle.
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));

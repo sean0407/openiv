@@ -25,12 +25,17 @@
 //! - The status may go to the log for whoever looks for a mistake, without the
 //!   API's words: they may repeat what was sent.
 //! - Whoever shows it translates it: also `Ai::Failed` and `Ai::Stopped`.
+//!
+//! What goes to the service instead (see `service`) goes this way too, with the
+//! account's credentials in place of the key: [`Client::fetch`], and
+//! [`Client::ask`] for Claude's events, which are read by the same code. Why that
+//! failed is one of `service`'s own.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use objc2::rc::Retained;
@@ -39,7 +44,13 @@ use objc2::{AnyThread, DefinedClass, define_class, msg_send};
 use objc2_foundation::*;
 use serde_json::Value;
 
+use super::account::Secret;
 use super::budget::Usage;
+use super::service;
+
+/// This build asks Claude itself. One for the service has none of what only that
+/// needs: see `service`.
+pub const DIRECT: bool = option_env!("OPENWHY_API").is_none();
 
 /// What a `Trouble` says.
 const BUSY: &str = "Claude is busy. Try again in a moment.";
@@ -68,6 +79,8 @@ enum Raw {
     Bytes(u16, Vec<u8>),
     /// Status, seconds to wait, and the network's error (code, words).
     End(u16, Option<u64>, Option<(isize, String)>),
+    /// It never went: see `Call::failed`.
+    Never(Trouble),
 }
 
 type Calls = Arc<Mutex<HashMap<usize, Sender<Raw>>>>;
@@ -86,7 +99,7 @@ define_class!(
     unsafe impl NSURLSessionDelegate for Delegate {}
 
     unsafe impl NSURLSessionTaskDelegate for Delegate {
-        /// The key goes to no other address.
+        /// The key goes to no other address, nor do the credentials.
         #[unsafe(method(URLSession:task:willPerformHTTPRedirection:newRequest:completionHandler:))]
         unsafe fn redirect(&self, _s: &NSURLSession, _t: &NSURLSessionTask, _r: &NSHTTPURLResponse, _n: &NSURLRequest, answer: &block2::DynBlock<dyn Fn(*mut NSURLRequest)>) {
             answer.call((std::ptr::null_mut(),));
@@ -151,15 +164,118 @@ impl Client {
         let r = NSMutableURLRequest::requestWithURL(&self.url);
         r.setHTTPMethod(&NSString::from_str("POST"));
         r.setHTTPBody(Some(&NSData::with_bytes(body.to_string().as_bytes())));
-        for (k, v) in [("content-type", "application/json"), ("anthropic-version", "2026-10-21"), ("x-api-key", self.key.as_str())] {
-            r.setValue_forHTTPHeaderField(Some(&NSString::from_str(v)), &NSString::from_str(k));
+        if DIRECT {
+            for (k, v) in [("content-type", "application/json"), ("anthropic-version", "2026-10-21"), ("x-api-key", self.key.as_str())] {
+                r.setValue_forHTTPHeaderField(Some(&NSString::from_str(v)), &NSString::from_str(k));
+            }
         }
-        let task = self.session.dataTaskWithRequest(&r);
+        let (task, rx) = self.begin(&r);
+        Call { task: Some(task), rx, buf: vec![], streamed: body["stream"] == true, usage: None, reached: false, stop: None, far: None, over: false }
+    }
+
+    fn begin(&self, r: &NSURLRequest) -> (Retained<NSURLSessionDataTask>, Receiver<Raw>) {
+        let task = self.session.dataTaskWithRequest(r);
         let (tx, rx) = channel();
         self.calls.lock().unwrap().insert(task.taskIdentifier(), tx);
         task.resume();
-        Call { task, rx, buf: vec![], streamed: body["stream"] == true, usage: None, reached: false, stop: None }
+        (task, rx)
     }
+
+    /// For the service. `idle`: how long nothing at all may come.
+    fn request(&self, method: &str, path: &str, access: Option<&Secret>, body: Option<&Value>, idle: Duration) -> Retained<NSMutableURLRequest> {
+        let base = self.url.absoluteString().map(|u| u.to_string()).unwrap_or_default();
+        let url = NSURL::URLWithString(&NSString::from_str(&(base + path))).expect("an address");
+        let r = NSMutableURLRequest::requestWithURL(&url);
+        r.setHTTPMethod(&NSString::from_str(method));
+        r.setTimeoutInterval(idle.as_secs_f64());
+        if let Some(b) = body {
+            r.setHTTPBody(Some(&NSData::with_bytes(b.to_string().as_bytes())));
+            r.setValue_forHTTPHeaderField(Some(&NSString::from_str("application/json")), &NSString::from_str("content-type"));
+        }
+        if let Some(a) = access {
+            bear(&r, a);
+        }
+        r
+    }
+
+    /// Asks the service, whose answer comes in one piece. Setting `stop` hangs up.
+    pub fn fetch(&self, method: &str, path: &str, access: Option<&Secret>, body: Option<&Value>, patience: Duration, stop: &dyn Fn() -> bool) -> Result<Reply, Lost> {
+        objc2::rc::autoreleasepool(|_| {
+            let (task, rx) = self.begin(&self.request(method, path, access, body, patience));
+            let (end, mut all) = (Instant::now() + patience, vec![]);
+            let r = loop {
+                match rx.recv_timeout(Duration::from_millis(10)) {
+                    Ok(Raw::Bytes(_, b)) => all.extend(b),
+                    Ok(Raw::End(status, wait, None)) => return Ok(Reply { status, wait, body: all }),
+                    Ok(Raw::End(status, _, Some((code, words)))) => {
+                        eprintln!("rec: interview: no connection to the service: {words} ({code})");
+                        // Without a byte of it gone, nobody has seen it.
+                        let went = status != 0 || !UNSENT.contains(&code) && task.countOfBytesSent() > 0;
+                        break if went { Lost::Maybe } else { Lost::Unsent };
+                    }
+                    _ if stop() => break Lost::Stopped,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) if Instant::now() < end => {}
+                    _ => break if task.countOfBytesSent() > 0 { Lost::Maybe } else { Lost::Unsent },
+                }
+            };
+            task.cancel();
+            Err(r)
+        })
+    }
+
+    /// Asks Claude through the service. `renew` is for a 401: then it goes once
+    /// more with what that brings, and `refused` hears of it if that is no good either.
+    pub fn ask(self: &Arc<Client>, path: &str, access: &Secret, body: &Value, patience: Duration, renew: Renew, refused: Refused) -> Call {
+        // As with Claude directly: see `new`.
+        let request = self.request("POST", path, Some(access), Some(body), Duration::from_secs_f64((patience.as_secs_f64() / 2.0).min(60.0)));
+        let (task, rx) = self.begin(&request);
+        let far = Far { client: self.clone(), request, renew: Some(renew), coming: None, refused: Some(refused), newer: None, until: Instant::now() + patience };
+        Call { task: Some(task), rx, buf: vec![], streamed: true, usage: None, reached: false, stop: None, far: Some(far), over: false }
+    }
+}
+
+fn bear(r: &NSMutableURLRequest, access: &Secret) {
+    r.setValue_forHTTPHeaderField(Some(&NSString::from_str(&format!("Bearer {}", access.open()))), &NSString::from_str("authorization"));
+}
+
+/// Not connected, no such host, can't connect: never sent.
+const UNSENT: [isize; 3] = [-1009, -1003, -1004];
+
+/// What the service said.
+pub struct Reply {
+    pub status: u16,
+    /// Seconds.
+    pub wait: Option<u64>,
+    pub body: Vec<u8>,
+}
+
+/// Why it said nothing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Lost {
+    /// It never got there.
+    Unsent,
+    /// It may have.
+    Maybe,
+    Stopped,
+}
+
+/// Begins to get newer credentials, on a thread of its own.
+pub type Renew = Box<dyn FnOnce() -> Receiver<Result<Secret, service::Trouble>>>;
+
+/// These newer ones got a 401, too. Doesn't take long.
+pub type Refused = Box<dyn FnOnce(Secret)>;
+
+/// What a call through the service has besides.
+struct Far {
+    client: Arc<Client>,
+    request: Retained<NSMutableURLRequest>,
+    /// Gone once it was used.
+    renew: Option<Renew>,
+    coming: Option<Receiver<Result<Secret, service::Trouble>>>,
+    refused: Option<Refused>,
+    /// It went once more, with these.
+    newer: Option<Secret>,
+    until: Instant,
 }
 
 impl Drop for Client {
@@ -170,7 +286,8 @@ impl Drop for Client {
 
 /// A call under way. Dropping it cancels it.
 pub struct Call {
-    task: Retained<NSURLSessionDataTask>,
+    /// None if it never went.
+    task: Option<Retained<NSURLSessionDataTask>>,
     rx: Receiver<Raw>,
     buf: Vec<u8>,
     /// It comes bit by bit, and not all at once in the end.
@@ -180,20 +297,64 @@ pub struct Call {
     /// It may have reached the API, so it may cost something.
     pub reached: bool,
     stop: Option<String>,
+    /// Through the service.
+    far: Option<Far>,
+    /// The service says that the session is over, or knows none.
+    pub over: bool,
 }
 
 impl Drop for Call {
     fn drop(&mut self) {
-        self.task.cancel();
+        if let Some(t) = &self.task {
+            t.cancel();
+        }
     }
 }
 
 impl Call {
+    /// One that never went, and why: that is the first and the last it says. It
+    /// says nothing if nobody waits for it any more.
+    pub fn failed(why: Option<Trouble>) -> Call {
+        let (tx, rx) = channel();
+        if let Some(why) = why {
+            let _ = tx.send(Raw::Never(why));
+        }
+        Call { task: None, rx, buf: vec![], streamed: true, usage: None, reached: false, stop: None, far: None, over: false }
+    }
+
     /// What arrived since the last time.
     pub fn poll(&mut self) -> Vec<Out> {
         let mut out = vec![];
+        if let Some(t) = self.go_again() {
+            return vec![Out::Failed(t.in_a_call())];
+        }
         while let Ok(raw) = self.rx.try_recv() {
             match raw {
+                Raw::Never(why) => out.push(Out::Failed(why)),
+                Raw::End(401, ..) if self.far.as_ref().is_some_and(|f| f.renew.is_some()) => {
+                    let f = self.far.as_mut().unwrap();
+                    f.coming = f.renew.take().map(|r| r());
+                    self.buf.clear();
+                }
+                Raw::End(status, wait, error) if self.far.is_some() => {
+                    self.over = matches!(status, 404 | 409);
+                    if status == 401
+                        && let Some(f) = &mut self.far
+                        && let (Some(refused), Some(newer)) = (f.refused.take(), f.newer.take())
+                    {
+                        refused(newer);
+                    }
+                    let t = match error {
+                        Some((code, words)) => {
+                            eprintln!("rec: interview: no connection to the service: {words} ({code})");
+                            service::Trouble::NoConnection
+                        }
+                        // It broke off.
+                        None if status == 200 => service::Trouble::NoConnection,
+                        None => service::Trouble::said(&Reply { status, wait, body: std::mem::take(&mut self.buf) }),
+                    };
+                    out.push(Out::Failed(t.in_a_call()));
+                }
                 Raw::Bytes(200, b) => {
                     self.reached = true;
                     self.buf.extend(b);
@@ -217,13 +378,35 @@ impl Call {
                 Raw::End(status, wait, None) => out.push(Out::Failed(refused(status, wait, &self.buf))),
                 Raw::End(status, _, Some((code, words))) => {
                     eprintln!("rec: interview: no connection to Claude: {words} ({code})");
-                    // Not connected, no such host, can't connect: never sent.
-                    self.reached = status != 0 || !matches!(code, -1009 | -1003 | -1004);
+                    self.reached = status != 0 || !UNSENT.contains(&code);
                     out.push(Out::Failed(later(NO_CONNECTION)));
                 }
             }
         }
         out
+    }
+
+    /// Through the service: once more if newer credentials are here. Returns why
+    /// it won't, or that it took too long.
+    fn go_again(&mut self) -> Option<service::Trouble> {
+        let f = self.far.as_mut()?;
+        if Instant::now() >= f.until {
+            if let Some(t) = &self.task {
+                t.cancel();
+            }
+            return Some(service::Trouble::NoConnection);
+        }
+        match f.coming.as_ref()?.try_recv().ok()? {
+            Ok(access) => {
+                f.coming = None;
+                bear(&f.request, &access);
+                f.newer = Some(access);
+                let (task, rx) = f.client.begin(&f.request);
+                (self.task, self.rx) = (Some(task), rx);
+                None
+            }
+            Err(t) => Some(t),
+        }
     }
 
     /// An answer that wasn't streamed. Its text is of no use to anybody yet.
@@ -247,6 +430,7 @@ impl Call {
                 self.stop = v["delta"]["stop_reason"].as_str().map(Into::into);
             }
             "message_stop" => return Some(Out::Done(self.stop.take().unwrap_or_default())),
+            "error" if self.far.is_some() => return Some(Out::Failed(service::Trouble::AiFailed.in_a_call())),
             "error" => return Some(Out::Failed(later(BUSY))),
             _ => {}
         }
@@ -347,8 +531,11 @@ impl Key {
         unsafe { SecItemCopyMatching(&self.query(), std::ptr::null_mut()) == 0 }
     }
 
-    /// macOS may ask the person, for as long as they take.
+    /// macOS may ask the person, for as long as they take; so not for a script.
     pub fn read(self) -> Result<Option<String>> {
+        if crate::app::scripted() {
+            bail!("a script's window doesn't read the keychain");
+        }
         let q = self.query();
         let mut data = std::ptr::null_mut();
         // SAFETY: the result is a CFData that is ours to release, which is an

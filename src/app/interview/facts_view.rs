@@ -146,7 +146,7 @@ use std::sync::Arc;
 
 use egui::{Button, Color32, Label, RichText, TextEdit, Ui, vec2};
 
-use super::{GREEN, ORANGE, delete_button, heading, label};
+use super::{GREEN, ORANGE, by_way, delete_button, heading, label, priced, silent};
 use crate::app::theme::{self, BODY, SECONDARY};
 use crate::app::widgets as w;
 use crate::i18n::{t, tf};
@@ -177,6 +177,8 @@ pub(super) struct Desk {
     /// before, all of it decided.
     items: Vec<Item>,
     before: usize,
+    /// It isn't their money: see `service`.
+    pub free: bool,
     /// What looking costs at most.
     most: Option<f64>,
     edit: Option<Edit>,
@@ -234,6 +236,7 @@ const ALL: u64 = 0;
 impl Desk {
     pub fn new(store: Store) -> Desk {
         Desk {
+            free: false,
             store,
             facts: vec![],
             trouble: None,
@@ -360,10 +363,11 @@ pub(super) fn after(ui: &mut Ui, d: &mut Desk, agreed: Option<Agreed>, log: &Log
     let Some(agreed) = agreed.filter(|a| facts::may(*a, log)) else { return };
     label(ui, "What did you say that is worth remembering?");
     // Going over all of the text takes too long for every frame.
-    let most = format!("{:.2}", *d.most.get_or_insert_with(|| facts::most(log)) + 0.005);
+    let (free, most) = (d.free, *d.most.get_or_insert_with(|| facts::most(log)));
     let Some(search) = &d.search else {
         w::card(ui, |ui| {
-            w::hint(ui, &tf("Only what you said goes to Claude, not what they said or asked. It costs at most US${}. Nothing is remembered until you confirm it.", &[&most]));
+            let says = ["Only what you said goes to Claude, not what they said or asked. It costs at most US${}. Nothing is remembered until you confirm it.", "Only what you said goes to Claude, not what they said or asked. Nothing is remembered until you confirm it."];
+            w::hint(ui, &priced(free, says, &[], || most));
             if ui.add_enabled(has_key, Button::new(t("Look for Facts"))).clicked() {
                 d.search = facts::find(setup, agreed, log, &d.facts, Arc::new(crate::app::wake));
             }
@@ -377,7 +381,7 @@ pub(super) fn after(ui: &mut Ui, d: &mut Desk, agreed: Option<Agreed>, log: &Log
     }
     if state == State::Working {
         text(ui, t("Claude is going through what you said…"), SECONDARY + 1.0, theme::accent());
-        small(ui, t("If you leave now it stops: what it cost so far counts, and nothing it found is kept."));
+        small(ui, t(if free { "If you leave now it stops, and nothing it found is kept." } else { "If you leave now it stops: what it cost so far counts, and nothing it found is kept." }));
     }
     if !d.items.is_empty() {
         small(ui, t("These are only possible facts. Confirm what really happened: what you read aloud from a suggestion may be here too. What you don't confirm is gone when you leave."));
@@ -412,7 +416,7 @@ pub(super) fn after(ui: &mut Ui, d: &mut Desk, agreed: Option<Agreed>, log: &Log
             false
         }
         State::Failed(e) => {
-            problem(ui, tf("Claude didn't answer: {}", &[&t(e)]));
+            problem(ui, silent(e));
             false
         }
     };
@@ -422,7 +426,9 @@ pub(super) fn after(ui: &mut Ui, d: &mut Desk, agreed: Option<Agreed>, log: &Log
         // What came is theirs to decide first.
         small(ui, t("Once you have decided on the ones above, you can try again."));
     } else if !whole {
-        small(ui, tf("Another try costs at most US${}.", &[&most]));
+        if !free {
+            small(ui, priced(free, ["Another try costs at most US${}."; 2], &[], || most));
+        }
         if ui.add_enabled(has_key, Button::new(t("Try Again"))).clicked() {
             // As Claude put them, too: it may say the same once more.
             let known: Vec<Fact> = d.facts.iter().cloned().chain(d.items.iter().map(|i| i.new.fact(i.new.text()))).collect();
@@ -477,7 +483,7 @@ pub(super) fn row(ui: &mut Ui, d: &mut Desk) {
 pub(super) fn list(ui: &mut Ui, d: &mut Desk, cards: &[Card]) {
     ui.add_space(14.0);
     ui.label(RichText::new(t("My memory")).font(theme::semibold(BODY + 1.0)));
-    w::hint(ui, "Kept only on this Mac, not in Time Machine. The ones that fit go to Claude with your cards when you practice and in the interview.");
+    w::hint(ui, &by_way(d.free, t("Kept only on this Mac, not in Time Machine. The ones that fit go to Claude with your cards when you practice and in the interview.")));
     w::hint(ui, "Deleting one here changes neither a saved interview nor a card that says the same.");
     ui.add_space(8.0);
     if let Some(e) = &d.trouble {

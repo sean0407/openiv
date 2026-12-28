@@ -949,6 +949,64 @@ const ZH: &[(&str, &str)] = &[
     ("Make Choices", "產生選項"),
     ("Make New Choices", "重新產生選項"),
     ("The text you looked over and sent goes to Claude once more. It costs at most US${}.", "你看過並送出的那份內容會再送給 Claude 一次，最多花費 US${}。"),
+    // A build for the service: see `interview::service`.
+    ("You are signed out, so there are no suggestions. Text and cards go on. Sign in again before the next interview.", "你已登出，這場不會有 AI 建議；逐字稿和經歷卡照常。下次面試前請重新登入。"),
+    ("There are no interviews left, so there are no suggestions. Text and cards go on.", "沒有剩餘場次，這場不會有 AI 建議；逐字稿和經歷卡照常。"),
+    ("Today's uses are used up. There are more tomorrow. Text and cards go on.", "今天的使用次數已用完，明天可以再用；逐字稿和經歷卡照常。"),
+    ("Today's limit for the AI is reached. It works again tomorrow. Text and cards go on.", "今天的 AI 用量已達上限，明天恢復；逐字稿和經歷卡照常。"),
+    ("Too many questions in a short time. It goes on in a moment.", "短時間內問了太多題，稍後會自動繼續。"),
+    ("This connection to the AI is over, or too many are open at once. Text and cards go on.", "和 AI 的這次連線已經結束，或同時開了太多個；逐字稿和經歷卡照常。"),
+    ("That was too much to send at once. Send less and try again.", "一次送出的內容太多，請減少後再試。"),
+    ("The AI didn't answer. Try again in a moment.", "AI 沒有回應，請稍後再試。"),
+    ("The service isn't available right now. Try again in a moment.", "服務暫時無法使用，請稍後再試。"),
+    ("The service can't be reached. Check the network and try again.", "連不上服務，請檢查網路後再試。"),
+    ("The service couldn't do this. Try again later.", "服務沒辦法處理這一次，請稍後再試。"),
+    ("The browser didn't come back in time. Sign in again.", "等不到瀏覽器完成登入，請再登入一次。"),
+    ("Signing in was cancelled.", "已取消登入。"),
+    ("Signing in didn't work. Sign in again.", "登入沒有成功，請再登入一次。"),
+    ("The sign-in can't be kept in this Mac's keychain, so you aren't signed in.", "登入資料存不進這台 Mac 的鑰匙圈，所以沒有登入。"),
+    ("An interview is running. End it before you delete the account.", "面試還在進行中，請先結束再刪除帳號。"),
+    ("That isn't the account's email address.", "輸入的 Email 和帳號不同。"),
+    ("Sign In", "登入"),
+    ("Sign in with Google in your browser. Without it, the text and your cards still work.", "用瀏覽器以 Google 帳號登入。沒登入時，逐字稿和經歷卡照常可用。"),
+    ("Waiting for the browser…", "等待瀏覽器完成登入…"),
+    ("{} interviews left", "還有 {} 場"),
+    ("An interview counts once its first suggestion appears. Practice and preparation don't count.", "第一個 AI 建議出現時才扣一場；練習和事前準備不扣場。"),
+    ("No interviews left", "沒有剩餘場次"),
+    ("Practice and preparation still work.", "練習和事前準備仍然可以使用。"),
+    ("Sign Out", "登出"),
+    ("Delete Account", "刪除帳號"),
+    ("This deletes the account and its data, and can't be undone. Records of payments and invoices are kept as the law requires.", "帳號和資料會刪除，無法復原；付款與發票紀錄依法保留。"),
+    ("The {} interviews you have left are lost, including those you paid for.", "剩下的 {} 場會一併作廢，包含已付款的場次。"),
+    ("Your cards and saved interviews stay on this Mac. Delete them here yourself if you don't need them.", "這台 Mac 上的經歷卡和面試紀錄不會刪除；不需要時請自己刪。"),
+    ("To confirm, type {}", "請輸入 {} 確認"),
+    ("Delete for Good", "永久刪除"),
+    ("To start, sign in above.", "請先在上方登入，才能開始。"),
+    ("Sign in first, or add the cards by hand.", "請先登入，或手動新增經歷卡。"),
+    ("Sign in for the full check. What is below was found on this Mac.", "登入後才能完整審查。下面是在這台 Mac 上先檢查到的。"),
+    ("You are signed out on this Mac, and nothing of it is kept here. The service couldn't be told.", "這台 Mac 已登出，登入資料也已清除；但沒能通知服務。"),
+    ("The account is deleted.", "帳號已刪除。"),
+    ("You are signed out. Sign in to go on.", "你已登出，請登入後再繼續。"),
+    ("There are no interviews left. Practice and preparation still work.", "沒有剩餘場次；練習和事前準備仍然可以使用。"),
+    ("Too many questions in a short time. Try again in a moment.", "短時間內問了太多題，請稍後再試。"),
+    ("The sign-in can't be read from this Mac's keychain. Allow OpenIV to use it, then try again.", "讀不到這台 Mac 鑰匙圈裡的登入資料，請允許 OpenIV 使用後再試。"),
+    ("The account may already be deleted. Try again in a moment, or sign in again to see.", "帳號可能已經刪除，目前還無法確認。請稍後再試，或重新登入查看。"),
+    ("Keep Going (Uses 1 More Interview)", "繼續建議（會再用 1 場）"),
+    ("Opening another one…", "正在重新連線…"),
+    ("It goes to OpenWhy's service first, then to Claude. The service doesn't keep your questions, answers or resume.", "內容會先經過 OpenWhy 的服務再送給 Claude；服務不保存題目、回答與履歷。"),
+    ("Faster, understands less", "速度較快，理解力較低"),
+    ("Sends your cards and this interview's job to Claude.", "會把經歷卡和這次的職缺送給 Claude。"),
+    ("Sends your cards, the resume you just read and this interview's job to Claude.", "會把經歷卡、剛讀取的履歷和這次的職缺送給 Claude。"),
+    ("This is the end of the text.", "全文到這裡結束。"),
+    ("Look it over first: the text above goes to Claude, which makes drafts of cards from it.", "請先檢查：上面的文字會送到 Claude 整理成經歷卡草稿。"),
+    ("Claude thinks of {} questions, this Mac says them aloud, and you answer.", "Claude 出 {} 題，由這台 Mac 唸出來，你用說的回答。"),
+    ("Sends the whole text and your cards to Claude.", "把整場文字和你的經歷卡送到 Claude。"),
+    ("It is only scored if you allow the microphone: the questions, your answers and the job go to Claude.", "允許麥克風後才會評分：題目、你的回答和職缺會送給 Claude。"),
+    ("When it ends it is scored by itself: the questions, your answers and the job go to Claude.", "結束後會自動評分：題目、你的回答和職缺會送給 Claude。"),
+    ("Only what you said goes to Claude, not what they said or asked. Nothing is remembered until you confirm it.", "只把你說的話送給 Claude，不送對方說的話和題目。你確認之前，什麼都不會記住。"),
+    ("The text you looked over and sent goes to Claude once more.", "你看過並送出的那份內容會再送給 Claude 一次。"),
+    ("If you leave now you won't see the score.", "離開就看不到分數。"),
+    ("If you leave now it stops, and nothing it found is kept.", "現在離開就會停止，找到的不會保留。"),
     ("Claude is making choices…", "Claude 正在整理選項…"),
     ("Next", "下一題"),
     ("There are no new choices: {}", "沒有新的選項：{}"),
@@ -1063,7 +1121,7 @@ mod tests {
             "MPEG-4 (.mp4)", "HOME", "REC_DEBUG_PREVIEW", "RecMenuTarget", "4K", "Sonnet 5.6", "Haiku 5.5", "US$", "US${:.2}",
         ];
         let known: std::collections::HashSet<&str> = ZH.iter().map(|(en, _)| *en).collect();
-        let missing: Vec<String> = [include_str!("app/ui.rs"), include_str!("app/menubar.rs"), include_str!("app/interview.rs"), include_str!("app/interview/score_view.rs"), include_str!("app/interview/facts_view.rs")]
+        let missing: Vec<String> = [include_str!("app/ui.rs"), include_str!("app/menubar.rs"), include_str!("app/interview.rs"), include_str!("app/interview/score_view.rs"), include_str!("app/interview/facts_view.rs"), include_str!("app/interview/account_view.rs")]
             .iter()
             .flat_map(|src| literals(src))
             .filter(|l| l.chars().next().is_some_and(|c| c.is_uppercase()) || l.contains(' '))
@@ -1113,7 +1171,7 @@ mod tests {
     /// egui's own widgets don't translate: their text must come through t.
     #[test]
     fn no_text_goes_to_egui_untranslated() {
-        let ui = [include_str!("app/mod.rs"), include_str!("app/ui.rs"), include_str!("app/widgets.rs"), include_str!("app/preview.rs"), include_str!("app/interview.rs"), include_str!("app/interview/score_view.rs"), include_str!("app/interview/facts_view.rs")].map(code).concat();
+        let ui = [include_str!("app/mod.rs"), include_str!("app/ui.rs"), include_str!("app/widgets.rs"), include_str!("app/preview.rs"), include_str!("app/interview.rs"), include_str!("app/interview/score_view.rs"), include_str!("app/interview/facts_view.rs"), include_str!("app/interview/account_view.rs")].map(code).concat();
         for call in ["ui.label(\"", ".button(\"", "Button::new(\"", "RichText::new(\"", "on_hover_text(\"", "hint_text(\""] {
             for (i, _) in ui.match_indices(call) {
                 let text = ui[i + call.len()..].split('"').next().unwrap();
