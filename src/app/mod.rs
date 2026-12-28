@@ -2566,6 +2566,38 @@ mod tests {
         assert_eq!(include_str!("interview.rs").matches("tcc::request_all(").count(), 1);
     }
 
+    /// The preview and a recording look for the screen as they always did.
+    #[test]
+    fn with_permission_the_screen_is_looked_for_as_before() {
+        let asked = std::cell::Cell::new(0);
+        let list = |r: Result<Vec<i32>>| {
+            asked.set(asked.get() + 1);
+            r
+        };
+        assert_eq!(listed(true, || list(Ok(vec![2, 1]))), [2, 1], "in the same order");
+        assert!(listed(true, || list(Err(anyhow::anyhow!("no answer")))).is_empty());
+        assert_eq!(asked.get(), 2);
+        // Also in a script's window, which may record a real screen.
+        let code = include_str!("mod.rs").split("#[cfg(test)]\nmod tests").next().unwrap();
+        let options = code.split("fn options(&mut self").nth(1).unwrap().split("\n    }\n").next().unwrap();
+        assert!(options.contains("listed(screen_allowed(), crate::screen::displays)"));
+    }
+
+    /// Pressing Record says what is missing, and has the button for it.
+    #[test]
+    fn without_permission_a_recording_says_so_and_offers_to_ask() {
+        // Before it looks for a screen, which would only say that there is none.
+        let prepare = include_str!("../main.rs").split("pub fn prepare(").nth(1).unwrap();
+        assert!(prepare.find("check_permissions(").unwrap() < prepare.find("screen::displays()").unwrap());
+        let e = record::MissingPermissions(vec!["Screen & System Audio Recording"]).into();
+        let (says, button) = start_error("Could not start recording", &e);
+        assert!(button && says.contains(t("Request Permissions")) && says.contains(t("Screen & System Audio Recording")), "{says}");
+        let code = include_str!("mod.rs").split("#[cfg(test)]\nmod tests").next().unwrap();
+        let start = code.split("fn start_recording(&mut self)").nth(1).unwrap().split("\n    }\n").next().unwrap();
+        assert!(start.contains("self.options(Some(&file))") && start.contains("permissions_missing = missing"));
+        assert!(include_str!("ui.rs").contains("st.permissions_missing && ui.button(t(\"Request Permissions\"))"));
+    }
+
     /// Another source, or turning off a microphone without permission, takes
     /// back the error of a capture that failed; nothing else does.
     #[test]
