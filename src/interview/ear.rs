@@ -337,7 +337,9 @@ impl Quick {
 
 impl Engine for Quick {
     fn open(&self, lang: interview_audio::Lang) -> Result<Box<dyn Hearing>> {
-        let ready = lock(&self.ready).pop_if(|p| theirs(p.lang) == lang);
+        let next = || lock(&self.ready).pop_if(|p| theirs(p.lang) == lang);
+        // It may have ended since it was ready.
+        let ready = std::iter::from_fn(next).find(|p| !p.ended());
         Ok(Box::new(ready.map_or_else(|| self.put(ours(lang)), Ok)?))
     }
 
@@ -440,6 +442,12 @@ impl Put {
             }
         });
         Put { lang, ear, failed }
+    }
+
+    fn ended(&self) -> bool {
+        let mut ear = lock(&self.ear);
+        ear.look();
+        ear.told.iter().any(|h| matches!(h, Heard::Failed(_)))
     }
 }
 
@@ -644,54 +652,71 @@ fn unquoted(text: &str) -> Option<String> {
 /// An engine that is opened ahead.
 struct Coming {
     is: Stage,
-    /// When it last gave a sign of life.
+    /// When it last gave a sign of life. The last is that it is ready.
     alive: Instant,
+    /// It isn't tried again.
+    last: bool,
+    /// What an engine said why it failed, the last time.
+    why: Option<Why>,
 }
 
 enum Stage {
     Opening(Receiver<Result<Put>>),
-    Loading(Put),
-    Ready(Put),
-    Failed(Why),
+    /// Whether it is ready.
+    Open(Put, bool),
+    Failed,
+}
+
+fn open(quick: &Arc<Quick>, lang: Lang) -> Stage {
+    let (to, opened) = channel();
+    let q = quick.clone();
+    // It may take long, and is let go there if nobody waits any more.
+    std::thread::spawn(move || drop(to.send(q.put(lang))));
+    Stage::Opening(opened)
 }
 
 impl Coming {
-    fn new(quick: &Arc<Quick>, lang: Lang) -> Coming {
-        let (to, opened) = channel();
-        let q = quick.clone();
-        // It may take long, and is let go there if nobody waits any more.
-        std::thread::spawn(move || drop(to.send(q.put(lang))));
-        Coming { is: Stage::Opening(opened), alive: Instant::now() }
+    fn is_ready(&self) -> bool {
+        matches!(self.is, Stage::Open(_, true))
+    }
+
+    fn has_failed(&self) -> bool {
+        matches!(self.is, Stage::Failed)
+    }
+
+    fn fails(&mut self, why: Why) -> Stage {
+        self.why = Some(why);
+        Stage::Failed
     }
 
     /// One step further. Whether it is being fetched.
     fn look(&mut self) -> bool {
         let mut fetched = false;
-        self.is = match std::mem::replace(&mut self.is, Stage::Failed(Why::Failed(CRASHED.into()))) {
+        self.is = match std::mem::replace(&mut self.is, Stage::Failed) {
             Stage::Opening(opened) => match opened.try_recv() {
-                Ok(Ok(put)) => Stage::Loading(put),
-                Ok(Err(e)) => Stage::Failed(Why::Failed(format!("{e:#}"))),
+                Ok(Ok(put)) => Stage::Open(put, false),
+                Ok(Err(e)) => self.fails(Why::Failed(format!("{e:#}"))),
                 Err(TryRecvError::Empty) => Stage::Opening(opened),
-                Err(TryRecvError::Disconnected) => Stage::Failed(Why::Failed(CRASHED.into())),
+                Err(TryRecvError::Disconnected) => self.fails(Why::Failed(CRASHED.into())),
             },
-            Stage::Loading(mut put) => {
+            Stage::Open(mut put, mut ready) => {
                 let mut end = None;
                 for h in put.poll() {
                     match h {
                         Heard::Downloading => (fetched, self.alive) = (true, Instant::now()),
-                        Heard::Ready => end = Some(None),
-                        Heard::Failed(why) => end = Some(Some(why)),
+                        Heard::Ready => (ready, self.alive) = (true, Instant::now()),
+                        // Also after it was ready.
+                        Heard::Failed(why) => end = Some(why),
                         // It got no sound yet.
                         Heard::Partial(..) | Heard::Final(..) => {}
                     }
                 }
                 match end {
-                    None => Stage::Loading(put),
-                    Some(None) => Stage::Ready(put),
-                    Some(Some(why)) => Stage::Failed(why),
+                    Some(why) => self.fails(why),
+                    None => Stage::Open(put, ready),
                 }
             }
-            is => is,
+            Stage::Failed => Stage::Failed,
         };
         fetched
     }
@@ -701,7 +726,8 @@ impl Coming {
 /// long they are fetched: nothing is listened to meanwhile. None if the person
 /// stopped it, and otherwise why there is none for the microphone, if it failed.
 fn load(quick: &Arc<Quick>, lang: Lang, two: bool, log: &Mutex<Log>, stop: &AtomicBool, wake: &Wake) -> Result<Option<Option<String>>> {
-    let mut all: Vec<Coming> = (0..=two as usize).map(|_| Coming::new(quick, lang)).collect();
+    let new = |_| Coming { is: open(quick, lang), alive: Instant::now(), last: false, why: None };
+    let mut all: Vec<Coming> = (0..=two as usize).map(new).collect();
     while !stop.load(Ordering::SeqCst) {
         for c in &mut all {
             if c.look() {
@@ -713,29 +739,45 @@ fn load(quick: &Arc<Quick>, lang: Lang, two: bool, log: &Mutex<Log>, stop: &Atom
                 wake();
             }
         }
-        let ready = all.iter().filter(|c| matches!(c.is, Stage::Ready(_))).count();
-        let mut whys = all.iter().filter_map(|c| match &c.is {
-            Stage::Failed(why) => Some(why.clone()),
-            Stage::Opening(_) | Stage::Loading(_) if ready > 0 && c.alive.elapsed() >= quick.load_timeout() => Some(Why::Failed(TOO_LONG.into())),
-            _ => None,
-        });
-        let (why, more) = (whys.next(), whys.count());
-        if let Some(why) = &why
-            && more + 1 == all.len()
-        {
-            bail!(words(Who::Them, why, lang));
-        }
-        if ready > 0 && ready + why.iter().count() == all.len() {
+        give_up_or_try_again(&mut all, quick, lang);
+        if all.iter().all(|c| c.is_ready() || c.has_failed()) {
+            let failed = all.iter().any(Coming::has_failed);
+            let why = all.iter().filter(|c| c.has_failed()).find_map(|c| c.why.clone()).unwrap_or(Why::Failed(TOO_LONG.into()));
+            if !all.iter().any(Coming::is_ready) {
+                bail!(words(Who::Them, &why, lang));
+            }
             for c in all {
-                if let Stage::Ready(put) = c.is {
+                if let Stage::Open(put, true) = c.is {
                     quick.keep(put);
                 }
             }
-            return Ok(Some(why.map(|w| words(Who::Me, &w, lang))));
+            return Ok(Some(failed.then(|| words(Who::Me, &why, lang))));
         }
         std::thread::sleep(LOOK);
     }
     Ok(None)
+}
+
+/// One that says nothing for too long has failed, once it is known what became of
+/// the other. One that failed is tried once more when the other is ready, unless
+/// the interview has waited for it since then.
+fn give_up_or_try_again(all: &mut [Coming], quick: &Arc<Quick>, lang: Lang) {
+    let ready = all.iter().find(|c| c.is_ready()).map(|c| c.alive);
+    let known = ready.is_some() || all.iter().any(Coming::has_failed);
+    for c in all.iter_mut().filter(|c| !c.is_ready()) {
+        let until = c.alive + quick.load_timeout();
+        if known && !c.has_failed() && Instant::now() >= until {
+            c.is = Stage::Failed;
+            c.last |= ready.is_some_and(|ready| ready < until);
+        }
+        if let Some(ready) = ready
+            && c.has_failed()
+            && !c.last
+        {
+            // It has only what is left of the time.
+            (c.is, c.alive, c.last) = (open(quick, lang), ready, true);
+        }
+    }
 }
 
 /// What the App has to do for the sound itself.
