@@ -856,6 +856,105 @@ fn the_last_words_as_soon_as_before() {
     assert!(middle < 0.03 && later[10] < 0.15, "it is slower than before");
 }
 
+/// How much later two may be ready than one, in the middle: with a microphone an
+/// interview only begins once both are.
+const BOTH: f64 = 0.3;
+
+/// Seconds until so many engines are ready that are opened at the same moment, and
+/// how many MB each program called `name` has then. Its model may be in memory of
+/// macOS's own, which doesn't count here.
+fn opens(engine: &Arc<dyn Engine>, lang: Lang, many: usize, name: &str) -> (f64, Vec<f64>) {
+    let together = Arc::new(std::sync::Barrier::new(many));
+    let all: Vec<_> = (0..many)
+        .map(|_| {
+            let (engine, together) = (engine.clone(), together.clone());
+            std::thread::spawn(move || -> Result<(f64, Box<dyn Hearing>)> {
+                together.wait();
+                let t = Instant::now();
+                let mut hearing = engine.open(theirs(lang))?;
+                while t.elapsed() < Duration::from_secs(30) {
+                    for h in hearing.poll() {
+                        match h {
+                            Heard::Ready => return Ok((t.elapsed().as_secs_f64(), hearing)),
+                            Heard::Failed(why) => bail!("{why:?}"),
+                            Heard::Downloading => bail!("the model has to be there before"),
+                            _ => {}
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                bail!("not ready after 30 s")
+            })
+        })
+        .collect();
+    let all: Vec<_> = all.into_iter().map(|t| t.join().unwrap().unwrap_or_else(|e| panic!("one of {many} for {lang:?} never got ready: {e:#}"))).collect();
+    let took = all.iter().map(|a| a.0).fold(0.0, f64::max);
+    let mb = programs(name);
+    drop(all);
+    until("the programs are gone", || programs(name).is_empty());
+    (took, mb)
+}
+
+/// The memory of each program of that name that this one started, in MB.
+fn programs(name: &str) -> Vec<f64> {
+    let out = std::process::Command::new("/bin/ps").args(["-axo", "ppid=,rss=,comm="]).output().unwrap();
+    let me = std::process::id().to_string();
+    let its = |l: &str| {
+        let mut parts = l.split_whitespace();
+        let (parent, kb) = (parts.next()?, parts.next()?.parse::<f64>().ok()?);
+        (parent == me && l.ends_with(name)).then_some(kb / 1024.0)
+    };
+    String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| its(l.trim_end())).collect()
+}
+
+/// The middle and the most.
+fn middle(all: &[f64]) -> (f64, f64) {
+    let mut all = all.to_vec();
+    all.sort_by(f64::total_cmp);
+    let n = all.len();
+    ((all[(n - 1) / 2] + all[n / 2]) / 2.0, all[n - 1])
+}
+
+/// One and two of them in turn, neither always the first, ten times; and once
+/// before that, which is told but doesn't count. Prints it, and returns how much
+/// later two are ready.
+fn one_and_two(engine: &Arc<dyn Engine>, lang: Lang, name: &str) -> f64 {
+    let (mut took, mut mb) = ([vec![], vec![]], vec![]);
+    for round in 0..=10 {
+        let mut now = [0.0; 2];
+        for i in [round % 2, 1 - round % 2] {
+            let (secs, each) = opens(engine, lang, i + 1, name);
+            assert_eq!(each.len(), i + 1, "programs called {name}");
+            now[i] = secs;
+            if round > 0 {
+                took[i].push(secs);
+                if i == 1 {
+                    mb.push(each);
+                }
+            }
+        }
+        let what = if round == 0 { "first round, doesn't count".into() } else { format!("round {round}") };
+        println!("{lang:?}, {what}: one {:.3} s, two {:.3} s", now[0], now[1]);
+    }
+    let [one, two] = [&took[0], &took[1]].map(|t| middle(t));
+    let later = two.0 - one.0;
+    println!("{lang:?}: one: middle {:.3} s, slowest {:.3} s; two: middle {:.3} s, slowest {:.3} s; two are later by {later:+.3} s in the middle, {:+.3} s at the slowest", one.0, one.1, two.0, two.1, two.1 - one.1);
+    let sums: Vec<f64> = mb.iter().map(|m| m.iter().sum()).collect();
+    let [a, b] = [0, 1].map(|i| middle(&mb.iter().map(|m| m[i]).collect::<Vec<_>>()).0);
+    println!("{lang:?}: MB of the two programs: middle {a:.0} and {b:.0}, together {:.0}, at most {:.0}", middle(&sums).0, middle(&sums).1);
+    later
+}
+
+/// Alone on the Mac: `heavy.py --alone`. After a restart macOS has to load the model
+/// for the first time: that shows in the first round, if somebody restarts it.
+#[test]
+#[ignore = "needs Apple's speech models, and a Mac with nothing else to do; two minutes"]
+fn how_long_two_take_to_be_ready() {
+    let engine = apple();
+    let later = [Lang::Chinese, Lang::English].map(|lang| (lang, one_and_two(&engine, lang, "interview-transcriber")));
+    assert!(later.iter().all(|l| l.1 <= BOTH), "two take over {BOTH} s longer than one: {later:.3?}");
+}
+
 /// Minutes from OPENWHY_TALK_MINUTES, or an hour: a question every few seconds at
 /// the speed of talk, through a whole interview with a stand-in for Claude.
 /// Nothing ends, no question is missing, and after ten minutes (a sixth of it,
