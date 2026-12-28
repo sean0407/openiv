@@ -20,6 +20,7 @@ use super::budget::{self, Book, Model, Purse, Reserved, Usage};
 use super::cards::{Card, POINTS};
 use super::claude::{Call, Client, KEY, Out, Trouble};
 use super::look::Picture;
+use super::pace::{Clock, Real};
 use super::yours::NO_MERITS;
 use super::{Log, Phase, Wake};
 
@@ -1140,6 +1141,7 @@ struct Coach {
     now: Option<Asking>,
     /// What it may cost together with others.
     purse: Option<Arc<Purse>>,
+    clock: Arc<dyn Clock>,
 }
 
 impl Coach {
@@ -1226,7 +1228,7 @@ impl Coach {
         let ready = if a.fresh { !r.answer.question.is_empty() || !r.answer.points.is_empty() || r.answer.dropped > 0 } else { end == Some(None) && (!r.answer.points.is_empty() || r.answer.nothing) };
         if !r.none && ready {
             if !r.answer.points.is_empty() || r.answer.nothing {
-                r.answer.took.get_or_insert(a.since.elapsed());
+                r.answer.took.get_or_insert(self.clock.now().saturating_duration_since(a.since));
             }
             let mut l = self.log.lock().unwrap();
             let now = l.since.map_or(0.0, |s| s.elapsed().as_secs_f64());
@@ -1260,17 +1262,24 @@ impl Coach {
 
 /// Follow the log until the interview stops.
 pub fn run(setup: Setup, cards: Vec<Card>, job: String, log: Arc<Mutex<Log>>, stop: Arc<AtomicBool>, wake: Wake, purse: Option<Arc<Purse>>) {
+    run_by(Arc::new(Real), setup, cards, job, log, stop, wake, purse);
+}
+
+/// The same by another clock: all its waiting is by this one.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_by(clock: Arc<dyn Clock>, setup: Setup, cards: Vec<Card>, job: String, log: Arc<Mutex<Log>>, stop: Arc<AtomicBool>, wake: Wake, purse: Option<Arc<Purse>>) {
     let say = |ai: Ai| {
         log.lock().unwrap().coach.ai = ai;
         wake();
     };
-    if let Err(e) = follow(setup, cards, job, &log, &stop, &wake, purse) {
+    if let Err(e) = follow(clock, setup, cards, job, &log, &stop, &wake, purse) {
         say(Ai::Stopped(format!("{e:#}")));
     }
     log.lock().unwrap().coach.thinking = false;
 }
 
-fn follow(setup: Setup, cards: Vec<Card>, job: String, log: &Arc<Mutex<Log>>, stop: &AtomicBool, wake: &Wake, purse: Option<Arc<Purse>>) -> Result<()> {
+#[allow(clippy::too_many_arguments)]
+fn follow(clock: Arc<dyn Clock>, setup: Setup, cards: Vec<Card>, job: String, log: &Arc<Mutex<Log>>, stop: &AtomicBool, wake: &Wake, purse: Option<Arc<Purse>>) -> Result<()> {
     let say = |ai: Ai| {
         log.lock().unwrap().coach.ai = ai;
         wake();
@@ -1291,11 +1300,12 @@ fn follow(setup: Setup, cards: Vec<Card>, job: String, log: &Arc<Mutex<Log>>, st
         (l.coach.ai, l.coach.month, l.coach.warn) = (Ai::Ready, book.spent(), book.spent() >= book.warn);
     }
     wake();
-    let mut coach = Coach { client: Client::new(&setup.url, key.trim().into(), Duration::from_secs(30))?, book: setup.book, cards, job, log: log.clone(), wake: wake.clone(), now: None, purse };
-    let (mut last, mut changed) = (String::new(), Instant::now());
+    let mut coach = Coach { client: Client::new(&setup.url, key.trim().into(), Duration::from_secs(30))?, book: setup.book, cards, job, log: log.clone(), wake: wake.clone(), now: None, purse, clock: clock.clone() };
+    let ago = |t: Instant| clock.now().saturating_duration_since(t);
+    let (mut last, mut changed) = (String::new(), clock.now());
     // Letters that were asked about, and when.
     let (mut asked, mut asked_at, mut follow_ups) = (0, None::<Instant>, 0);
-    let mut wait_until = Instant::now();
+    let mut wait_until = clock.now();
     // Before the last question, to ask it once more if that failed.
     let (mut before, mut again) = (None::<usize>, false);
     // What was on the screen last, and since when; and whether to try it again.
@@ -1312,48 +1322,48 @@ fn follow(setup: Setup, cards: Vec<Card>, job: String, log: &Arc<Mutex<Log>>, st
             (l.text(), l.talk(), l.loud)
         };
         if letters(&text) != letters(&last) {
-            changed = Instant::now();
+            changed = clock.now();
         }
         last = text;
         asked = asked.min(letters(&last));
         // Without the question mark of what was asked about.
         let new = after(&last, asked).trim_start_matches(|c: char| !c.is_alphanumeric());
         let pause = if last.trim_end().ends_with(['？', '?']) { PAUSE_ASKED } else { PAUSE };
-        let more = follow_ups < FOLLOW_UPS && asked_at.is_some_and(|t| t.elapsed() < SAME);
+        let more = follow_ups < FOLLOW_UPS && asked_at.is_some_and(|t| ago(t) < SAME);
         // A question mark that comes later isn't another question.
         let question = letters(new) >= 4 && asks(new);
-        let done = changed.elapsed() >= pause || (changed.elapsed() >= REST && loud.is_some_and(|t| t.elapsed() >= QUIET));
+        let done = ago(changed) >= pause || (ago(changed) >= REST && loud.is_some_and(|t| ago(t) >= QUIET));
         // When they stopped talking, if that is known.
         let since = loud.map_or(changed, |t| t.min(changed));
         // A picture doesn't wait for words; one that wasn't asked for waits
         // for the answer before it.
         let (picture, turn) = {
             let mut l = log.lock().unwrap();
-            let go = Instant::now() >= wait_until && l.look.waiting.as_ref().is_some_and(|p| !p.auto || (coach.now.is_none() && !question));
+            let go = clock.now() >= wait_until && l.look.waiting.as_ref().is_some_and(|p| !p.auto || (coach.now.is_none() && !question));
             (if go { l.look.waiting.take() } else { None }, l.look.turn)
         };
-        seen = seen.filter(|s| s.1.elapsed() < STAYS && s.2.1 == turn.1 && (!s.0.auto || s.2.0 == turn.0));
+        seen = seen.filter(|s| ago(s.1) < STAYS && s.2.1 == turn.1 && (!s.0.auto || s.2.0 == turn.0));
         if let Some(p) = picture {
             retry = !seen.as_ref().is_some_and(|s| Arc::ptr_eq(&s.0, &p));
             // A question that this one takes the place of.
             before = before.filter(|_| coach.now.is_some() || !retry).or(question.then_some(asked));
             again = false;
             // The words so far go along.
-            (asked, asked_at, follow_ups) = (letters(&last), Some(Instant::now()), 0);
-            seen = Some((p.clone(), Instant::now(), turn));
-            match coach.ask(&talk, Instant::now(), Some(&p), !p.auto || question) {
+            (asked, asked_at, follow_ups) = (letters(&last), Some(clock.now()), 0);
+            seen = Some((p.clone(), clock.now(), turn));
+            match coach.ask(&talk, clock.now(), Some(&p), !p.auto || question) {
                 Ok(true) => {}
                 Ok(false) => break Ok(()),
                 Err(e) => break Err(e),
             }
-        } else if letters(new) >= 4 && done && Instant::now() >= wait_until && (more || question) {
+        } else if letters(new) >= 4 && done && clock.now() >= wait_until && (more || question) {
             let all = letters(&last);
             // The same words again: that is the second try.
             again &= before == Some(asked);
             before = Some(asked);
             asked = all;
             if question {
-                (asked_at, follow_ups) = (Some(Instant::now()), 0);
+                (asked_at, follow_ups) = (Some(clock.now()), 0);
             } else {
                 follow_ups += 1;
             }
@@ -1366,7 +1376,7 @@ fn follow(setup: Setup, cards: Vec<Card>, job: String, log: &Arc<Mutex<Log>>, st
         }
         match objc2::rc::autoreleasepool(|_| coach.poll()) {
             Ok(Some(wait)) if wait > Duration::ZERO => {
-                wait_until = Instant::now() + wait;
+                wait_until = clock.now() + wait;
                 // Later than this it is no help any more.
                 if wait <= SAME && std::mem::take(&mut retry) && let Some(s) = &seen {
                     log.lock().unwrap().look.waiting.get_or_insert(s.0.clone());
@@ -1379,7 +1389,7 @@ fn follow(setup: Setup, cards: Vec<Card>, job: String, log: &Arc<Mutex<Log>>, st
             Ok(None) => break Ok(()),
             Err(e) => break Err(e),
         }
-        std::thread::sleep(Duration::from_millis(50));
+        clock.nap(Duration::from_millis(50));
     };
     r.and(coach.finish(None))
 }

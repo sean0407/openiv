@@ -15,6 +15,7 @@ pub mod look;
 pub mod memory;
 pub mod once;
 pub mod own;
+pub mod pace;
 pub mod past;
 pub mod practice;
 pub mod prefs;
@@ -539,9 +540,9 @@ impl Recent {
     }
 
     /// The sound since `from`, as far as it is kept.
-    fn since(&self, from: f64) -> Vec<u8> {
+    fn since(&self, from: f64) -> Vec<f32> {
         let count = self.total.saturating_sub((from * RATE).round() as usize).min(self.samples.len());
-        self.samples.range(self.samples.len() - count..).flat_map(|v| v.to_le_bytes()).collect()
+        self.samples.range(self.samples.len() - count..).copied().collect()
     }
 }
 
@@ -932,7 +933,7 @@ fn change_language(ear: &mut Ear, next: &mut Option<Ear>, start: &dyn Fn(usize, 
         let from = log.lock().unwrap().hand_over(n.id, recent.secs());
         // The other one ends here.
         *ear = next.take().unwrap();
-        ear.send(recent.since(from))?;
+        ear.send(recent.since(from).iter().flat_map(|v| v.to_le_bytes()).collect())?;
     } else {
         return Ok(());
     }
@@ -1127,13 +1128,55 @@ pub fn check(file: PathBuf, mic: Option<PathBuf>, cards: Vec<Card>, lang: Lang, 
     let plan = Plan { cards, job: cards::load_job(&cards::job_path()).unwrap_or_default(), lang, mic: mic.is_some().then_some(None), say: voice::Say::default() };
     let source = if let Some(m) = mic { Source::Both(file, m) } else { Source::File(file) };
     let iv = Interview::start(agreed, source, plan, Arc::new(|| {}));
-    tell(iv, lang, switch, cloud, &mut std::io::stdout(), &|| false).map(|_| ())
+    tell(iv, lang, switch, cloud, &mut std::io::stdout(), &|| false, &mut Marks::default()).map(|_| ())
+}
+
+/// When things were on the screen first.
+#[derive(Default)]
+struct Marks {
+    /// The card that is there now.
+    card: Option<Instant>,
+    /// The last letters of what was said.
+    words: Option<Instant>,
+    /// The first sentence of each answer: of what to say, or that nothing is
+    /// on the cards for it.
+    first: Vec<Instant>,
+    /// They were last heard.
+    loud: Option<Instant>,
+}
+
+impl Marks {
+    fn see(&mut self, was: (&Option<Shown>, &coach::Shown, usize), log: &Log) {
+        let now = Instant::now();
+        let title = |s: &Option<Shown>| s.as_ref().map(|s| s.card.title.clone());
+        if title(was.0) != title(&log.shown) {
+            self.card = log.shown.is_some().then_some(now);
+        }
+        if was.2 != coach::letters(&log.text()) {
+            self.words = Some(now);
+        }
+        // An answer's own time tells it from the one before.
+        let told = |s: &coach::Shown| s.answer.as_ref().filter(|a| !a.points.is_empty() || !a.gap.is_empty() || a.nothing).map(|a| (a.took, a.from));
+        if told(&log.coach).is_some() && told(was.1) != told(&log.coach) {
+            self.first.push(now);
+        }
+        self.loud = log.loud;
+    }
+
+    /// The seconds from the last that was heard of them to the card, the last
+    /// words and the first sentence. Before it is less than 0.
+    fn after(&self) -> [Option<f64>; 3] {
+        let secs = |t: Instant| self.loud.map(|l| t.saturating_duration_since(l).as_secs_f64() - l.saturating_duration_since(t).as_secs_f64());
+        // What answered only half of the question isn't it.
+        let first = self.first.iter().find(|t| self.loud.is_some_and(|l| **t >= l)).or(self.first.last());
+        [self.card.and_then(secs), self.words.and_then(secs), first.copied().and_then(secs)]
+    }
 }
 
 /// Writes down what comes out of an interview, and when, until it is over;
 /// before that if there is `enough`. Returns how Claude did.
-fn tell(mut iv: Interview, lang: Lang, switch: Option<f64>, cloud: bool, to: &mut dyn Write, enough: &dyn Fn() -> bool) -> Result<coach::Ai> {
-    let r = told(&iv, lang, switch, to, enough);
+fn tell(mut iv: Interview, lang: Lang, switch: Option<f64>, cloud: bool, to: &mut dyn Write, enough: &dyn Fn() -> bool, marks: &mut Marks) -> Result<coach::Ai> {
+    let r = told(&iv, lang, switch, to, enough, marks);
     if r.is_err() {
         iv.stop();
     }
@@ -1158,8 +1201,9 @@ fn tell(mut iv: Interview, lang: Lang, switch: Option<f64>, cloud: bool, to: &mu
     }
 }
 
-fn told(iv: &Interview, lang: Lang, mut switch: Option<f64>, to: &mut dyn Write, enough: &dyn Fn() -> bool) -> Result<()> {
+fn told(iv: &Interview, lang: Lang, mut switch: Option<f64>, to: &mut dyn Write, enough: &dyn Fn() -> bool, marks: &mut Marks) -> Result<()> {
     let mut now = lang;
+    let mut letters = 0;
     let mut last = None;
     let mut coach = coach::Shown::default();
     while !iv.is_over() {
@@ -1169,6 +1213,8 @@ fn told(iv: &Interview, lang: Lang, mut switch: Option<f64>, to: &mut dyn Write,
         }
         let log = iv.log();
         let at = log.since.map_or(0.0, |s| s.elapsed().as_secs_f64());
+        marks.see((&last, &coach, letters), &log);
+        letters = coach::letters(&log.text());
         if log.lang != now {
             now = log.lang;
             writeln!(to, "{at:6.2} s  now {now:?}")?;
@@ -1310,8 +1356,8 @@ mod tests {
         }
         assert_eq!((r.secs(), r.samples.len()), (40.0, (KEPT * RATE) as usize));
         let from = r.since(38.0);
-        assert_eq!((from.len(), &from[..4]), (2 * RATE as usize * 4, &38f32.to_le_bytes()[..]));
-        assert_eq!(r.since(0.0).len(), (KEPT * RATE) as usize * 4, "no more than there is");
+        assert_eq!((from.len(), from[0]), (2 * RATE as usize, 38.0));
+        assert_eq!(r.since(0.0).len(), (KEPT * RATE) as usize, "no more than there is");
         assert!(r.since(40.0).is_empty() && r.since(50.0).is_empty());
     }
 
@@ -1455,7 +1501,8 @@ mod tests {
     fn serve(server: std::net::TcpListener, reply: String, tx: std::sync::mpsc::Sender<String>) {
         use std::io::Read;
         std::thread::spawn(move || {
-            for (i, s) in server.incoming().enumerate() {
+            let mut i = 0;
+            for s in server.incoming() {
                 let reply = reply.split('\0').nth(i).or(reply.split('\0').last()).unwrap();
                 let mut s = s.unwrap();
                 let (mut got, mut b) = (vec![], [0; 4096]);
@@ -1470,6 +1517,13 @@ mod tests {
                         break t;
                     }
                 };
+                // One that only warms up (see `pace`) is no question.
+                if sent.contains(r#""max_tokens":0"#) {
+                    let said = r#"{"type":"message","content":[],"stop_reason":"max_tokens","usage":{"input_tokens":0,"output_tokens":0}}"#;
+                    let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{said}", said.len()).as_bytes());
+                    continue;
+                }
+                i += 1;
                 let _ = tx.send(sent);
                 let _ = s.write_all(reply.as_bytes());
             }

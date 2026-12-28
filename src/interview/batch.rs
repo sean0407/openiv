@@ -15,6 +15,15 @@
 //!   it stops.
 //! - The key is in nothing that is written.
 //! - It ends with an error if one failed or it stopped.
+//!
+//! `--times FILE` measures as well. For each question, with a tab between them
+//! and as soon as it is done: its number, the seconds from the end of the
+//! question to the card, to the last words and to the first sentence (- if
+//! there was none), what it cost in dollars, and how it went. Nothing that was
+//! said is in it. Then the result: at least nine of ten questions, those that
+//! failed or weren't asked too, have to have their first sentence within 3 s,
+//! and nine of ten cards that came have to be there within 1 s. The end of a
+//! question is the last loud sound in its file.
 
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
@@ -26,7 +35,7 @@ use clap::ValueEnum;
 
 use super::budget::Purse;
 use super::coach::{Ai, Setup};
-use super::{Consent, Interview, Lang, Plan, Source, cards, tell};
+use super::{Consent, Interview, Lang, Marks, Plan, Source, cards, tell};
 
 #[derive(Debug, PartialEq)]
 struct Line {
@@ -99,13 +108,53 @@ pub fn left_out(line: &str) {
     }
 }
 
-pub fn run(list: &Path, most: f64) -> Result<()> {
-    all(list, most, Setup::real(), super::transcriber, &mut std::io::stdout())
+/// The seconds to the card and to the first sentence, of each question.
+#[derive(Default)]
+struct Times {
+    to: Option<std::fs::File>,
+    seen: Vec<[Option<f64>; 2]>,
 }
 
-fn all(list: &Path, most: f64, setup: Setup, helper: impl Fn() -> Result<PathBuf>, to: &mut dyn Write) -> Result<()> {
+impl Times {
+    fn new(path: Option<&Path>) -> Result<Times> {
+        let open = |p: &Path| std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(p).with_context(|| p.display().to_string());
+        let mut t = Times { to: path.map(open).transpose()?, seen: vec![] };
+        t.say("question\tcard s\twords s\tfirst sentence s\tUS$\tresult")?;
+        Ok(t)
+    }
+
+    fn say(&mut self, line: &str) -> Result<()> {
+        if let Some(f) = &mut self.to {
+            writeln!(f, "{line}")?;
+        }
+        Ok(())
+    }
+
+    fn add(&mut self, n: usize, marks: &Marks, cost: f64, result: &str) -> Result<()> {
+        let [card, words, first] = marks.after();
+        let s = |t: Option<f64>| t.map_or("-".into(), |t| format!("{t:.2}"));
+        self.seen.push([card, first]);
+        self.say(&format!("{n}\t{}\t{}\t{}\t{cost:.5}\t{result}", s(card), s(words), s(first)))
+    }
+
+    /// Of `all` questions.
+    fn result(&self, all: usize) -> String {
+        let (cards, soon) = (self.seen.iter().filter_map(|s| s[0]), |i: usize, most: f64| self.seen.iter().filter(|s| s[i].is_some_and(|t| t <= most)).count());
+        let (cards, card, first) = (cards.count(), soon(0, 1.0), soon(1, 3.0));
+        let good = first * 10 >= all * 9 && card * 10 >= cards * 9;
+        format!("first sentence within 3 s: {first} of {all}; card within 1 s: {card} of {cards} that came: {}", if good { "passed" } else { "not passed" })
+    }
+}
+
+pub fn run(list: &Path, most: f64, times: Option<&Path>) -> Result<()> {
+    all(list, most, times, Setup::real(), super::transcriber, &mut std::io::stdout())
+}
+
+fn all(list: &Path, most: f64, times: Option<&Path>, setup: Setup, helper: impl Fn() -> Result<PathBuf>, to: &mut dyn Write) -> Result<()> {
     ensure!(most.is_finite() && most > 0.0, "--max-cost must be more than 0 dollars");
     let lines = std::fs::read_to_string(list).map_err(Into::into).and_then(|t| lines(&t)).with_context(|| list.display().to_string())?;
+    let measure = times.is_some();
+    let mut times = Times::new(times)?;
     // The only time. Until the person let it, nothing plays.
     let key = (setup.key)().context("nothing was asked: reading the API key")?.unwrap_or_default();
     ensure!(!key.trim().is_empty(), "nothing was asked: there is no API key");
@@ -117,7 +166,16 @@ fn all(list: &Path, most: f64, setup: Setup, helper: impl Fn() -> Result<PathBuf
         let name = format!("question {} of {} (line {})", n + 1, lines.len(), line.at);
         writeln!(to, "{name}: {}", line.sound.display())?;
         let before = purse.spent();
-        let r = one(line, &setup.url, &key, &helper, &purse);
+        let mut marks = Marks::default();
+        let r = one(line, &setup.url, &key, &helper, &purse, &mut marks);
+        let result = if purse.refused().is_some() { "stopped" } else if r.is_ok() { "done" } else { "failed" };
+        times.add(n + 1, &marks, purse.spent() - before, result)?;
+        // What there is, even if it stops here.
+        if measure && (n + 1 == lines.len() || purse.refused().is_some()) {
+            let result = times.result(lines.len());
+            times.say(&result)?;
+            writeln!(to, "{result}")?;
+        }
         writeln!(to, "  US${:.5}, US${:.5} of US${most:.2} in all", purse.spent() - before, purse.spent())?;
         if let Some(worst) = purse.refused() {
             let left = lines.len() - n - 1;
@@ -137,7 +195,7 @@ fn all(list: &Path, most: f64, setup: Setup, helper: impl Fn() -> Result<PathBuf
 
 /// One question, with nothing of the others but the key and what is left to
 /// spend.
-fn one(line: &Line, url: &str, key: &Arc<str>, helper: &dyn Fn() -> Result<PathBuf>, purse: &Arc<Purse>) -> Result<()> {
+fn one(line: &Line, url: &str, key: &Arc<str>, helper: &dyn Fn() -> Result<PathBuf>, purse: &Arc<Purse>, marks: &mut Marks) -> Result<()> {
     // Without them it would be another question, and perhaps the person's own.
     for file in [&line.sound, &line.cards, &line.settings] {
         ensure!(file.is_file(), "{} is missing", file.display());
@@ -152,7 +210,7 @@ fn one(line: &Line, url: &str, key: &Arc<str>, helper: &dyn Fn() -> Result<PathB
     }) };
     let agreed = Consent { told: true, transcript: true, suggestions: true, cloud: true, screen: false, keep: false }.agreed().unwrap();
     let iv = Interview::paid(helper(), setup, agreed, Source::File(line.sound.clone()), plan, Arc::new(|| {}), PathBuf::new(), Some(purse.clone()));
-    let r = tell(iv, line.lang, None, true, &mut out, &|| purse.refused().is_some());
+    let r = tell(iv, line.lang, None, true, &mut out, &|| purse.refused().is_some(), marks);
     *LEFT_OUT.lock().unwrap() = None;
     let r = r.and_then(|ai| match ai {
         Ai::Ready => Ok(()),
@@ -236,6 +294,10 @@ mod tests {
         /// Runs these lines. What it said, how it ended, and how often the key
         /// was read.
         fn run(&self, lines: &[String], most: f64, s: &Stand, key: Result<Option<String>>) -> (String, Result<()>, u32) {
+            self.time(lines, most, None, s, key)
+        }
+
+        fn time(&self, lines: &[String], most: f64, times: Option<&Path>, s: &Stand, key: Result<Option<String>>) -> (String, Result<()>, u32) {
             let list = self.0.join("list.txt");
             std::fs::write(&list, lines.join("\n")).unwrap();
             let read = Arc::new(AtomicU32::new(0));
@@ -246,7 +308,7 @@ mod tests {
                 key
             }) };
             let mut said = vec![];
-            let end = all(&list, most, setup, || Ok(self.0.join("helper")), &mut said);
+            let end = all(&list, most, times, setup, || Ok(self.0.join("helper")), &mut said);
             assert!(!self.0.join("nobodys.json").exists());
             (String::from_utf8(said).unwrap(), end, read.load(Ordering::SeqCst))
         }
@@ -323,6 +385,65 @@ mod tests {
         let f = Folder::new(&[heard; 2]);
         let (said, end, _) = f.run(&[f.question("a", "甲卡", "zh-TW", 0.001), f.question("b", "甲卡", "zh-TW", 200.0)], 1.0, &s, key());
         assert!(end.unwrap_err().to_string().contains("failed: question 1 of 2") && said.contains("the month's limit") && s.asked().len() == 2, "{said}");
+    }
+
+    #[test]
+    fn times_are_kept_without_what_was_said() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = Folder::new(&["你怎麼處理幻覺？", "我們公司做電商", "你怎麼處理幻覺？"]);
+        // They talk for a moment, and then listen.
+        let mut wav = std::fs::read(f.0.join("sound.wav")).unwrap();
+        for s in wav[44..44 + 3200].chunks_exact_mut(4) {
+            s.copy_from_slice(&[0, 40, 0, 216]);
+        }
+        std::fs::write(f.0.join("sound.wav"), wav).unwrap();
+        let s = Stand::new(&["Q: 幻覺\n- [1] 甲卡準確率 92%"]);
+        let lines = [f.question("a", "甲卡", "zh-TW", 200.0), f.question("b", "甲卡", "zh-TW", 200.0), f.question("c", "甲卡", "zh-TW", 200.0).replace("sound.wav", "nothing.wav")];
+        let at = f.0.join("times.tsv");
+        let (said, end, _) = f.time(&lines, 1.0, Some(&at), &s, key());
+        assert!(end.is_err());
+        let all = std::fs::read_to_string(&at).unwrap();
+        let rows: Vec<Vec<&str>> = all.lines().map(|l| l.split('\t').collect()).collect();
+        assert_eq!(rows.len(), 5, "{all}");
+        assert!(rows[..4].iter().all(|r| r.len() == 6), "{all}");
+        let first: f64 = rows[1][3].parse().unwrap();
+        assert!(first > 0.0 && first < 10.0, "{all}");
+        assert_eq!((rows[1][0], rows[1][4], rows[1][5]), ("1", "0.00300", "done"));
+        assert_eq!((rows[2][3], rows[2][4], rows[2][5]), ("-", "0.00000", "done"), "it was no question");
+        assert_eq!((rows[3][1], rows[3][3], rows[3][5]), ("-", "-", "failed"));
+        assert!(rows[4][0].contains(" of 3;") && rows[4][0].ends_with(": not passed") && said.contains(rows[4][0]), "{all}\n{said}");
+        for word in ["幻覺", "電商", "甲卡", KEY] {
+            assert!(!all.contains(word), "{all}");
+        }
+        assert_eq!(std::fs::metadata(&at).unwrap().permissions().mode() & 0o777, 0o600);
+        // Never over one that is there.
+        let f = Folder::new(&[]);
+        let (_, end, read) = f.time(&[f.question("a", "甲卡", "zh-TW", 200.0)], 1.0, Some(&at), &s, key());
+        assert!(end.is_err() && read == 0 && std::fs::read_to_string(&at).unwrap() == all);
+    }
+
+    #[test]
+    fn nine_of_ten_have_to_be_in_time() {
+        let mut t = Times { to: None, seen: vec![[Some(1.0), Some(3.0)]; 18] };
+        t.seen.push([None, Some(3.01)]);
+        t.seen.push([None, None]);
+        assert!(t.result(20).contains("within 3 s: 18 of 20") && t.result(20).contains("18 of 18 that came") && t.result(20).ends_with(": passed"));
+        // One that wasn't asked counts.
+        t.seen.truncate(17);
+        assert!(t.result(20).ends_with("not passed"));
+        t.seen = vec![[Some(1.01), Some(1.0)]; 20];
+        assert!(t.result(20).contains("0 of 20 that came: not passed"));
+    }
+
+    #[test]
+    fn times_go_from_the_last_sound() {
+        let t = std::time::Instant::now();
+        let s = |n: f64| t + std::time::Duration::from_secs_f64(n);
+        let near = |m: &Marks, want: [f64; 3]| assert!(m.after().iter().zip(want).all(|(a, w)| (a.unwrap() - w).abs() < 1e-6), "{:?}, not {want:?}", m.after());
+        // An answer to the first half came before the end.
+        near(&Marks { card: Some(s(4.0)), words: Some(s(5.5)), first: vec![s(3.0), s(7.0), s(9.0)], loud: Some(s(5.0)) }, [-1.0, 0.5, 2.0]);
+        near(&Marks { card: Some(s(6.0)), words: Some(s(5.0)), first: vec![s(3.0)], loud: Some(s(5.0)) }, [1.0, 0.0, -2.0]);
+        assert_eq!(Marks::default().after(), [None; 3]);
     }
 
     #[test]
