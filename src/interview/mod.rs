@@ -1155,7 +1155,7 @@ mod tests {
     }
 
     const ALL: Consent = Consent { told: true, transcript: true, suggestions: true, cloud: true, screen: true, keep: false };
-    const ASKS: &str = r#"echo '{"type":"ready"}'; echo '{"type":"partial","text":"你怎麼處理幻覺"}'; exec sleep 30"#;
+    const ASKS: &str = r#"echo '{"type":"ready"}'; echo '{"type":"partial","text":"你怎麼處理幻覺","start":0,"end":1}'; exec sleep 30"#;
 
     /// Answers every call with `reply`, and tells `tx` what was asked. Several
     /// replies, with a null between them, go one by one.
@@ -1409,7 +1409,7 @@ mod tests {
     #[test]
     fn a_failing_picture_doesnt_cost_the_question() {
         let (sent, setup) = api(200.0, "HTTP/1.1 529 Overloaded\r\nconnection: close\r\ncontent-length: 2\r\n\r\n{}".into());
-        let script = r#"echo '{"type":"ready"}'; sleep 1; echo '{"type":"partial","text":"你怎麼處理幻覺"}'; exec sleep 30"#;
+        let script = r#"echo '{"type":"ready"}'; sleep 1; echo '{"type":"partial","text":"你怎麼處理幻覺","start":0,"end":1}'; exec sleep 30"#;
         let iv = with_coach(script, ALL, setup);
         std::thread::sleep(Duration::from_millis(1300));
         iv.look(question(), Arc::new(|| {}));
@@ -1490,7 +1490,7 @@ mod tests {
     #[test]
     fn talk_after_a_question_isnt_asked_about_over_and_over() {
         let (sent, setup) = api(200.0, stream("NOQ"));
-        let script = r#"echo '{"type":"ready"}'; t=你怎麼處理幻覺; for i in 1 2 3 4 5 6; do echo "{\"type\":\"partial\",\"text\":\"$t\"}"; t="${t}我們公司做電商"; sleep 1.4; done; exec sleep 30"#;
+        let script = r#"echo '{"type":"ready"}'; t=你怎麼處理幻覺; for i in 1 2 3 4 5 6; do echo "{\"type\":\"partial\",\"text\":\"$t\",\"start\":0,\"end\":$i}"; t="${t}我們公司做電商"; sleep 1.4; done; exec sleep 30"#;
         let iv = with_coach(script, ALL, setup);
         std::thread::sleep(Duration::from_secs(10));
         assert_eq!(sent.try_iter().count(), 3);
