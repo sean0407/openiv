@@ -20,7 +20,7 @@ use crate::i18n::{t, tf};
 use crate::interview::budget::{Book, Model};
 use crate::interview::cards::{self, Card};
 use crate::interview::claude::KEY;
-use crate::interview::coach::{Ai, Shown};
+use crate::interview::coach::{self, Ai, Shown};
 use crate::interview::import::{self, Organizer, Page};
 use crate::interview::look::{self, Way};
 use crate::interview::memory::{self, Notes, framed};
@@ -178,7 +178,19 @@ fn address(text: &str) -> Option<&str> {
 fn with_page(typed: &str, url: &str, page: &str) -> String {
     let rest = typed.replacen(url, "", 1);
     let all = if rest.trim().is_empty() { page.trim().to_string() } else { format!("{}\n{}", rest.trim(), page.trim()) };
-    all.chars().take(cards::JOB_ROOM).collect()
+    job_in_room(&all)
+}
+
+/// As much of a job as there is room for. What is clearly a secret goes first: a
+/// half of a key is no longer known as one.
+fn job_in_room(text: &str) -> String {
+    secrets::written(&[text.trim()]).concat().chars().take(cards::JOB_ROOM).collect()
+}
+
+/// How much a field takes that has room for this much. What is pasted isn't cut
+/// by the field, but by `job_in_room`.
+fn takes(ui: &Ui, room: usize) -> usize {
+    if ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)))) { import::ROOM } else { room }
 }
 
 /// Where the text goes.
@@ -1771,6 +1783,9 @@ fn prepare(ui: &mut Ui, st: &mut State) {
                     });
                     edit(ui, &mut c.keywords, "Keywords, separated by commas", 1);
                     edit(ui, &mut c.points, "Points, one a line", cards::POINTS);
+                    if coach::card_keeps_back(c) {
+                        w::hint(ui, KEPT_BACK);
+                    }
                     if !c.from.is_empty() {
                         w::hint(ui, &tf("From AI memory, which may be wrong: {}", &[&c.from]));
                     }
@@ -2104,6 +2119,9 @@ fn still_open(ui: &mut Ui, st: &State) {
     }
 }
 
+/// Under a card or a job that something is taken out of before it goes.
+const KEPT_BACK: &str = "Some of this looks like a password or private details. That part isn't sent to the AI.";
+
 /// What this interview is for: an address, the job's text or just its name.
 /// Returns whether it is being typed in.
 fn this_job(ui: &mut Ui, st: &mut State) -> bool {
@@ -2112,8 +2130,11 @@ fn this_job(ui: &mut Ui, st: &mut State) -> bool {
     ui.add_enabled_ui(!st.locked, |ui| {
         w::card(ui, |ui| {
             ScrollArea::vertical().id_salt("job").max_height(120.0).show(ui, |ui| {
-                let r = ui.add(TextEdit::multiline(&mut st.job).hint_text(t("The job's address, description or just its title")).char_limit(cards::JOB_ROOM).desired_rows(3).margin(vec2(8.0, 4.0)).desired_width(ui.available_width()));
+                let r = ui.add(TextEdit::multiline(&mut st.job).hint_text(t("The job's address, description or just its title")).char_limit(takes(ui, cards::JOB_ROOM)).desired_rows(3).margin(vec2(8.0, 4.0)).desired_width(ui.available_width()));
                 if r.changed() {
+                    if st.job.chars().count() > cards::JOB_ROOM {
+                        st.job = job_in_room(&st.job);
+                    }
                     (st.job_unsaved, st.page.problem) = (true, None);
                     st.page.typed = Some(Instant::now());
                 }
@@ -2134,6 +2155,9 @@ fn this_job(ui: &mut Ui, st: &mut State) -> bool {
                 ui.label(RichText::new(t("Reading the page. Wait for it before you start.")).size(SECONDARY + 1.0).color(theme::accent()));
             } else if let Some(e) = &st.page.problem {
                 ui.add(Label::new(RichText::new(t(e)).size(SECONDARY + 1.0).color(ORANGE)).wrap());
+            }
+            if coach::job_keeps_back(&st.job) {
+                w::hint(ui, KEPT_BACK);
             }
             w::hint(ui, "Claude gets it along with each question, so answers fit this job. It is never taken for your own experience.");
             ui.horizontal(|ui| {
@@ -2255,10 +2279,10 @@ fn importing(ui: &mut Ui, st: &mut State) {
         } else {
             w::card(ui, |ui| {
                 ScrollArea::vertical().id_salt("text").max_height(260.0).show(ui, |ui| {
-                    ui.add(TextEdit::multiline(&mut i.text).hint_text(t("Or paste it here")).char_limit(room).desired_rows(8).margin(vec2(8.0, 4.0)).desired_width(ui.available_width()));
+                    ui.add(TextEdit::multiline(&mut i.text).hint_text(t("Or paste it here")).char_limit(takes(ui, room)).desired_rows(8).margin(vec2(8.0, 4.0)).desired_width(ui.available_width()));
                 });
                 if let Some(n) = i.masked.filter(|n| *n > 0) {
-                    w::hint(ui, &tf("Taken out: {} (e-mail, phone, birthday, ID number, address, LinkedIn link, password, key).", &[&n.to_string()]));
+                    w::hint(ui, &tf("Taken out: {} (e-mail, phone, birthday, ID or passport number, address, LinkedIn link, card number, password, key).", &[&n.to_string()]));
                 }
                 if i.cut || i.text.chars().count() > room {
                     problem(ui, &tf("Only the first {} letters are used.", &[&room.to_string()]));
@@ -2278,7 +2302,7 @@ fn importing(ui: &mut Ui, st: &mut State) {
         };
         if job {
             if main(ui, "Use This Text", enough && !st.locked) {
-                st.job = i.text.trim().chars().take(cards::JOB_ROOM).collect();
+                st.job = job_in_room(&i.text);
                 st.job_unsaved = true;
                 st.save();
                 over = true;
@@ -3691,6 +3715,91 @@ mod tests {
         assert_eq!(address(&format!("{}https://example.com", "負責規劃 AI 平台。".repeat(12))), None, "a description");
         assert_eq!(with_page("https://a.example/1", "https://a.example/1", " 職缺內容 "), "職缺內容");
         assert_eq!(with_page("AI 架構師 https://a.example/1", "https://a.example/1", "職缺內容"), "AI 架構師\n職缺內容");
+    }
+
+    /// Cards as full as they get, and a job: most of it made up, two with a secret.
+    fn full(mark: &str) -> (Vec<Card>, String) {
+        let fill = |i: usize, n: usize| format!("{mark}{i}，負責排班和盤點，把等候時間從 {i} 分鐘降到 7 分鐘，共 1,200 人使用 CRM2.0。").chars().cycle().take(n).collect::<String>();
+        let mut cards: Vec<Card> = (0..20).map(|i| Card { title: fill(i, 60), keywords: fill(i, 600), points: fill(i, 600), ..Card::default() }).collect();
+        cards[3].points = "後台密碼：Sunny2024!，帶 8 人維運".into();
+        (cards, fill(99, cards::JOB_ROOM - 40) + "測試站密碼：Star5566!，會盤點")
+    }
+
+    /// The page before an interview, this many frames of it.
+    fn prepared(st: &mut State, frames: usize) -> String {
+        crate::i18n::CHINESE_HERE.set(true);
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let mut found = vec![];
+        for _ in 0..frames {
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(360.0, 9000.0));
+            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| prepare(ui, st));
+            found.clear();
+            out.shapes.iter().for_each(|s| texts(&s.shape, &mut found));
+        }
+        found.iter().map(|(_, g)| g.text().to_string()).collect::<Vec<_>>().join("\n")
+    }
+
+    #[test]
+    fn what_goes_is_looked_through_once_not_with_every_frame() {
+        let mut st = State::new();
+        let (cards, job) = full("畫面");
+        st.for_test(cards);
+        (st.job, st.past) = (job, Default::default());
+        let done = |st: &mut State, frames| {
+            let before = secrets::WRITTEN.get();
+            prepared(st, frames);
+            secrets::WRITTEN.get() - before
+        };
+        assert!((1..=22).contains(&done(&mut st, 100)), "each card and the job once");
+        assert_eq!(done(&mut st, 100), 0);
+        st.cards[5].points.push('改');
+        assert!((1..=2).contains(&done(&mut st, 100)), "only the one that was changed");
+        // The page after an interview says a price, too.
+        let lines = vec![Line { who: Who::Me, text: "我帶 8 個人。".into(), start: 0.0, end: 2.0 }];
+        let before = secrets::WRITTEN.get();
+        for _ in 0..100 {
+            review::most(&lines, &st.cards, &st.job);
+        }
+        assert_eq!(secrets::WRITTEN.get() - before, 0);
+    }
+
+    #[test]
+    fn it_says_what_is_kept_back_only_where_something_is() {
+        let says = "看起來像密碼或個資";
+        let mut st = State::new();
+        let card = |points: &str| Card { title: "維運".into(), points: points.into(), ..Card::default() };
+        st.for_test(vec![card("帶 8 人維運"), card("錯誤率由 12% 降到 3%")]);
+        (st.job, st.past) = ("需要會排班，專線 02-2765-4321".into(), Default::default());
+        assert_eq!(prepared(&mut st, 3).matches(says).count(), 0);
+        st.cards[0].points = "後台密碼：Sunny2024!，帶 8 人維運".into();
+        assert_eq!(prepared(&mut st, 3).matches(says).count(), 1);
+        st.job = "測試站密碼：Star5566!，會盤點".into();
+        assert_eq!(prepared(&mut st, 3).matches(says).count(), 2);
+    }
+
+    #[test]
+    fn a_key_at_the_edge_of_a_long_job_isnt_cut_in_two() {
+        let long = format!("{}\nAPI_KEY=stg_key_Lm4Nq8Rv2Tx6Wz0Bd\n{}", "字".repeat(cards::JOB_ROOM - 20), "尾".repeat(500));
+        for job in [job_in_room(&long), with_page("https://a.example/1", "https://a.example/1", &long)] {
+            assert!(!job.contains("stg") && job.chars().count() <= cards::JOB_ROOM, "{} letters", job.chars().count());
+        }
+        // Pasted into the field, which has room for no more either.
+        crate::i18n::CHINESE_HERE.set(true);
+        let mut st = State::new();
+        st.for_test(vec![]);
+        (st.locked, st.job) = (false, String::new());
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let mut frame = |events: Vec<egui::Event>| {
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(360.0, 600.0));
+            let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, focused: true, ..Default::default() }, |ui| { this_job(ui, &mut st); });
+        };
+        let button = |pressed| egui::Event::PointerButton { pos: egui::pos2(100.0, 70.0), button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        for e in [vec![], vec![egui::Event::PointerMoved(egui::pos2(100.0, 70.0))], vec![button(true)], vec![button(false)], vec![egui::Event::Paste(long.clone())], vec![], vec![egui::Event::Text("多".into())], vec![]] {
+            frame(e);
+        }
+        assert!(st.job.starts_with("字字") && !st.job.contains("stg") && st.job.chars().count() <= cards::JOB_ROOM, "{} letters", st.job.chars().count());
     }
 
     #[test]

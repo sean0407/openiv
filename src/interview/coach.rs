@@ -243,12 +243,11 @@ pub(super) fn about(cards: &[Card], job: &str) -> String {
     let mut out = String::new();
     if !job.trim().is_empty() {
         // Before it is cut: a half of a key is no longer known as one.
-        let job: String = super::secrets::written(&[job.trim()]).concat().chars().take(super::cards::JOB_ROOM).collect();
+        let job: String = super::secrets::kept(&[job.trim()]).concat().chars().take(super::cards::JOB_ROOM).collect();
         out += &format!("<職缺>\n{}\n</職缺>\n", plain(&job));
     }
     for (i, c) in cards.iter().enumerate() {
-        // The title says what is below it: "WiFi 密碼" / "maple9lake".
-        let c = super::secrets::written(&[c.title.trim(), c.points.trim(), c.keywords.trim(), c.missing.join("、").trim()]);
+        let c = in_parts(c, super::secrets::kept);
         let c = [&c[0], &c[2], &c[1], &c[3]].map(|s| plain(s));
         out += &format!("<經歷卡 編號=\"{}\">\n標題：{}\n關鍵字：{}\n內容：\n{}\n", i + 1, c[0], c[1], c[2]);
         if !c[3].is_empty() {
@@ -257,6 +256,22 @@ pub(super) fn about(cards: &[Card], job: &str) -> String {
         out += "</經歷卡>\n";
     }
     out
+}
+
+/// The parts of a card that go. The title says what is below it: "WiFi 密碼" /
+/// "maple9lake".
+fn in_parts<R>(c: &Card, with: impl FnOnce(&[&str]) -> R) -> R {
+    with(&[c.title.trim(), c.points.trim(), c.keywords.trim(), c.missing.join("、").trim()])
+}
+
+/// Whether something on this card is taken out before it goes.
+pub fn card_keeps_back(c: &Card) -> bool {
+    in_parts(c, |parts| *super::secrets::kept(parts) != parts)
+}
+
+/// The same for the job.
+pub fn job_keeps_back(job: &str) -> bool {
+    *super::secrets::kept(&[job.trim()]) != [job.trim()]
 }
 
 /// `Log::talk` without what is secret or private: from all of it, before only

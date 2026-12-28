@@ -12,7 +12,7 @@ mod person;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::{Line, Who};
@@ -358,10 +358,13 @@ pub fn take_out(text: &str) -> (String, usize) {
 /// Known limits, which stay: phone numbers, e-mail and postal addresses (a card
 /// may have the company's); a password in Chinese or plain words ("密碼：阿嬤的生日"),
 /// of digits alone without a sign or 是 before it, or in a list with commas; what a
-/// document's number is if no name is before it and its check digit is wrong. And a
+/// document's number is if no name is right before it and its check digit is wrong;
+/// a half of a key at the end of a field that was full while it was typed. And a
 /// name with digits that `known` hasn't goes right after "密碼改用", or by itself on
 /// the line below one that ends in "密碼".
 pub fn written(parts: &[&str]) -> Vec<String> {
+    #[cfg(test)]
+    WRITTEN.set(WRITTEN.get() + 1);
     let each: Vec<String> = parts.iter().map(|p| plain(p)).collect();
     let was = each.join("\n");
     let mut now = was.clone();
@@ -376,6 +379,39 @@ pub fn written(parts: &[&str]) -> Vec<String> {
     }
     let mut lines = now.split('\n');
     each.iter().map(|p| lines.by_ref().take(p.matches('\n').count() + 1).collect::<Vec<_>>().join("\n")).collect()
+}
+
+/// `written`, kept for the next time: a window asks for the same with every frame,
+/// and an interview with every question.
+pub fn kept(parts: &[&str]) -> Arc<Vec<String>> {
+    static KEPT: Kept = Kept(Mutex::new(None));
+    KEPT.get(parts)
+}
+
+type Known = HashMap<String, Arc<Vec<String>>>;
+
+/// What was asked for lately, and before that. What nobody asks for goes.
+struct Kept(Mutex<Option<[Known; 2]>>);
+
+impl Kept {
+    const MOST: usize = 128;
+
+    fn get(&self, parts: &[&str]) -> Arc<Vec<String>> {
+        let lock = || self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let key = parts.join("\0");
+        let known = lock().get_or_insert_default().iter().find_map(|k| k.get(&key).cloned()).filter(|k| k.len() == parts.len());
+        // Others needn't wait for this.
+        let out = known.unwrap_or_else(|| Arc::new(written(parts)));
+        if !stopped() {
+            let mut all = lock();
+            let [now, before] = all.get_or_insert_default();
+            if now.len() >= Kept::MOST && !now.contains_key(&key) {
+                *before = std::mem::take(now);
+            }
+            now.insert(key, out.clone());
+        }
+        out
+    }
 }
 
 /// The places `written` takes out, besides those that are `sure`.
@@ -460,9 +496,8 @@ fn cards(c: &[char]) -> Vec<Range> {
 }
 
 /// Numbers of ID papers: a Taiwan ID with the right check digit, or what comes
-/// after the name of the paper.
+/// right after the name of the paper.
 fn papers(c: &[char]) -> Vec<Range> {
-    const PAPERS: [&str; 10] = ["身分證", "身份證", "身份证", "居留證", "護照", "护照", "健保卡", "passport", "ssn", "social security"];
     let mut out = vec![];
     let mut i = 0;
     while i < c.len() {
@@ -475,16 +510,51 @@ fn papers(c: &[char]) -> Vec<Range> {
         let digits = v.iter().filter(|c| c.is_ascii_digit()).count();
         // 9 digits, or 8 after a letter: "2024-2025" has 8.
         if (9..=12).contains(&v.len()) && (digits >= 9 || digits == 8 && v[0].is_ascii_alphabetic()) {
-            let from = line_start(c, i).max(i.saturating_sub(24));
+            let from = line_start(c, i).max(i.saturating_sub(120));
             let before = text(&c[from..i]).to_lowercase();
-            let near = before.rsplit([',', '，', '。', ';', '；', '、']).next().unwrap_or("");
-            if taiwan(v) || PAPERS.iter().any(|w| near.contains(w)) {
+            // "護照 150000000 筆" is an amount.
+            let counted = c.get(run_most(c, to, 3, blank)).is_some_and(|c| "筆本張人件次份個位元名萬組台臺".contains(*c));
+            if named(&before) && !counted || taiwan(v) && !of_goods(&before) {
                 out.push((i, to));
             }
         }
         i = to;
     }
     out
+}
+
+/// Whether this ends in the name of an ID paper, with no more than "號碼：" or
+/// "number is" after it.
+fn named(before: &str) -> bool {
+    const PAPERS: [&str; 10] = ["身分證", "身份證", "身份证", "居留證", "護照", "护照", "健保卡", "passport", "ssn", "social security"];
+    const BETWEEN: [&str; 23] = ["統一編號", "编号", "編號", "字號", "字号", "號碼", "号码", "號", "号", "碼", "码", "是", "為", "为", "number", "num", "no.", "no", "is", "#", ":", "：", "="];
+    let Some(at) = PAPERS.iter().filter_map(|w| before.rfind(w).map(|i| i + w.len())).max() else { return false };
+    let mut rest = &before[at..];
+    loop {
+        rest = rest.trim_start_matches(|c: char| c.is_whitespace() || "*|\"'「(（)）".contains(c));
+        match BETWEEN.iter().find_map(|w| rest.strip_prefix(w)) {
+            Some(r) => rest = r,
+            None => return rest.is_empty(),
+        }
+    }
+}
+
+/// Whether what comes next is the number of a thing: one in ten that begin with
+/// a letter would pass for an ID. "料號 A123456789、B…": the name is before all.
+fn of_goods(before: &str) -> bool {
+    const GOODS: [&str; 20] = ["料號", "料号", "型號", "型号", "品號", "貨號", "序號", "批號", "單號", "单号", "訂單", "订单", "編號", "编号", "part", "model", "order", "sku", "serial", "item"];
+    let mut rest = before;
+    loop {
+        rest = rest.trim_end_matches(|c: char| c.is_whitespace() || "、,，/;；和與及".contains(c));
+        let item = rest.trim_end_matches(|c: char| c.is_ascii_alphanumeric() || c == '-');
+        if !rest[item.len()..].contains(|c: char| c.is_ascii_digit()) {
+            break;
+        }
+        rest = item;
+    }
+    let near = rest.rsplit([',', '，', '。', ';', '；', '、']).next().unwrap_or("");
+    // "證件編號"
+    GOODS.iter().any(|w| near.contains(w)) && !near.contains(['證', '证'])
 }
 
 /// "A123456789": the letter counts as two digits, and all together make tens.
@@ -1424,6 +1494,8 @@ fn tick() -> bool {
 
 #[cfg(test)]
 thread_local! {
+    /// How often this thread really did `written`.
+    pub static WRITTEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     pub static LOOKED_AT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -2487,6 +2559,45 @@ mod tests {
         // The title says what is below it, and each part is still where it was.
         let out = written(&["公司 WiFi 密碼", "maple9lake\n帶領 8 位正職", "", "門市"]);
         assert_eq!(out, ["公司 WiFi 密碼", &format!("{GONE}\n帶領 8 位正職"), "", "門市"]);
+    }
+
+    #[test]
+    fn a_number_goes_for_the_name_of_a_paper_only_right_after_it() {
+        for text in [
+            "護照辨識系統累計處理 150000000 筆", "護照 150000000 筆", "護照辨識系統上線，累計 150000000 筆", "passport scanner handled 150000000 pages", "身分證 OCR 每年 1200000000 張",
+            "料號 A123456789", "型號：A123456789", "訂單編號 A123456789 出貨延遲", "料號 B987654321、A123456789", "產品編號：A123456789，良率 98%", "part no. A123456789", "處理訂單 A123456789 的退貨",
+        ] {
+            assert_eq!(written(&[text]), [text]);
+        }
+        for (text, gone) in [
+            ("護照號碼 312456789", "3124"), ("護照：312456789", "3124"), ("護照號碼為 312456789", "3124"), ("Passport No. 312456789", "3124"), ("my passport number is 312456789", "3124"), ("SSN 123-45-6789", "123-45"),
+            ("身分證統一編號：A123456780", "A1234"), ("身分證 A123456789", "A1234"), ("證件編號 A123456789", "A1234"), ("訂單 5566，本人 A123456789", "A1234"), ("A123456789", "A1234"),
+        ] {
+            let out = written(&[text]).concat();
+            assert!(!out.contains(gone) && out.contains(GONE), "{text}: {out}");
+        }
+    }
+
+    #[test]
+    fn what_was_written_is_looked_at_once_and_kept_for_a_while() {
+        let all = Kept(Mutex::new(None));
+        let done = |parts: &[&str]| {
+            let before = WRITTEN.get();
+            let out = all.get(parts);
+            assert_eq!(*out, written(parts));
+            WRITTEN.get() - before - 1
+        };
+        let a = ["只在這個檢查裡的卡", "後台密碼：Sunny2024!，帶 8 人維運"];
+        assert_eq!([done(&a), done(&a), done(&a)], [1, 0, 0]);
+        assert_eq!(done(&["只在這個檢查裡的卡", "後台密碼：Sunny2025!，帶 8 人維運"]), 1, "it was changed");
+        assert_eq!(done(&["只在這個檢查裡的卡後台密碼：Sunny2024!，帶 8 人維運"]), 1, "in other parts");
+        // Still in use while many others come, and gone after them.
+        for i in 0..300 {
+            all.get(&[&format!("只在這個檢查裡的第 {i} 張")]);
+            assert_eq!(done(&a), 0);
+        }
+        (0..300).for_each(|i| drop(all.get(&[&format!("只在這個檢查裡的另外第 {i} 張")])));
+        assert_eq!(done(&a), 1);
     }
 
     /// Every made-up career there is, as titles, keywords and points.
