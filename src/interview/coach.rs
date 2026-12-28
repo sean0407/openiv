@@ -236,15 +236,20 @@ pub(super) fn plain(s: &str) -> String {
     s.replace('<', "＜").replace('>', "＞")
 }
 
-/// The job and the cards, for Claude.
+/// The job and the cards, for Claude, without what is clearly a secret in them
+/// (`secrets::written`). It is done here as every call with cards or a job is made
+/// of this, and all of an interview's begin the same.
 pub(super) fn about(cards: &[Card], job: &str) -> String {
     let mut out = String::new();
     if !job.trim().is_empty() {
-        let job: String = job.trim().chars().take(super::cards::JOB_ROOM).collect();
+        // Before it is cut: a half of a key is no longer known as one.
+        let job: String = super::secrets::written(&[job.trim()]).concat().chars().take(super::cards::JOB_ROOM).collect();
         out += &format!("<職缺>\n{}\n</職缺>\n", plain(&job));
     }
     for (i, c) in cards.iter().enumerate() {
-        let c = [&c.title, &c.keywords, &c.points, &c.missing.join("、")].map(|s| plain(s.trim()));
+        // The title says what is below it: "WiFi 密碼" / "maple9lake".
+        let c = super::secrets::written(&[c.title.trim(), c.points.trim(), c.keywords.trim(), c.missing.join("、").trim()]);
+        let c = [&c[0], &c[2], &c[1], &c[3]].map(|s| plain(s));
         out += &format!("<經歷卡 編號=\"{}\">\n標題：{}\n關鍵字：{}\n內容：\n{}\n", i + 1, c[0], c[1], c[2]);
         if !c[3].is_empty() {
             out += &format!("還沒寫清楚的：{}\n", c[3]);
@@ -2486,5 +2491,29 @@ pub(crate) mod tests {
         }
         std::fs::write(to.join("dropped.log"), log).unwrap();
         println!("{} answers in {}", all.len(), to.display());
+    }
+
+    /// Cards and the job are written by the person: nobody went over them.
+    #[test]
+    fn a_secret_on_a_card_or_in_the_job_is_in_no_call_and_all_begin_the_same() {
+        let own = [
+            Card { title: "公司 WiFi 密碼".into(), points: "maple9lake\n帶領 8 位正職".into(), ..Card::default() },
+            Card { title: "後台".into(), keywords: "登入, password: Sunny2024!".into(), points: "錯誤率由 12% 降到 3%\n身分證 A123456789\n專線 02-2765-4321".into(), missing: vec!["卡 4111 1111 1111 1111".into()], ..Card::default() },
+        ];
+        let job = "門市主管，月薪 48,000\nAPI_KEY=stg_key_Lm4Nq8Rv2Tx6Wz0Bd";
+        let asked = [request(Model::Sonnet, &own, job, "你帶過多大的團隊", None), request(Model::Sonnet, &own, job, "成本呢", None), warming(Model::Sonnet, &own, job)];
+        for b in &asked {
+            assert_eq!(b["system"], asked[0]["system"]);
+        }
+        let all = asked[0].to_string();
+        for s in ["maple9lake", "Sunny2024", "A123456789", "4111", "stg_key"] {
+            assert!(!all.contains(s), "{s}");
+        }
+        for s in ["公司 WiFi 密碼", "帶領 8 位正職", "錯誤率由 12% 降到 3%", "專線 02-2765-4321", "月薪 48,000"] {
+            assert!(all.contains(s), "{s}");
+        }
+        // A key at the end of a long job isn't cut in two.
+        let long = format!("{}\nAPI_KEY=stg_key_Lm4Nq8Rv2Tx6Wz0Bd", "字".repeat(super::super::cards::JOB_ROOM - 20));
+        assert!(!about(&[], &long).contains("stg"));
     }
 }

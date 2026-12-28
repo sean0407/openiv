@@ -24,7 +24,7 @@
 //!   of them there are. If all are held there is no call, and the score says so. Of
 //!   an answer that still is one the rest goes, and the rules say that a gap with
 //!   such a mark costs no points; the question is [`Item::part`], and the window
-//!   says at it that a part looked like a password and didn't go. Both are kept with the score in the file; one from
+//!   says at it that a part looked like a password or private details and didn't go. Both are kept with the score in the file; one from
 //!   before has none.
 //! - At most [`TRIES`] calls, all of them within [`WITHIN`]. A second one only
 //!   after `Trouble::Later` or an answer that can't be read, and only with

@@ -28,8 +28,8 @@
 //! 這一題有內容像密碼或個資，沒有送去評分。
 //! Few questions were scored, so the score is only a rough guide.
 //! 評分的題數不多，分數僅供參考。
-//! Part of this answer looked like a password, so it wasn't sent to the AI.
-//! 這題有部分內容像密碼，沒有送給 AI。
+//! Part of this answer looked like a password or private details, so it wasn't sent to the AI.
+//! 這題有部分內容像密碼或個資，沒有送給 AI。
 //! ```
 //!
 //!   The last one is at a question that was scored without a part of its answer
@@ -168,7 +168,7 @@ fn question(ui: &mut Ui, n: usize, item: &Item) {
         text(ui, t("It can't be scored"), SECONDARY + 1.0, ORANGE);
     }
     if item.part {
-        small(ui, t("Part of this answer looked like a password, so it wasn't sent to the AI."));
+        small(ui, t("Part of this answer looked like a password or private details, so it wasn't sent to the AI."));
     }
     if !item.gist.is_empty() {
         text(ui, &item.gist, BODY, p.text);
@@ -428,7 +428,7 @@ pub(in crate::app::interview) mod tests {
 
     #[test]
     fn an_answer_that_went_without_a_part_says_so_at_that_question() {
-        const PART: &str = "這題有部分內容像密碼，沒有送給 AI。";
+        const PART: &str = "這題有部分內容像密碼或個資，沒有送給 AI。";
         let state = || {
             let mut s = score(4);
             s.items[1].part = true;
@@ -446,7 +446,7 @@ pub(in crate::app::interview) mod tests {
             // It has its points all the same.
             assert!(text.contains("64/100") && text.contains("答了 4／共 5 題"), "{text}");
         }
-        assert!(english(&state()).contains("Part of this answer looked like a password, so it wasn't sent to the AI."));
+        assert!(english(&state()).contains("Part of this answer looked like a password or private details, so it wasn't sent to the AI."));
     }
 
     /// The smallest window: with the wheel to the very end.

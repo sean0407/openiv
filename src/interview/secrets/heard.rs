@@ -128,12 +128,14 @@ fn is_tale(c: &[char], hints: &[(usize, usize, Hint)]) -> bool {
     let any = |words: &[&str]| words.iter().any(|w| before.contains(w));
     let ends = |words: &[&str]| words.iter().any(|w| before.ends_with(w));
     // "我最常用的是密碼，就是"
-    if any(&["我的", "你的", "用的", "給你", "跟你", "告訴", "唸", "念給", "記一下", "my ", "your ", "our "]) {
+    if any(&["我的", "你的", "用的", "給你", "跟你", "告訴", "唸", "念給", "記一下", "共用", "my ", "your ", "our "]) {
         return false;
     }
-    let of_many = any(&["最", "大部分", "多數", "通常", "常常", "經常", "往往", "很多", "大家", "一般", "外洩", "問題", "原因", "風險", "重點", "most", "often", "usually", "people", "problem", "risk", "weak"]);
+    // "最後一組密碼，就是", "最新的那個密碼" and "the most recent password" are one of
+    // them: 最 alone says nothing.
+    let of_many = any(&["最常", "最多", "最大", "最容易", "最弱", "最怕", "最難", "最重要", "最主要", "最嚴重", "最普遍", "大部分", "多數", "通常", "常常", "經常", "往往", "很多", "大家", "一般", "外洩", "問題", "原因", "風險", "重點", "most common", "most often", "most people", "most of", "most users", "often", "usually", "people", "problem", "risk", "weak"]);
     let apart = c[to..].iter().find(|c| **c != ' ').is_some_and(|c| "，,".contains(*c));
-    of_many && (ends(&["是", "像", "例如", "比如", "包括", " is", " is the", " is a", " are"]) || apart && !ends(&["的"]))
+    of_many && (ends(&["是", "像", "例如", "比如", "包括", " is", " is the", " is a", " are"]) || apart && !ends(&["的", "組", "個", "串", "次", "新", "這", "那"]))
 }
 
 /// Words of a question about how, with what or whether they have done it.

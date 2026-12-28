@@ -349,6 +349,153 @@ pub fn take_out(text: &str) -> (String, usize) {
     (text, n)
 }
 
+/// What the person wrote on a card or pasted as a job, in parts that belong
+/// together, without what is clearly a secret: keys and passwords by their form or
+/// right after their name, the numbers of cards and of ID papers. Only the place
+/// goes: nobody looks this over, and the rest is their career. As many parts come
+/// back; without a secret each is as it was. The same always gives the same.
+///
+/// Known limits, which stay: phone numbers, e-mail and postal addresses (a card
+/// may have the company's); a password in Chinese or plain words ("密碼：阿嬤的生日"),
+/// of digits alone without a sign or 是 before it, or in a list with commas; what a
+/// document's number is if no name is before it and its check digit is wrong. And a
+/// name with digits that `known` hasn't goes right after "密碼改用", or by itself on
+/// the line below one that ends in "密碼".
+pub fn written(parts: &[&str]) -> Vec<String> {
+    let each: Vec<String> = parts.iter().map(|p| plain(p)).collect();
+    let was = each.join("\n");
+    let mut now = was.clone();
+    for of in [sure, sure, clear, clear] {
+        let found = of(&now);
+        if !found.is_empty() {
+            now = replace(&now, &found, |_, s| [GONE, &"\n".repeat(s.matches('\n').count())].concat());
+        }
+    }
+    if now == was {
+        return parts.iter().map(|p| p.to_string()).collect();
+    }
+    let mut lines = now.split('\n');
+    each.iter().map(|p| lines.by_ref().take(p.matches('\n').count() + 1).collect::<Vec<_>>().join("\n")).collect()
+}
+
+/// The places `written` takes out, besides those that are `sure`.
+fn clear(text: &str) -> Vec<Found> {
+    let v = View::new(text);
+    let c = &v.c[..];
+    let mut all = [random(c), commands(c), cards(c), papers(c)].concat();
+    // "Token, RAG" above "GPT-4o, Claude3" is no table.
+    all.extend(tables(c).into_iter().filter(|(a, _)| c[line_start(c, *a)..*a].contains(&'|')));
+    for l in names(c) {
+        let mut found = vec![];
+        // "公司 WiFi 密碼" / "maple9lake"
+        let end = near(c, l.to, blank);
+        if l.kind == Kind::Password && c.get(end) == Some(&'\n') {
+            below(c, &l, end, How::Space, &mut found);
+            found.retain(|(a, b)| {
+                let s: String = c[*a..*b].iter().collect();
+                s.len() >= 8 && !is_model(&s) && !is_version(&s) && !is_technique(&s) && !is_date(&s)
+            });
+        }
+        if let Some((i, how)) = follows(c, &l) {
+            value(&v, &l, i, how, &mut found);
+        }
+        found.retain(|(a, b)| {
+            let v = &c[*a..*b];
+            let year = v.len() == 4 && v.iter().all(char::is_ascii_digit) && (v.starts_with(&['1', '9']) || v.starts_with(&['2', '0']));
+            match l.kind {
+                // "Recovery phrase: designed the flow for customers …"
+                Kind::Words => phrase(v) && v.iter().filter(|c| **c == ' ').count() >= 11,
+                // "password: 2024 redesign"
+                Kind::Password | Kind::Codes if year => c.get(near(c, *b, blank)).is_none_or(|c| !c.is_alphanumeric()),
+                _ => true,
+            }
+        });
+        all.extend(found);
+    }
+    all.retain(|(a, b)| a < b && has(&c[*a..*b], |c| c.is_alphanumeric()));
+    all.sort();
+    let mut out: Vec<Found> = vec![];
+    for (a, b) in all {
+        let f = Found { from: v.at[a], to: v.at[b - 1] + 1 };
+        match out.last_mut() {
+            Some(l) if f.from < l.to => l.to = l.to.max(f.to),
+            _ => out.push(f),
+        }
+    }
+    out
+}
+
+/// Numbers of payment cards: as long as the kind is that begins like this, and
+/// the last digit fits. Years in a row begin like none.
+fn cards(c: &[char]) -> Vec<Range> {
+    let mut out = vec![];
+    let mut i = 0;
+    while i < c.len() {
+        if !c[i].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        let mut end = i;
+        for j in i.. {
+            match c.get(j) {
+                Some(x) if x.is_ascii_digit() => end = j + 1,
+                Some(' ' | '-') if end == j => {}
+                _ => break,
+            }
+        }
+        let digits: String = c[i..end].iter().filter(|c| c.is_ascii_digit()).collect();
+        let begins = |n: usize| digits.get(..n).and_then(|d| d.parse::<u32>().ok()).unwrap_or(0);
+        let kind = match digits.len() {
+            14 => matches!(begins(2), 30 | 36 | 38 | 39),
+            15 => matches!(begins(2), 34 | 37),
+            16..=19 => matches!(begins(1), 3..=6) || (2221..=2720).contains(&begins(4)),
+            _ => false,
+        };
+        if kind && !(i > 0 && c[i - 1].is_ascii_alphanumeric()) && card(&c[i..end]) {
+            out.push((i, end));
+        }
+        i = end;
+    }
+    out
+}
+
+/// Numbers of ID papers: a Taiwan ID with the right check digit, or what comes
+/// after the name of the paper.
+fn papers(c: &[char]) -> Vec<Range> {
+    const PAPERS: [&str; 10] = ["身分證", "身份證", "身份证", "居留證", "護照", "护照", "健保卡", "passport", "ssn", "social security"];
+    let mut out = vec![];
+    let mut i = 0;
+    while i < c.len() {
+        let to = run(c, i, |c| c.is_ascii_alphanumeric() || c == '-');
+        if to == i {
+            i += 1;
+            continue;
+        }
+        let v = &c[i..to];
+        let digits = v.iter().filter(|c| c.is_ascii_digit()).count();
+        // 9 digits, or 8 after a letter: "2024-2025" has 8.
+        if (9..=12).contains(&v.len()) && (digits >= 9 || digits == 8 && v[0].is_ascii_alphabetic()) {
+            let from = line_start(c, i).max(i.saturating_sub(24));
+            let before = text(&c[from..i]).to_lowercase();
+            let near = before.rsplit([',', '，', '。', ';', '；', '、']).next().unwrap_or("");
+            if taiwan(v) || PAPERS.iter().any(|w| near.contains(w)) {
+                out.push((i, to));
+            }
+        }
+        i = to;
+    }
+    out
+}
+
+/// "A123456789": the letter counts as two digits, and all together make tens.
+fn taiwan(v: &[char]) -> bool {
+    const LETTERS: &str = "ABCDEFGHJKLMNPQRSTUVXYWZIO";
+    let Some(n) = v.first().and_then(|c| LETTERS.find(c.to_ascii_uppercase())) else { return false };
+    let digits: Vec<usize> = v[1..].iter().filter_map(|c| c.to_digit(10)).map(|d| d as usize).collect();
+    let n = n + 10;
+    v.len() == 10 && digits.len() == 9 && [1, 2, 8, 9].contains(&digits[0]) && (n / 10 + n % 10 * 9 + digits[..8].iter().zip((1..=8).rev()).map(|(d, w)| d * w).sum::<usize>() + digits[8]) % 10 == 0
+}
+
 /// The text with something else in each place.
 pub fn replace(text: &str, places: &[Found], mut with: impl FnMut(&Found, String) -> String) -> String {
     let c: Vec<char> = text.chars().collect();
@@ -2307,5 +2454,59 @@ mod tests {
         ] {
             assert_eq!(take_out(kept), (kept.into(), 0));
         }
+    }
+
+    /// On a card or in a job: the place, and the rest of the line stays.
+    #[test]
+    fn what_was_written_on_a_card_loses_only_the_secret() {
+        let key = fake("sk-ant-api03-", 60);
+        for (text, gone, stays) in [
+            ("後台帳號 admin，密碼：Sunny2024!，帶 8 人維運", "Sunny2024", "帶 8 人維運"),
+            ("WiFi 密碼是 maple9lake", "maple9lake", "WiFi 密碼是"),
+            ("WiFi 密碼\nmaple9lake\n帶領 8 位正職", "maple9lake", "帶領 8 位正職"),
+            ("password: maple-Lake-42\nled 5 people", "maple-Lake-42", "led 5 people"),
+            ("串接 {key} 做客服", &key, "做客服"),
+            ("DATABASE_PASSWORD=pg_Zx81kLmQ0w", "pg_Zx81", ""),
+            ("postgresql://app:fE3nTq8sLp@10.0.3.12:5432/orders", "fE3nTq8sLp", ""),
+            ("提款卡 PIN 是 5903", "5903", "提款卡"),
+            ("我的身分證 A123456789，2024 年到職", "A123456789", "2024 年到職"),
+            ("證件 Ａ１２３４５６７８９ 已繳", "１２３４５６", "已繳"),
+            ("身分證字號：Z987654321", "987654", "身分證字號"),
+            ("護照號碼 312456789，去過 12 國", "312456789", "去過 12 國"),
+            ("SSN: 123-45-6789", "123-45", ""),
+            ("刷卡測試用 4111 1111 1111 1111，成功率 99%", "4111", "成功率 99%"),
+            ("card 5500-0000-0000-0004", "5500", "card"),
+            ("助記詞：apple river candle orbit maple tunnel frost ginger violin harbor meadow copper", "river candle", "助記詞"),
+        ] {
+            let text = text.replace("{key}", &key);
+            let out = written(&[&text]).remove(0);
+            assert!(!out.contains(gone) && out.contains(stays) && out.contains(GONE), "{text}: {out}");
+            assert_eq!(out.lines().count(), text.lines().count(), "{out}");
+            assert_eq!(written(&[&out]), [out.clone()], "once is enough");
+        }
+        // The title says what is below it, and each part is still where it was.
+        let out = written(&["公司 WiFi 密碼", "maple9lake\n帶領 8 位正職", "", "門市"]);
+        assert_eq!(out, ["公司 WiFi 密碼", &format!("{GONE}\n帶領 8 位正職"), "", "門市"]);
+    }
+
+    /// Every made-up career there is, as titles, keywords and points.
+    #[test]
+    fn a_career_on_a_card_stays_as_it_is() {
+        const MORE: &[&str] = &[
+            "RAG 客服", "知識庫 3 萬篇文件\n錯誤率由 12% 降到 3%", "費用下降四成\n共 1,200 人使用", "客服專線 02-2765-4321，手機 0912-345-678", "+886 2 2765 4321\n0800-123-456", "service@example.com", "https://portfolio.example.com/projects?page=2",
+            "2019-2020 2021-2022 2023-2024", "2019 2020 2021 2022", "營收 12000000 元\n庫存 4500000000 件", "型號 MX-3000、G502X、A15-0800", "料號 A1234567、B2-88120034", "條碼 4710088412345", "導入 GPT-4o、Claude3、Qwen2.5-72B", "Token, RAG, API\nGPT-4o, Claude3, K8s",
+            "密碼, 登入, SSO\nOAuth2, SAML2, Auth0", "密碼重設\nOAuth2", "忘記密碼\nCRM2.0", "弱密碼\niPhone15", "登入, 密碼\nMX-3000", "金鑰管理\nAWS-KMS\n3 個月內完成", "password: 2024 redesign of the reset flow", "密碼：2024 年改版", "密碼改版：2024 上線", "驗證碼改成 6 碼，成功率 98%", "Security code 2025 rollout", "Recovery phrase: designed the whole flow for customers to restore wallets",
+            "護照辨識系統，每天 12000 本", "身分證辨識率 99.2%，每月 1200000 張", "信用卡業務，核卡 4500 張，刷卡金額 NT$32,000,000", "PIN 碼輸入頁改版", "駕照換發：2023/04 到 2025/09", "保險箱銷售 35 臺", "ISO27001、CCNA、SAA-C03", "SHA-256\nbcrypt", "iPhone 15 Pro Max\nRTX4090\nPS5",
+        ];
+        let mut bad = vec![];
+        let all: Vec<&str> = samples::NORMAL.iter().chain(samples::CAREER).chain(MORE).copied().collect();
+        for (n, text) in all.iter().enumerate() {
+            for card in [vec![*text], vec!["", text, "帶領 8 位正職", ""], vec![*text, "登入, API", all[(n + 1) % all.len()], text]] {
+                if written(&card) != card {
+                    bad.push(format!("{card:?}: {:?}", written(&card)));
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
     }
 }

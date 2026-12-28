@@ -82,8 +82,8 @@
 //! 略過 {} 則：和你說的話對不上。
 //! Some of what you said wasn't sent: there was too much, or what they said was in the same line.
 //! 有些你說的話沒有送出：內容太多，或同一句裡夾著對方說的話。
-//! Lines that looked like a password and weren't sent to the AI: {}
-//! 有 {} 行像密碼，沒有送給 AI。
+//! Lines that looked like a password or private details and weren't sent to the AI: {}
+//! 有 {} 行像密碼或個資，沒有送給 AI。
 //! Please don't remember other people's private details or company secrets. OpenIV can't tell them.
 //! 別人的個資和公司機密請不要記住，OpenIV 判斷不出來。
 //! Claude put this in its own words. Compare it with what you said.
@@ -324,7 +324,7 @@ fn text(ui: &mut Ui, s: impl Into<String>, size: f32, color: Color32) {
 /// others. The review says it, too. The text itself has them still.
 pub(super) fn not_sent(ui: &mut Ui, lines: usize) {
     if lines > 0 {
-        small(ui, tf("Lines that looked like a password and weren't sent to the AI: {}", &[&lines]));
+        small(ui, tf("Lines that looked like a password or private details and weren't sent to the AI: {}", &[&lines]));
     }
 }
 
@@ -1243,22 +1243,22 @@ mod tests {
         let home = Home::new();
         let p = claude(&[Says("".into())]);
         let (mut a, mut d) = (After::new(&p, 360.0), desk(&home, &[]));
-        a.log = practiced(&["我的密碼是 sunflower2024", MINE[2]]);
+        a.log = practiced(&["我的密碼是 sunflower2024", "我的電話是 0912 345 678", MINE[2]]);
         a.click(&mut d, LOOK, 0);
         let seen = a.until(&mut d, "沒有找到新的");
         neat_but(&seen, 360.0, &["AI"]);
-        assert!(all(&seen).contains("有 1 行像密碼，沒有送給 AI。"), "{}", all(&seen));
+        assert!(all(&seen).contains("有 2 行像密碼或個資，沒有送給 AI。"), "{}", all(&seen));
         for width in [360.0, 460.0] {
             for n in [0, 3] {
                 let seen = Window::new(width, 2000.0).settled(|ui| body(ui, "review", |ui| review_items(ui, &Review { private: n, ..Review::default() })));
                 neat_but(&seen, width, &["AI"]);
-                assert_eq!(all(&seen).contains("有 3 行像密碼，沒有送給 AI。"), n == 3, "{}", all(&seen));
+                assert_eq!(all(&seen).contains("有 3 行像密碼或個資，沒有送給 AI。"), n == 3, "{}", all(&seen));
             }
             let answer = Answer { question: "你怎麼排班？".into(), points: vec![Point { text: "我會先看每一班的人數".into(), source: String::new(), made: false, screen: false, idea: true, guess: false }], ..Answer::default() };
             for private in [false, true] {
                 let c = Shown { ai: Ai::Ready, answer: Some(answer.clone()), private, ..Shown::default() };
                 let seen = Window::new(width, 2000.0).settled(|ui| body(ui, "ai", |ui| suggested(ui, &c, &[])));
-                let hint = seen.iter().find(|(_, g, _)| g.text() == "有內容像密碼，沒有送給 AI。");
+                let hint = seen.iter().find(|(_, g, _)| g.text() == "有內容像密碼或個資，沒有送給 AI。");
                 assert_eq!(hint.is_some(), private, "{}", all(&seen));
                 let Some((r, g, _)) = hint else { continue };
                 assert!(g.job.sections.iter().all(|s| s.format.font_id.size <= SECONDARY), "small");
@@ -1267,7 +1267,7 @@ mod tests {
         }
         let mut w = Window::english(360.0, 2000.0);
         let seen = w.settled(|ui| body(ui, "review", |ui| review_items(ui, &Review { private: 3, ..Review::default() })));
-        assert!(all(&seen).contains("Lines that looked like a password and weren't sent to the AI: 3"), "{}", all(&seen));
+        assert!(all(&seen).contains("Lines that looked like a password or private details and weren't sent to the AI: 3"), "{}", all(&seen));
     }
 
     /// What they said themselves isn't under "What they say".

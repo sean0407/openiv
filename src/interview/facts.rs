@@ -123,9 +123,9 @@
 //! - A line that only ends like one that tells it, but is a story about secrets
 //!   ("大家最常外洩的是密碼，就是"), announces nothing either: below it goes what looks
 //!   like a value, here also one plain word or three without a sentence. It is one
-//!   if before the word there is something that many do or that is a problem (最, 通常,
+//!   if before the word there is something that many do or that is a problem (最常, 最大, 通常,
 //!   大家, 外洩, 風險, most, usually, people …) and the word is what that sentence comes to
-//!   ("…是密碼"). With 我的, 用的, 告訴 or "my" in it, or in doubt, it isn't one.
+//!   ("…是密碼"). 最後, 最近 and 最新 are none of these ("最後一組密碼，就是"). With 我的, 用的, 告訴 or "my" in it, or in doubt, it isn't one.
 //! - **Telling it**: "密碼是", "密碼如下", "密碼：", "my password is", also as a question for
 //!   it. Then the first line after it that has more than "嗯" goes whatever it is
 //!   ("correct horse battery staple", "我家小狗的名字"), and so does the first of the
@@ -150,6 +150,10 @@
 //!   "密碼：" or "what's the password" that stands by itself.
 //! - This is for a talk. What is imported (`secrets::lines`) has headings and
 //!   paragraphs, and stays as it is.
+//! - Cards and the job are the person's own writing, and nobody went over them when
+//!   they were typed or pasted: `coach::about` takes out what is clearly a password,
+//!   a key, or the number of a card or an ID paper, place by place
+//!   (`secrets::written`, with its known limits). They stay as they are in OpenIV.
 //! - The person can see that it happened: below the facts and below the review how
 //!   many lines it was ([`Found::private`]), at a question that is scored that a
 //!   part is missing (`score::Item::part`), and during an interview once, small and
@@ -1705,6 +1709,14 @@ pub(crate) mod tests {
         (&[(M, "我們公司最常外洩的是密碼，就是"), (M, "員工會把它寫在便利貼上"), (M, "後來全部改成單一登入")], &[], &["我們公司最常外洩的是密碼，就是", "員工會把它寫在便利貼上", "後來全部改成單一登入"]),
         (&[(M, "大家最常外洩的是密碼，就是"), (M, "maple9lake"), (M, "這種太短的")], &["maple9lake"], &["大家最常外洩的是密碼，就是", "這種太短的"]),
         (&[(M, "大家最常外洩的是密碼，就是呃"), (M, "S u n 2 0 2 4")], &["u n 2"], &[]),
+        (&[(M, "最後一組密碼，就是"), (M, "海邊的房子")], &["海邊"], &[]),
+        (&[(M, "最後那個密碼，就是"), (M, "maple river")], &["maple"], &[]),
+        (&[(M, "最近一次的新密碼，就是"), (M, "海邊的房子")], &["海邊"], &[]),
+        (&[(M, "最新密碼，就是"), (M, "maple river")], &["maple"], &[]),
+        (&[(M, "大家共用那組密碼，就是"), (M, "海邊的房子")], &["海邊"], &[]),
+        (&[(M, "the most recent password, is"), (M, "maple river")], &["maple"], &[]),
+        (&[(M, "最多人外洩的是密碼，就是"), (M, "員工會把它寫在便利貼上")], &[], &["員工會把它寫在便利貼上"]),
+        (&[(M, "最後發現最大的風險是密碼，就是"), (M, "員工會把它寫在便利貼上")], &[], &["員工會把它寫在便利貼上"]),
     ];
 
     #[test]
