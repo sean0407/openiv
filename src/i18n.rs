@@ -984,7 +984,7 @@ const ZH: &[(&str, &str)] = &[
     ("To start, sign in above.", "請先在上方登入，才能開始。"),
     ("Sign in first, or add the cards by hand.", "請先登入，或手動新增經歷卡。"),
     ("Sign in for the full check. What is below was found on this Mac.", "登入後才能完整審查。下面是在這台 Mac 上先檢查到的。"),
-    ("You are signed out on this Mac, and nothing of it is kept here. The service couldn't be told.", "這台 Mac 已登出，登入資料也已清除；但連不上服務，沒能通知它。"),
+    ("You are signed out on this Mac, and nothing of it is kept here. The service couldn't be told.", "這台 Mac 已登出，登入資料也已清除；但沒能通知服務。"),
     ("The account is deleted.", "帳號已刪除。"),
     ("Faster, understands less", "速度較快，理解力較低"),
     ("Sends your cards and this interview's job to Claude.", "會把經歷卡和這次的職缺送給 Claude。"),

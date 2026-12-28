@@ -1,9 +1,6 @@
 //! The account, where a build without a service has the key: who is signed in,
 //! how many interviews are left, and what is in the way.
 //!
-//! **Not built yet**: [`show`] says so, and `claude` in `interview.rs` doesn't call
-//! it. What it will do:
-//!
 //! - `State::backend` is `Backend::real()`. With one, the page before an interview has
 //!   this in place of the key, the month's limit and its costs: no field for a key,
 //!   no dollars, nothing that tells them to save one. The choice of the model
@@ -15,7 +12,10 @@
 //!   is signed in. `State::refresh` looks, and asks who it is and how many are left, away
 //!   from the window; so does the end of an interview.
 //! - [`show`] only draws, and returns what was clicked. The window acts on it, on
-//!   a thread of its own, and never waits for the service.
+//!   a thread of its own, and never waits for the service ([`Desk`]). While it signs
+//!   out or deletes, nothing else can be clicked.
+//! - The browser only ever gets the service's own address.
+//! - Signing out always works here. If the service couldn't be told, it says both.
 //! - Being signed in, it has the address, what is left, and the two ways out. With
 //!   none left it says that, and that practice still works. Any trouble comes on top
 //!   (`Trouble::text`), in every state, and takes nothing away: who is signed in stays
@@ -65,12 +65,17 @@
 //! 登入後才能完整審查。下面是在這台 Mac 上先檢查到的。
 //! ```
 
-#![allow(dead_code)]
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::mpsc::{Receiver, channel};
+use std::time::Duration;
 
-use egui::{Label, RichText, Ui};
+use egui::{Button, Color32, Label, RichText, TextEdit, Ui, vec2};
 
+use super::{BODY, SECONDARY, theme, w, warning};
+use crate::i18n::{t, tf};
 use crate::interview::account::Me;
-use crate::interview::service::Trouble;
+use crate::interview::service::{Backend, Service, Trouble, same_address};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) enum Who {
@@ -88,6 +93,10 @@ pub(super) struct Shown {
     pub deleting: Option<String>,
     /// An interview is on.
     pub running: bool,
+    /// What came of the last click, if that isn't plain to see.
+    pub said: Option<&'static str>,
+    /// It is signing out, or deleting.
+    pub busy: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -99,18 +108,280 @@ pub(super) enum Click {
     /// Not yet: it asks first.
     AskToDelete,
     Delete,
+    /// Ask once more who it is.
+    Again,
 }
 
-pub(super) fn show(ui: &mut Ui, _: &mut Shown) -> Option<Click> {
-    ui.add(Label::new(RichText::new(Trouble::Other.text())).wrap());
-    None
+/// Draws it in a card that is already there.
+pub(super) fn show(ui: &mut Ui, s: &mut Shown) -> Option<Click> {
+    let text = |ui: &mut Ui, words: String, size: f32, color: Color32| _ = ui.add(Label::new(RichText::new(words).size(size).color(color)).wrap());
+    let plain = theme::pal(ui).text;
+    // It has to be easy to read, also in the light.
+    let strong = |ui: &mut Ui, words: String, size: f32| _ = ui.add(Label::new(RichText::new(words).font(theme::semibold(size)).color(plain)).wrap());
+    let mut click = None;
+    let button = |ui: &mut Ui, on: bool, words: &str| ui.add_enabled(on, Button::new(words)).clicked();
+    let on = !s.busy;
+    for why in [s.trouble.as_ref().map(Trouble::text), s.said].into_iter().flatten() {
+        warning(ui, t(why));
+        ui.add_space(6.0);
+    }
+    match &s.who {
+        Who::Out => {
+            let words = RichText::new(t("Sign In")).font(theme::semibold(BODY));
+            let b = if on { Button::new(words.color(Color32::WHITE)).fill(theme::accent()) } else { Button::new(words) };
+            if ui.horizontal(|ui| ui.add_enabled(on, b.min_size(vec2(120.0, 32.0))).clicked()).inner {
+                click = Some(Click::SignIn);
+            }
+            w::hint(ui, "Sign in with Google in your browser. Without it, the text and your cards still work.");
+        }
+        Who::SigningIn => {
+            text(ui, t("Waiting for the browser…").into(), BODY, theme::accent());
+            if button(ui, on, t("Cancel")) {
+                click = Some(Click::Cancel);
+            }
+        }
+        // Somebody is signed in, and the service hasn't said who.
+        Who::In(me) if me.email.is_empty() => {
+            if s.trouble.is_none() {
+                w::hint(ui, "Reading…");
+            }
+            ui.horizontal(|ui| {
+                if s.trouble.is_some() && button(ui, on, t("Try Again")) {
+                    click = Some(Click::Again);
+                }
+                if button(ui, on, t("Sign Out")) {
+                    click = Some(Click::SignOut);
+                }
+            });
+        }
+        Who::In(me) => {
+            text(ui, me.email.clone(), BODY, plain);
+            if me.interviews_left > 0 {
+                ui.label(RichText::new(tf("{} interviews left", &[&me.interviews_left])).font(theme::semibold(BODY)));
+                w::hint(ui, "An interview counts once its first suggestion appears. Practice and preparation don't count.");
+            } else {
+                strong(ui, t("No interviews left").into(), BODY);
+                w::hint(ui, "Practice and preparation still work.");
+            }
+            ui.add_space(4.0);
+            let Some(typed) = &mut s.deleting else {
+                ui.horizontal(|ui| {
+                    if button(ui, on, t("Sign Out")) {
+                        click = Some(Click::SignOut);
+                    }
+                    if button(ui, on, t("Delete Account")) {
+                        click = Some(Click::AskToDelete);
+                    }
+                });
+                return click;
+            };
+            w::divider(ui);
+            strong(ui, t("This deletes the account and everything the service has of it. It can't be undone.").into(), SECONDARY + 1.0);
+            if me.interviews_left > 0 {
+                strong(ui, tf("The {} interviews you have left are lost, including those you paid for.", &[&me.interviews_left]), SECONDARY + 1.0);
+            }
+            text(ui, t("Your cards and saved interviews stay on this Mac. Delete them here yourself if you don't need them.").into(), SECONDARY + 1.0, plain);
+            ui.add_space(4.0);
+            if s.running {
+                warning(ui, t(Trouble::Running.text()));
+            } else {
+                text(ui, tf("To confirm, type {}", &[&me.email]), SECONDARY + 1.0, plain);
+                ui.add_enabled(on, TextEdit::singleline(typed).char_limit(320).margin(vec2(8.0, 4.0)).desired_width(ui.available_width()));
+            }
+            ui.add_space(4.0);
+            let sure = on && same_address(typed, &me.email);
+            ui.horizontal(|ui| {
+                if !s.running && ui.add_enabled(sure, Button::new(t("Delete for Good"))).clicked() {
+                    click = Some(Click::Delete);
+                }
+                if button(ui, on, t("Cancel")) {
+                    click = Some(Click::Cancel);
+                }
+            });
+        }
+    }
+    click
+}
+
+/// How long the browser may take: the service forgets it after that.
+const PATIENCE: Duration = Duration::from_secs(600);
+
+/// What came of a click.
+enum Came {
+    In(Result<(), Trouble>),
+    Out(Result<(), Trouble>),
+    Deleted(Result<(), Trouble>),
+}
+
+/// The account in the window: what shows, and what is on its way.
+pub(super) struct Desk {
+    pub shown: Shown,
+    /// Shows an address in the browser.
+    open: Arc<dyn Fn(&str) + Send + Sync>,
+    asked: Option<Receiver<Result<Me, Trouble>>>,
+    doing: Option<Receiver<Came>>,
+    /// Gives up signing in.
+    stop: Arc<AtomicBool>,
+    /// For pictures: what shows is all there is.
+    still: bool,
+}
+
+impl Default for Desk {
+    fn default() -> Desk {
+        // No test gets to the browser.
+        let open = |url: &str| if !cfg!(test) { crate::app::macos::open_url(url) };
+        Desk { shown: Shown::default(), open: Arc::new(open), asked: None, doing: None, stop: Arc::default(), still: false }
+    }
+}
+
+/// Only an address of the service goes to the browser.
+fn browse(service: &Service, url: &str, open: &dyn Fn(&str)) -> anyhow::Result<()> {
+    let own = url.strip_prefix(service.url()).is_some_and(|rest| rest.starts_with("/v1/auth/start?"));
+    // A debug build may have a stand-in on this Mac.
+    anyhow::ensure!(own && (url.starts_with("https://") || cfg!(debug_assertions) || cfg!(test)), "address");
+    open(url);
+    Ok(())
+}
+
+impl Desk {
+    /// Does it on a thread of its own.
+    fn off<T: Send + 'static>(act: impl FnOnce() -> T + Send + 'static) -> Receiver<T> {
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(objc2::rc::autoreleasepool(|_| act()));
+            crate::app::wake();
+        });
+        rx
+    }
+
+    /// Whether somebody is signed in; who it is comes later.
+    pub fn refresh(&mut self, backend: &Backend) -> bool {
+        if self.still {
+            return matches!(self.shown.who, Who::In(_));
+        }
+        let signed_in = backend.account().signed_in();
+        // What they just clicked goes on.
+        if self.doing.is_some() {
+            return signed_in && !self.shown.busy;
+        }
+        if signed_in {
+            if !matches!(self.shown.who, Who::In(_)) {
+                self.shown.who = Who::In(Me::default());
+            }
+            let account = backend.account().clone();
+            self.asked = Some(Desk::off(move || account.me()));
+        } else if matches!(self.shown.who, Who::In(_)) {
+            self.shown = Shown { trouble: Some(Trouble::SignedOut), ..Shown::default() };
+        }
+        signed_in
+    }
+
+    /// Takes in what came. Whether somebody is signed in now, if that is news.
+    pub fn poll(&mut self, backend: &Backend) -> Option<bool> {
+        if self.still {
+            return None;
+        }
+        self.shown.running = backend.running();
+        let mut news = None;
+        if let Some(r) = self.asked.as_ref().and_then(|a| a.try_recv().ok()) {
+            self.asked = None;
+            match r {
+                Ok(me) => (self.shown.who, self.shown.trouble) = (Who::In(me), None),
+                Err(Trouble::SignedOut) => {
+                    self.shown = Shown { trouble: Some(Trouble::SignedOut), ..Shown::default() };
+                    news = Some(false);
+                }
+                Err(e) => self.shown.trouble = Some(e),
+            }
+        }
+        let Some(came) = self.doing.as_ref().and_then(|d| d.try_recv().ok()) else { return news };
+        (self.doing, self.shown.busy) = (None, false);
+        match came {
+            Came::In(Ok(())) => {
+                self.shown = Shown { who: Who::In(Me::default()), ..Shown::default() };
+                news = Some(self.refresh(backend));
+            }
+            Came::In(Err(e)) => self.shown = Shown { trouble: Some(e), ..Shown::default() },
+            Came::Out(Ok(())) => {}
+            Came::Out(Err(_)) => self.shown.said = Some("You are signed out on this Mac, and nothing of it is kept here. The service couldn't be told."),
+            Came::Deleted(Ok(())) => {
+                self.shown = Shown { said: Some("The account is deleted."), ..Shown::default() };
+                news = Some(false);
+            }
+            Came::Deleted(Err(Trouble::SignedOut)) => {
+                self.shown = Shown { trouble: Some(Trouble::SignedOut), ..Shown::default() };
+                news = Some(false);
+            }
+            Came::Deleted(Err(e)) => self.shown.trouble = Some(e),
+        }
+        news
+    }
+
+    /// Whether somebody is signed in after it, if that is news.
+    pub fn act(&mut self, click: Click, backend: &Backend) -> Option<bool> {
+        if self.still || self.shown.busy {
+            return None;
+        }
+        let b = backend.clone();
+        match click {
+            Click::SignIn => {
+                self.stop = Arc::default();
+                let (stop, open) = (self.stop.clone(), self.open.clone());
+                self.shown = Shown { who: Who::SigningIn, ..Shown::default() };
+                let browse = move |url: &str| browse(b.account().service(), url, &*open);
+                let account = backend.account().clone();
+                self.doing = Some(Desk::off(move || Came::In(account.sign_in(&browse, PATIENCE, &stop))));
+            }
+            // It says when it has.
+            Click::Cancel if self.shown.who == Who::SigningIn => self.stop.store(true, SeqCst),
+            Click::Cancel => self.shown.deleting = None,
+            Click::SignOut => {
+                self.asked = None;
+                self.shown = Shown { busy: true, ..Shown::default() };
+                self.doing = Some(Desk::off(move || Came::Out(b.sign_out())));
+                return Some(false);
+            }
+            Click::AskToDelete => (self.shown.deleting, self.shown.trouble) = (Some(String::new()), None),
+            Click::Delete => {
+                let (Who::In(me), Some(typed)) = (self.shown.who.clone(), self.shown.deleting.clone()) else { return None };
+                (self.asked, self.shown.busy, self.shown.trouble) = (None, true, None);
+                self.doing = Some(Desk::off(move || Came::Deleted(b.delete(&me, &typed))));
+            }
+            Click::Again => {
+                self.shown.trouble = None;
+                return Some(self.refresh(backend));
+            }
+        }
+        None
+    }
+
+    /// For the window's self-test: one of the states, by name.
+    pub fn for_test(&mut self, how: &str) {
+        let me = |left| Who::In(Me { id: "user-1".into(), email: "me@example.com".into(), interviews_left: left });
+        let of = |who| Shown { who, ..Shown::default() };
+        self.still = true;
+        self.shown = match how {
+            "waiting" => of(Who::SigningIn),
+            "in" => of(me(5)),
+            "none" => of(me(0)),
+            "limit" => Shown { trouble: Some(Trouble::DailyLimit), ..of(me(5)) },
+            "offline" => Shown { trouble: Some(Trouble::NoConnection), ..of(Who::In(Me::default())) },
+            "delete" => Shown { deleting: Some("me@example.com".into()), ..of(me(5)) },
+            "running" => Shown { deleting: Some(String::new()), running: true, ..of(me(5)) },
+            "late" => Shown { trouble: Some(Trouble::Late), ..Shown::default() },
+            "untold" => Shown { said: Some("You are signed out on this Mac, and nothing of it is kept here. The service couldn't be told."), ..Shown::default() },
+            "long" => of(Who::In(Me { email: "somebody-with-a-rather-long-name@a-department.example.com".into(), interviews_left: 128, ..Me::default() })),
+            _ => of(Who::Out),
+        };
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::score_view::tests::{Seen, Window, all, chinese, neat_but};
     use super::super::*;
-    use super::{Click, Shown, Who, show};
+    use super::{Click, Service, Shown, Who, browse, show};
+    use crate::interview::Who as Speaker;
     use crate::interview::account::Me;
     use crate::interview::fake::Fake;
     use crate::interview::service::Trouble;
@@ -296,6 +567,171 @@ mod tests {
         st.refresh();
         let text = once(&mut w, &mut st, "服務暫時無法使用");
         assert!(st.has_key && text.contains("me@example.com") && text.contains("登出"), "{text}");
+    }
+
+    /// The window of somebody who isn't signed in, whose browser is `f`; and what
+    /// that was given.
+    fn at_the_door(f: &Arc<Fake>) -> (State, Arc<std::sync::Mutex<Vec<String>>>) {
+        let mut st = window(Some(f.backend()));
+        let seen = Arc::new(std::sync::Mutex::new(vec![]));
+        let (browser, urls) = (f.clone(), seen.clone());
+        st.account.open = Arc::new(move |url: &str| {
+            urls.lock().unwrap().push(url.to_string());
+            let _ = browser.browse(url);
+        });
+        st.refresh();
+        (st, seen)
+    }
+
+    /// Clicks on this in the account's card.
+    fn press(w: &mut Window, st: &mut State, label: &str) {
+        let seen = w.settled(|ui| body(ui, "claude", |ui| claude(ui, st)));
+        let at = seen.iter().find(|(_, g, _)| g.text() == label).unwrap_or_else(|| panic!("no {label}: {}", all(&seen))).0.center();
+        w.click(at, |ui| body(ui, "claude", |ui| claude(ui, st)));
+    }
+
+    #[test]
+    fn the_buttons_sign_in_out_and_delete() {
+        let f = Arc::new(Fake::new());
+        let (mut st, urls) = at_the_door(&f);
+        let mut w = Window::new(360.0, 9000.0);
+        press(&mut w, &mut st, "登入");
+        once(&mut w, &mut st, "還有 5 場");
+        assert!(st.has_key && f.kept().is_some());
+        let urls = urls.lock().unwrap().clone();
+        assert!(urls.len() == 1 && urls[0].starts_with(&format!("{}/v1/auth/start?challenge=", f.url)), "{urls:?}");
+        press(&mut w, &mut st, "登出");
+        assert!(!st.has_key, "at once");
+        once(&mut w, &mut st, "用瀏覽器以 Google 帳號登入");
+        let t0 = Instant::now();
+        while f.asked("logout").is_empty() || st.account.shown.busy {
+            assert!(t0.elapsed() < Duration::from_secs(5));
+            page(&mut w, &mut st, false);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(f.kept().is_none() && !page(&mut w, &mut st, false).contains("連不上服務"));
+        // Once more, to delete it: it asks, takes only the address, and can be left.
+        press(&mut w, &mut st, "登入");
+        once(&mut w, &mut st, "還有 5 場");
+        press(&mut w, &mut st, "刪除帳號");
+        once(&mut w, &mut st, "請輸入 me@example.com 確認");
+        press(&mut w, &mut st, "取消");
+        assert!(!page(&mut w, &mut st, false).contains(FOR_GOOD));
+        press(&mut w, &mut st, "刪除帳號");
+        press(&mut w, &mut st, FOR_GOOD);
+        assert!(f.asked("delete").is_empty(), "nothing was typed");
+        st.account.shown.deleting = Some("me@example.com".into());
+        press(&mut w, &mut st, FOR_GOOD);
+        let text = once(&mut w, &mut st, "帳號已刪除。");
+        assert!(text.contains("登入") && !st.has_key && f.asked("delete").len() == 1 && f.kept().is_none(), "{text}");
+    }
+
+    #[test]
+    fn signing_in_can_be_given_up() {
+        let f = Arc::new(Fake::new());
+        let (mut st, _) = at_the_door(&f);
+        // The browser never comes back.
+        st.account.open = Arc::new(|_| {});
+        let mut w = Window::new(360.0, 9000.0);
+        press(&mut w, &mut st, "登入");
+        once(&mut w, &mut st, WAIT);
+        // Opening the window again doesn't change that.
+        st.refresh();
+        assert!(page(&mut w, &mut st, false).contains(WAIT));
+        press(&mut w, &mut st, "取消");
+        let text = once(&mut w, &mut st, "已取消登入。");
+        assert!(text.contains("用瀏覽器以 Google 帳號登入") && !st.has_key && f.asked("token").is_empty(), "{text}");
+    }
+
+    #[test]
+    fn signing_out_works_without_a_connection_and_says_so() {
+        let f = Fake::new();
+        f.signed_in();
+        let away = Backend::new(crate::interview::account::Account::new(Service::at("http://127.0.0.1:1").unwrap(), f.store(), f.now()), f.file());
+        let mut st = window(Some(away));
+        st.refresh();
+        let mut w = Window::new(360.0, 9000.0);
+        // Nobody can say who it is; the way out is there.
+        let text = once(&mut w, &mut st, "連不上服務");
+        assert!(st.has_key && !text.contains("用瀏覽器以 Google"), "{text}");
+        press(&mut w, &mut st, "登出");
+        let text = once(&mut w, &mut st, "這台 Mac 已登出，登入資料也已清除；但沒能通知服務。");
+        assert!(text.contains("登入") && !st.has_key && f.kept().is_none(), "{text}");
+    }
+
+    #[test]
+    fn the_browser_only_gets_the_services_address() {
+        let service = Service::at("https://api.example.com").unwrap();
+        let opened = std::cell::RefCell::new(vec![]);
+        let open = |url: &str| opened.borrow_mut().push(url.to_string());
+        for bad in ["https://api.example.com.evil.example/v1/auth/start?a", "https://evil.example/v1/auth/start?a", "http://api.example.com/v1/auth/start?a", "https://api.example.com/other", "file:///etc/hosts", ""] {
+            assert!(browse(&service, bad, &open).is_err(), "{bad}");
+        }
+        assert!(opened.borrow().is_empty());
+        browse(&service, "https://api.example.com/v1/auth/start?a", &open).unwrap();
+        assert_eq!(opened.into_inner(), ["https://api.example.com/v1/auth/start?a"]);
+    }
+
+    /// No dollars, no limit, no key: it isn't their money.
+    fn free(what: &str, text: &str) {
+        for no in ["US$", "花費", "費用", "收費", "計費", "上限請", "每月", "本月", "金鑰", "Console", "cost", "price", "API key", "month"] {
+            assert!(!text.contains(no), "{what} says {no}: {text}");
+        }
+        assert!(text.len() > 30, "{what}: {text}");
+    }
+
+    #[test]
+    fn with_a_service_no_page_says_anything_about_money() {
+        use crate::interview::coach::{Answer, Point};
+        use crate::interview::score::Why;
+        let f = Fake::new();
+        for english in [false, true] {
+            let w = || if english { Window::english(360.0, 9000.0) } else { Window::new(360.0, 9000.0) };
+            for signed_in in [false, true] {
+                let mut st = window(Some(if signed_in { f.ready() } else { Fake::new().backend() }));
+                st.job = "虛構的職缺：門市營運主管".into();
+                st.has_key = signed_in;
+                free("the page before an interview", &all(&w().settled(|ui| prepare(ui, &mut st))));
+                let text = "虛構的履歷：在門市排班三年，也帶過新人。";
+                st.import = Some(Importing { masked: Some(0), text: text.into(), ..Importing::new(Into::Cards) });
+                free("the import", &all(&w().settled(|ui| importing(ui, &mut st))));
+                let mut i = Importing::remembered();
+                i.memory.as_mut().unwrap().change().pasted.text = text.into();
+                i.send();
+                i.settle();
+                st.import = Some(i);
+                let last = all(&w().settled(|ui| importing(ui, &mut st)));
+                assert!(last.contains("全文到這裡結束") || last.contains("This is the end of the text."), "{last}");
+                free("the last page of an AI's memory", &last);
+                for resume in ["", text] {
+                    st.checking = Some(Checking::new(resume));
+                    free("the check", &all(&w().settled(|ui| checking(ui, &mut st))));
+                }
+                // While it runs, whatever happens.
+                for ai in [Ai::Ready, Ai::Failed(Trouble::NoConnection.text().into()), Ai::Stopped(Trouble::DailyLimit.text().into())] {
+                    let c = coach::Shown { ai, free: true, answer: Some(Answer { question: "你怎麼排班？".into(), points: vec![Point { text: "先看來客數".into(), source: "帶團隊".into(), made: false, screen: false, idea: false, guess: false }], ..Answer::default() }), ..coach::Shown::default() };
+                    let text = all(&w().settled(|ui| body(ui, "ai", |ui| ai_of(ui, &c))));
+                    free("an answer", &text);
+                    assert!(!text.contains("Claude"), "what the service is about says it all: {text}");
+                }
+                // A practice is over.
+                let line = |who, text: &str, start| Line { who, text: text.into(), start, ..Line::default() };
+                st.live = Some(Interview::practiced_for_test(vec!["你怎麼排班？".into()], vec![0.0], vec![line(Speaker::Them, "你怎麼排班？", 1.0), line(Speaker::Me, "我先看前四週的來客數再排人", 4.0)]));
+                let log = st.live.as_ref().unwrap().log().clone();
+                free("after a practice", &all(&w().settled(|ui| running(ui, &mut st, &log))));
+                for why in [Why::Refused(Trouble::Unavailable.text().into()), Why::Late] {
+                    free("no score", &all(&w().settled(|ui| body(ui, "score", |ui| assert!(!score_view::show(ui, &score::State::Failed(why.clone()), Some(0.03), None))))));
+                }
+                free("the score", &all(&w().settled(|ui| body(ui, "score", |ui| assert!(!score_view::show(ui, &score::State::Working, Some(0.03), None))))));
+                for mic in [Status::Granted, Status::NotDetermined, Status::Denied] {
+                    free("before a practice", &all(&w().settled(|ui| body(ui, "before", |ui| score_view::ahead(ui, mic, "職缺", true)))));
+                }
+            }
+        }
+    }
+
+    fn ai_of(ui: &mut Ui, c: &coach::Shown) {
+        suggested(ui, c, &[]);
     }
 
     /// As it was before there was a service, and so it stays.

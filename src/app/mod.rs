@@ -681,6 +681,10 @@ impl App {
             interview: interview::State::new(),
         };
         std::thread::spawn(|| crate::interview::voice::tidy(&std::env::temp_dir()));
+        // Interviews that the service doesn't know are over.
+        if let Some(b) = crate::interview::service::Backend::real() {
+            std::thread::spawn(move || objc2::rc::autoreleasepool(|_| b.catch_up()));
+        }
         st.live.set_config(st.settings.live_config());
         load_devices(&mut st);
         let changed = || {
@@ -1541,6 +1545,9 @@ impl App {
                 for e in ending {
                     let _ = e.join();
                 }
+                if let Some(b) = crate::interview::service::Backend::real() {
+                    b.close();
+                }
             });
             wake();
         }));
@@ -2045,6 +2052,11 @@ impl SelfTest {
                     push(Cmd::ShowInterview);
                     if let Some(p) = std::env::var_os("REC_INTERVIEW_CARDS") {
                         iv.for_test(crate::interview::cards::load(std::path::Path::new(&p)).expect("cards"));
+                    }
+                    // As if it were built for a service, with nobody there: the account
+                    // is "out", "in", "delete" and so on (`account_view::Desk::for_test`).
+                    if let Ok(how) = std::env::var("REC_INTERVIEW_ACCOUNT") {
+                        iv.account_for_test(&how);
                     }
                     if std::env::var("REC_INTERVIEW_LANG").as_deref() == Ok("en") {
                         iv.lang = crate::interview::Lang::English;

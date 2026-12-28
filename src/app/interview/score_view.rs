@@ -41,7 +41,7 @@
 
 use egui::{Align, Color32, CornerRadius, Label, Layout, RichText, Sense, Ui, vec2};
 
-use super::{GREEN, ORANGE, bullet, label};
+use super::{GREEN, ORANGE, bullet, label, priced, silent};
 use crate::app::theme::{self, BODY, SECONDARY};
 use crate::app::widgets as w;
 use crate::i18n::{t, tf};
@@ -61,8 +61,10 @@ fn small(ui: &mut Ui, s: impl Into<String>) {
     text(ui, s, SECONDARY + 1.0, theme::pal(ui).secondary);
 }
 
-/// Returns whether they want it to try again, which costs up to `more`.
-pub(super) fn show(ui: &mut Ui, state: &State, cost: Option<f64>, more: f64) -> bool {
+/// Returns whether they want it to try again, which costs up to `more`: None if it
+/// isn't their money (see `service`), and then nothing is said about any.
+pub(super) fn show(ui: &mut Ui, state: &State, cost: Option<f64>, more: impl Into<Option<f64>>) -> bool {
+    let more = more.into();
     let mut again = false;
     if *state != State::Idle {
         label(ui, "Score");
@@ -71,7 +73,7 @@ pub(super) fn show(ui: &mut Ui, state: &State, cost: Option<f64>, more: f64) -> 
         State::Idle => return false,
         State::Working => {
             text(ui, t("Scoring your answers…"), SECONDARY + 1.0, theme::accent());
-            small(ui, t("If you leave now you won't see the score, and it may still cost something."));
+            small(ui, t(if more.is_some() { "If you leave now you won't see the score, and it may still cost something." } else { "If you leave now you won't see the score." }));
         }
         State::Done(s) => done(ui, s),
         State::Failed(why) => {
@@ -80,16 +82,18 @@ pub(super) fn show(ui: &mut Ui, state: &State, cost: Option<f64>, more: f64) -> 
                 Why::Limit => t("The month's limit for Claude is in the way, so it wasn't scored.").into(),
                 Why::Late => t("Scoring took too long and was stopped.").into(),
                 Why::Unreadable => t("Claude's answer couldn't be read, so there is no score.").into(),
-                Why::Refused(e) => tf("Claude didn't answer: {}", &[&t(e)]),
+                Why::Refused(e) => silent(e),
             };
             text(ui, why, SECONDARY + 1.0, ORANGE);
             again = ui.button(t("Try Again")).clicked();
-            small(ui, tf("Another try costs at most US${}.", &[&format!("{:.2}", more + 0.005)]));
+            if let Some(more) = more {
+                small(ui, tf("Another try costs at most US${}.", &[&format!("{:.2}", more + 0.005)]));
+            }
         }
     }
     // One that failed may have cost something too.
     if *state != State::Working
-        && let Some(c) = cost.filter(|c| *c > 0.0)
+        && let Some(c) = cost.filter(|c| *c > 0.0 && more.is_some())
     {
         small(ui, tf("The score cost US${}.", &[&format!("{c:.2}")]));
     }
@@ -196,12 +200,20 @@ fn question(ui: &mut Ui, n: usize, item: &Item) {
 /// Before a practice: that it will be scored and what that costs at most; or,
 /// without the microphone (`mic`), that it can't be. Not asked yet, it is up to
 /// them. It holds nothing up.
+#[cfg(test)]
 pub(super) fn before(ui: &mut Ui, mic: Status, job: &str) {
-    let most = || format!("{:.2}", score::ahead(job) + 0.005);
+    ahead(ui, mic, job, false);
+}
+
+/// The same. `free`: it isn't their money.
+pub(super) fn ahead(ui: &mut Ui, mic: Status, job: &str, free: bool) {
+    let most = || score::ahead(job);
     if mic == Status::NotDetermined {
-        text(ui, tf("It is only scored if you allow the microphone: the questions, your answers and the job go to Claude. That costs at most US${}.", &[&most()]), SECONDARY + 1.0, ORANGE);
+        let says = ["It is only scored if you allow the microphone: the questions, your answers and the job go to Claude. That costs at most US${}.", "It is only scored if you allow the microphone: the questions, your answers and the job go to Claude."];
+        text(ui, priced(free, says, &[], most), SECONDARY + 1.0, ORANGE);
     } else if mic == Status::Granted {
-        text(ui, tf("When it ends it is scored by itself: the questions, your answers and the job go to Claude. That costs at most US${}.", &[&most()]), SECONDARY, theme::pal(ui).secondary);
+        let says = ["When it ends it is scored by itself: the questions, your answers and the job go to Claude. That costs at most US${}.", "When it ends it is scored by itself: the questions, your answers and the job go to Claude."];
+        text(ui, priced(free, says, &[], most), SECONDARY, theme::pal(ui).secondary);
     } else {
         text(ui, t("The microphone is off, so it can't be scored when it ends."), SECONDARY + 1.0, ORANGE);
     }
