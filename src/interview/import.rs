@@ -8,7 +8,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use objc2::msg_send;
 use objc2::rc::{Allocated, Retained};
 use objc2::runtime::{AnyClass, AnyObject};
@@ -20,6 +20,7 @@ use super::cards::Card;
 use super::coach::{Setup, holds, letters, plain};
 use super::service::Kind;
 use super::{Wake, once, secrets};
+use crate::notice;
 
 /// Letters that go to Claude at most.
 pub const ROOM: usize = 30_000;
@@ -53,7 +54,8 @@ pub fn read_file(path: &Path) -> Result<Page> {
     let kind = path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_lowercase();
     let text = match kind.as_str() {
         "pdf" => pdf(path)?,
-        "docx" | "doc" | "rtf" | "odt" => textutil(&["-convert", "txt", "-stdout"], Some(path), None)?,
+        // Whatever it says it is, it may be a page inside, which names others.
+        "docx" | "doc" | "rtf" | "odt" => textutil(&["-convert", "txt", "-stdout", "-noload"], Some(path), None)?,
         "txt" | "md" | "text" => words(&std::fs::read(path).context("The file can't be read.")?)?,
         _ => bail!("Only PDF, Word and text files can be read."),
     };
@@ -92,6 +94,7 @@ pub fn read_url(url: &str) -> Result<Page> {
     let mut at = url;
     for _ in 0..6 {
         allowed(&at)?;
+        notice::may_go("GET", &at).map_err(|why| anyhow!(why.text()))?;
         let out = Command::new("/usr/bin/curl")
             .args(["-q", "-g", "-sS", "--proto", "=http,https", "--max-time", "20", "--max-filesize", &BYTES.to_string(), "-w", "%{http_code}\n%{content_type}\n%{redirect_url}", "-o"])
             .arg(&to.0)

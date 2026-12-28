@@ -105,12 +105,14 @@
 //! Nothing was sent. This version's privacy notice and terms aren't finished, so it can't use the cloud.
 //! 沒有送出任何資料。這個版本的隱私權告知與服務條款還沒完成，不能使用雲端功能。
 //! ```
-#![allow(dead_code)]
 
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use anyhow::{Result, bail};
+use anyhow::{Result, ensure};
+
+use crate::interview::{account, budget};
 
 pub mod texts;
 #[cfg(test)]
@@ -134,18 +136,39 @@ pub struct Texts {
 
 impl Text {
     pub fn version(&self) -> String {
-        String::new()
+        account::challenge(&format!("{}\0{}", self.zh, self.en))
     }
 
     /// No placeholder, in neither language.
     pub fn finished(&self) -> bool {
-        true
+        [self.zh, self.en].iter().all(|t| !t.trim().is_empty() && !t.contains("待填"))
     }
 }
 
 /// Those of this build.
 pub fn texts() -> Texts {
+    #[cfg(any(test, debug_assertions))]
+    if cfg!(test) || made_up().is_some() {
+        return texts::MADE_UP;
+    }
     texts::REAL
+}
+
+/// How somebody asked for the made-up texts, in a build that has them.
+pub fn made_up() -> Option<std::ffi::OsString> {
+    #[cfg(any(test, debug_assertions))]
+    return std::env::var_os("OPENWHY_MADE_UP_TEXTS");
+    #[cfg(not(any(test, debug_assertions)))]
+    None
+}
+
+/// It is as if they had agreed, whatever the file says.
+fn settled() -> bool {
+    #[cfg(test)]
+    if for_tests::is_agreed() {
+        return true;
+    }
+    made_up().is_some_and(|how| how == "agreed")
 }
 
 /// As `agreement.json` has it.
@@ -170,7 +193,10 @@ pub enum Stop {
 impl Stop {
     /// In plain words: a key for `i18n`.
     pub fn text(self) -> &'static str {
-        "The notice isn't built yet"
+        match self {
+            Stop::Unagreed => "Nothing was sent. First read the privacy notice and the terms in the Interview window, and agree to them.",
+            Stop::Unfinished => "Nothing was sent. This version's privacy notice and terms aren't finished, so it can't use the cloud.",
+        }
     }
 }
 
@@ -194,7 +220,7 @@ pub struct Notice {
 impl Notice {
     /// As when the App opens.
     pub fn new(file: &Path, texts: Texts) -> Notice {
-        Notice { file: file.into(), texts, held: Mutex::default() }
+        Notice { file: file.into(), texts, held: Mutex::new(std::fs::read(file).ok().and_then(|b| serde_json::from_slice(&b).ok())) }
     }
 
     pub fn texts(&self) -> Texts {
@@ -202,26 +228,58 @@ impl Notice {
     }
 
     pub fn now(&self) -> Now {
-        Now::Agreed
+        if !self.finished() {
+            return Now::Unfinished;
+        }
+        match &*self.held.lock().unwrap() {
+            Some(a) if (&a.privacy, &a.terms) == (&self.texts.privacy.version(), &self.texts.terms.version()) => Now::Agreed,
+            a => Now::Ask { again: a.is_some() },
+        }
+    }
+
+    fn finished(&self) -> bool {
+        self.texts.privacy.finished() && self.texts.terms.finished()
     }
 
     /// The same for the next sign-in, which needs one that isn't used.
     pub fn at_the_door(&self) -> Now {
-        Now::Agreed
+        match self.agreement() {
+            Some(a) if a.used => Now::Ask { again: true },
+            _ => self.now(),
+        }
     }
 
     /// What they agreed to, if that is good for these texts.
     pub fn agreement(&self) -> Option<Agreement> {
-        None
+        if self.now() == Now::Agreed { self.held.lock().unwrap().clone() } else { None }
     }
 
     /// `ticked`: the privacy notice, and the terms. Both, or it is an error.
-    pub fn agree(&self, _ticked: [bool; 2]) -> Result<()> {
-        bail!("not built yet")
+    pub fn agree(&self, ticked: [bool; 2]) -> Result<()> {
+        ensure!(ticked == [true, true] && self.finished(), "there is nothing they have agreed to");
+        let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis() as u64;
+        let new = Agreement { privacy: self.texts.privacy.version(), terms: self.texts.terms.version(), at, used: false };
+        let mut held = self.held.lock().unwrap();
+        self.write(&new)?;
+        *held = Some(new);
+        Ok(())
     }
 
     /// Somebody has signed in, or out, or deleted the account.
-    pub fn use_up(&self) {}
+    pub fn use_up(&self) {
+        let mut held = self.held.lock().unwrap();
+        let Some(a) = held.as_mut().filter(|a| !a.used) else { return };
+        a.used = true;
+        if let Err(e) = self.write(a) {
+            eprintln!("rec: agreement.json can't be written: {e:#}");
+            // Else the next one could sign in with it once the App opens again.
+            let _ = std::fs::remove_file(&self.file);
+        }
+    }
+
+    fn write(&self, a: &Agreement) -> Result<()> {
+        budget::write_private(&self.file, &serde_json::to_vec(a)?)
+    }
 }
 
 /// Where the App keeps it.
@@ -238,30 +296,42 @@ pub fn real() -> Arc<Notice> {
 
 /// What the App goes by.
 pub fn now() -> Now {
-    #[cfg(test)]
-    if for_tests::is_agreed() {
-        return Now::Agreed;
-    }
-    real().now()
+    if settled() { Now::Agreed } else { real().now() }
 }
 
 /// The same for a sign-in.
 pub fn at_the_door() -> Now {
-    #[cfg(test)]
-    if for_tests::is_agreed() {
-        return Now::Agreed;
+    if settled() { Now::Agreed } else { real().at_the_door() }
+}
+
+/// Somebody has signed in, or out, or deleted the account.
+pub fn use_up() {
+    if !settled() {
+        real().use_up();
     }
-    real().at_the_door()
+}
+
+fn open(now: Now) -> std::result::Result<(), Stop> {
+    match now {
+        Now::Agreed => Ok(()),
+        Now::Ask { .. } => Err(Stop::Unagreed),
+        Now::Unfinished => Err(Stop::Unfinished),
+    }
+}
+
+thread_local! {
+    /// See [`leaving`].
+    static LEAVING: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Whether this request may go. `path`: with the slash in front, or the whole address
 /// of somebody else's.
-pub fn may_go(_method: &str, _path: &str) -> std::result::Result<(), Stop> {
-    Ok(())
+pub fn may_go(method: &str, path: &str) -> std::result::Result<(), Stop> {
+    if LEAVING.get() && way_out(method, path) { Ok(()) } else { open(now()) }
 }
 
 pub fn may_sign_in() -> std::result::Result<(), Stop> {
-    Ok(())
+    open(at_the_door())
 }
 
 /// Whether it is one that signing out or deleting the account needs: exactly these,
@@ -269,12 +339,25 @@ pub fn may_sign_in() -> std::result::Result<(), Stop> {
 ///
 /// `GET /v1/me`, `DELETE /v1/me`, `POST /v1/auth/logout`, `POST /v1/auth/refresh`,
 /// `POST /v1/interviews/<id>/end`
-pub fn way_out(_method: &str, _path: &str) -> bool {
-    false
+pub fn way_out(method: &str, path: &str) -> bool {
+    let id = |id: &str| id.len() == 36 && id.bytes().all(|b| b == b'-' || b.is_ascii_hexdigit());
+    match (method, path) {
+        ("GET" | "DELETE", "/v1/me") | ("POST", "/v1/auth/logout" | "/v1/auth/refresh") => true,
+        ("POST", p) => p.strip_prefix("/v1/interviews/").and_then(|p| p.strip_suffix("/end")).is_some_and(id),
+        _ => false,
+    }
 }
 
 /// Does what signing out or deleting needs, for as long as it takes and on this
 /// thread only.
 pub fn leaving<T>(act: impl FnOnce() -> T) -> T {
+    /// Also when it breaks off.
+    struct Before(bool);
+    impl Drop for Before {
+        fn drop(&mut self) {
+            LEAVING.set(self.0);
+        }
+    }
+    let _before = Before(LEAVING.replace(true));
     act()
 }

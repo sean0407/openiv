@@ -67,10 +67,11 @@
 //! Read and Agree…
 //! 閱讀並同意…
 //! ```
-#![allow(dead_code)]
 
-use egui::Ui;
+use egui::{Checkbox, EventFilter, Key, Label, Margin, RichText, Ui, vec2};
 
+use super::{BODY, SECONDARY, body, heading, large, theme, w, warning};
+use crate::i18n::{chinese, t};
 use crate::notice::{Now, Texts};
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -88,13 +89,97 @@ pub(super) enum Click {
 }
 
 /// Draws all of it, below the toolbar.
-pub(super) fn page(_ui: &mut Ui, _s: &mut Shown, _now: Now, _texts: &Texts) -> Option<Click> {
-    None
+pub(super) fn page(ui: &mut Ui, s: &mut Shown, now: Now, texts: &Texts) -> Option<Click> {
+    if s.unsaved {
+        egui::Panel::top("notice-unsaved").frame(egui::Frame::NONE.fill(theme::pal(ui).sidebar).inner_margin(Margin::symmetric(16, 4))).show(ui, |ui| {
+            warning(ui, t("Your agreement can't be saved on this Mac, so nothing is sent. Try again."));
+        });
+    }
+    // Before the buttons, so that Tab gets to the boxes first.
+    egui::Panel::top("notice-texts").exact_size(ui.available_height() - 52.0).frame(egui::Frame::NONE).show(ui, |ui| {
+        body(ui, "notice", |ui| {
+            scroll(ui);
+            heading(ui, "Before Anything Goes to the Cloud");
+            let Now::Ask { again } = now else {
+                warning(ui, t("This version can't use the cloud: its privacy notice and terms aren't finished. Nothing is sent."));
+                return;
+            };
+            let color = theme::pal(ui).text;
+            ui.add(Label::new(RichText::new(t("Nothing leaves this Mac until you agree. Recording, your cards and saved interviews work without it.")).size(SECONDARY + 1.0).color(color)).wrap());
+            if again {
+                warning(ui, t("These texts have changed since you last agreed. Please read them again."));
+            }
+            for ((title, text, agree), ticked) in [
+                ("Privacy Notice", texts.privacy, "I have read the privacy notice and agree to it"),
+                ("Terms of Service", texts.terms, "I have read the terms of service and agree to them"),
+            ]
+            .into_iter()
+            .zip(&mut s.ticked)
+            {
+                heading(ui, title);
+                w::card(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 10.0;
+                    for p in if chinese() { text.zh } else { text.en }.split("\n\n").map(str::trim).filter(|p| !p.is_empty()) {
+                        ui.add(Label::new(RichText::new(p).size(BODY).color(color)).wrap().selectable(true));
+                    }
+                });
+                ui.add_space(8.0);
+                let tick = ui.add(Checkbox::new(ticked, RichText::new(t(agree)).size(BODY).color(color)));
+                if tick.gained_focus() {
+                    tick.scroll_to_me(None);
+                }
+            }
+        });
+    });
+    let p = theme::pal(ui);
+    egui::CentralPanel::default()
+        .frame(egui::Frame::NONE.fill(p.window).inner_margin(Margin::symmetric(16, 10)))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if now == Now::Unfinished {
+                    return large(ui, true, false, "Go On Without the Cloud").then_some(Click::NotNow);
+                }
+                let agree = large(ui, s.ticked == [true, true], true, "Agree").then_some(Click::Agree);
+                large(ui, true, false, "Not Now").then_some(Click::NotNow).or(agree)
+            })
+            .inner
+        })
+        .inner
+}
+
+/// By keyboard, what egui doesn't do itself.
+fn scroll(ui: &mut Ui) {
+    let chosen = ui.memory(|m| m.focused());
+    if let Some(id) = chosen {
+        // The arrows would go to another box.
+        ui.memory_mut(|m| m.set_focus_lock_filter(id, EventFilter { vertical_arrows: true, ..Default::default() }));
+    }
+    // Two lines stay.
+    let (line, whole) = (40.0, ui.clip_rect().height() - 40.0);
+    let down: f32 = ui.input(|i| {
+        [(Key::ArrowDown, line), (Key::ArrowUp, -line), (Key::PageDown, whole), (Key::PageUp, -whole), (Key::Home, -1e6), (Key::End, 1e6), (Key::Space, if chosen.is_none() { whole } else { 0.0 })]
+            .into_iter()
+            .map(|(key, by)| i.num_presses(key) as f32 * by)
+            .sum()
+    });
+    if down != 0.0 {
+        ui.scroll_with_delta_animation(vec2(0.0, -down), egui::style::ScrollAnimation::none());
+    }
 }
 
 /// On top of a page, after "Not Now". Whether they want to read it after all.
-pub(super) fn strip(_ui: &mut Ui, _now: Now) -> bool {
-    false
+pub(super) fn strip(ui: &mut Ui, now: Now) -> bool {
+    match now {
+        Now::Agreed => false,
+        Now::Unfinished => {
+            warning(ui, t("This version can't use the cloud: its privacy notice and terms aren't finished. Nothing is sent."));
+            false
+        }
+        Now::Ask { .. } => {
+            warning(ui, t("Nothing goes to the cloud: you haven't agreed yet."));
+            ui.button(t("Read and Agree…")).clicked()
+        }
+    }
 }
 
 #[cfg(test)]

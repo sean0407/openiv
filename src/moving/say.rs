@@ -7,13 +7,14 @@ use super::{Answer, Brought, Doing, Note, Places, Start, Trouble, is_aside, labe
 
 /// What files are to the person, each once, in this order. Never a name of a file.
 fn kinds(files: &[String], zh: bool) -> String {
-    const ALL: [(&str, &str); 7] = [
+    const ALL: [(&str, &str); 8] = [
         ("設定", "settings"),
         ("經歷卡", "experience cards"),
         ("職缺說明", "the job description"),
         ("資料檢查的結果", "the check of your material"),
         ("面試紀錄", "interview records"),
         ("你確認過的事", "facts you confirmed"),
+        ("你同意過的條款", "what you agreed to"),
         ("其他檔案", "other files"),
     ];
     let kind = |f: &String| match f.as_str() {
@@ -23,14 +24,15 @@ fn kinds(files: &[String], zh: bool) -> String {
         "material.json" => 3,
         f if f.starts_with("interviews/") => 4,
         f if f.starts_with("facts/") => 5,
-        _ => 6,
+        "agreement.json" => 6,
+        _ => 7,
     };
     let mut n = [0; ALL.len()];
     files.iter().for_each(|f| n[kind(f)] += 1);
     let one = |(i, (z, e)): (usize, &(&str, &str))| match (n[i], zh) {
         (0, _) => None,
-        (n, true) if i == 4 || i == 6 => Some(format!("{z} {n} 個")),
-        (n, false) if i == 4 || i == 6 => Some(format!("{e} ({n})")),
+        (n, true) if i == 4 || i == 7 => Some(format!("{z} {n} 個")),
+        (n, false) if i == 4 || i == 7 => Some(format!("{e} ({n})")),
         (_, true) => Some(z.to_string()),
         (_, false) => Some(e.to_string()),
     };
