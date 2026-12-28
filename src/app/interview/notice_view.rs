@@ -89,7 +89,6 @@ pub(super) struct Shown {
     /// They agreed, and it couldn't be kept.
     pub unsaved: bool,
     /// Whether it was in Chinese when it was last drawn.
-    #[allow(dead_code)] // Not built yet.
     pub chinese: Option<bool>,
 }
 
@@ -101,6 +100,9 @@ pub(super) enum Click {
 
 /// Draws all of it, below the toolbar.
 pub(super) fn page(ui: &mut Ui, s: &mut Shown, now: Now, texts: &Texts) -> Option<Click> {
+    if s.chinese.replace(chinese()).is_some_and(|was| was != chinese()) {
+        s.ticked = [false, false];
+    }
     if s.unsaved {
         egui::Panel::top("notice-unsaved").frame(egui::Frame::NONE.fill(theme::pal(ui).sidebar).inner_margin(Margin::symmetric(16, 4))).show(ui, |ui| {
             warning(ui, t("Your agreement can't be saved on this Mac, so nothing is sent. Try again."));

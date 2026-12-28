@@ -967,6 +967,9 @@ const ZH: &[(&str, &str)] = &[
     // Before anything goes to the cloud: see `notice`.
     ("Nothing was sent. First read the privacy notice and the terms in the Interview window, and agree to them.", "沒有送出任何資料。請先在面試視窗閱讀並同意隱私權告知與服務條款。"),
     ("Nothing was sent. This version's privacy notice and terms aren't finished, so it can't use the cloud.", "沒有送出任何資料。這個版本的隱私權告知與服務條款還沒完成，不能使用雲端功能。"),
+    ("Nothing was sent. After this interview, read the privacy notice and the terms in this window, and agree to them.", "沒有送出任何資料。這場面試結束後，請在這個視窗閱讀並同意隱私權告知與服務條款。"),
+    ("What you agreed to can't be updated on this Mac, so you aren't signed in. Check that the disk isn't full, and try again.", "無法更新這台 Mac 上的同意紀錄，所以沒有登入。請確認磁碟還有空間，再試一次。"),
+    ("What you agreed to is still on this Mac and can't be updated, so whoever signs in next may not be asked. Check that the disk isn't full.", "你的同意紀錄還留在這台 Mac 上，無法更新，下一位登入的人可能不會被詢問。請確認磁碟還有空間。"),
     ("Before Anything Goes to the Cloud", "使用雲端功能之前"),
     ("Nothing leaves this Mac until you agree. Recording, your cards and saved interviews work without it.", "在你同意之前，任何資料都不會離開這台 Mac。不同意也能錄影、使用經歷卡和查看面試紀錄。"),
     ("These texts have changed since you last agreed. Please read them again.", "內容在你上次同意之後有更新，請重新閱讀。"),

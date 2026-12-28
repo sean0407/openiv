@@ -145,6 +145,7 @@
 
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, ensure};
@@ -242,9 +243,8 @@ pub const LEFT_BEHIND: &str = "What you agreed to is still on this Mac and can't
 
 /// Why there are no suggestions, as an interview on the screen says it: what isn't about
 /// this stays as it is.
-#[allow(dead_code)] // Not built yet.
 pub fn while_it_runs(why: &str) -> &str {
-    why
+    if why == Stop::Unagreed.text() { "Nothing was sent. After this interview, read the privacy notice and the terms in this window, and agree to them." } else { why }
 }
 
 /// What the gate goes by, and the window.
@@ -262,12 +262,14 @@ pub struct Notice {
     texts: Texts,
     /// Since the App opened.
     held: Mutex<Option<Agreement>>,
+    /// See [`Notice::left_behind`]. Only changes while `held` is locked.
+    left: AtomicBool,
 }
 
 impl Notice {
     /// As when the App opens.
     pub fn new(file: &Path, texts: Texts) -> Notice {
-        Notice { file: file.into(), texts, held: Mutex::new(std::fs::read(file).ok().and_then(|b| serde_json::from_slice(&b).ok())) }
+        Notice { file: file.into(), texts, held: Mutex::new(std::fs::read(file).ok().and_then(|b| serde_json::from_slice(&b).ok())), left: AtomicBool::new(false) }
     }
 
     pub fn texts(&self) -> Texts {
@@ -291,7 +293,7 @@ impl Notice {
     /// The same for the next sign-in, which needs one that isn't used.
     pub fn at_the_door(&self) -> Now {
         match self.agreement() {
-            Some(a) if a.used => Now::Ask { again: true },
+            Some(a) if a.used => Now::Ask { again: false },
             _ => self.now(),
         }
     }
@@ -304,13 +306,13 @@ impl Notice {
     /// `ticked`: the privacy notice, and the terms. Both, or it is an error. `signed_in`:
     /// whether somebody is, at the service; then it is used at once.
     pub fn agree(&self, ticked: [bool; 2], signed_in: bool) -> Result<()> {
-        let _ = signed_in; // Not built yet.
         ensure!(ticked == [true, true] && self.finished(), "there is nothing they have agreed to");
         let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis() as u64;
-        let new = Agreement { privacy: self.texts.privacy.version(), terms: self.texts.terms.version(), at, used: false };
+        let new = Agreement { privacy: self.texts.privacy.version(), terms: self.texts.terms.version(), at, used: signed_in };
         let mut held = self.held.lock().unwrap();
         self.write(&new)?;
         *held = Some(new);
+        self.left.store(false, SeqCst);
         Ok(())
     }
 
@@ -318,21 +320,24 @@ impl Notice {
     /// file still has one that isn't used: for a sign-in, a reason to stop.
     pub fn use_up(&self) -> Result<()> {
         let mut held = self.held.lock().unwrap();
-        let Some(a) = held.as_mut().filter(|a| !a.used) else { return Ok(()) };
+        let Some(a) = held.as_mut().filter(|a| !a.used || self.left_behind()) else { return Ok(()) };
         a.used = true;
-        if let Err(e) = self.write(a) {
+        let done = self.write(a).or_else(|e| {
             eprintln!("rec: agreement.json can't be written: {e:#}");
             // Else the next one could sign in with it once the App opens again.
-            let _ = std::fs::remove_file(&self.file);
-        }
-        Ok(()) // Not built yet: it says so whatever became of it.
+            match std::fs::remove_file(&self.file) {
+                Err(gone) if gone.kind() != std::io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            }
+        });
+        self.left.store(done.is_err(), SeqCst);
+        done
     }
 
     /// Whether the file still has one that isn't used, though it is: the App would take it
     /// for good when it opens again.
-    #[allow(dead_code)] // Not built yet.
     pub fn left_behind(&self) -> bool {
-        false
+        self.left.load(SeqCst)
     }
 
     fn write(&self, a: &Agreement) -> Result<()> {

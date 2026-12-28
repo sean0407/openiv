@@ -237,11 +237,13 @@ impl Account {
             let r = self.fetch("POST", "/v1/auth/token", None, Some(&body), &|| stop.load(SeqCst))?;
             match r.status {
                 200 => {
+                    // Before anything of it is kept: see `notice`.
+                    notice::use_up().map_err(|_| Trouble::Unmarked)?;
                     let kept = Kept::read(&r.body).ok_or(Trouble::Other)?;
                     let mut state = self.state();
                     // The code is used up: it goes in, whoever else is at it.
                     let turn = self.turn(TURN).unwrap_or(Turn(None));
-                    return self.keep(&mut state, kept, &turn).map(|_| _ = notice::use_up());
+                    return self.keep(&mut state, kept, &turn).map(|_| ());
                 }
                 400 => return Err(Trouble::Refused),
                 503 if left > 0 => nap(Duration::from_millis(500), &|| stop.load(SeqCst))?,

@@ -992,6 +992,8 @@ impl State {
         self.import = self.import.take().filter(|i| i.drafts.is_some());
         self.checking = self.checking.take().filter(|c| c.running.is_some() || c.typing(&self.cards));
         self.again();
+        // Without ticks.
+        self.notice = self.notice.take().map(|_| Default::default());
         self.shown = false;
     }
 
@@ -1297,11 +1299,11 @@ fn noticed(ui: &mut Ui, st: &mut State) -> bool {
         }
         return false;
     };
-    // They agreed to these, and it was used by a sign-in: nothing has changed.
+    // They agreed to these, and it is used: nothing has changed.
     let now = if now == Now::Agreed { Now::Ask { again: false } } else { now };
     let real = notice::real();
     match notice_view::page(ui, shown, now, &real.texts()) {
-        Some(notice_view::Click::Agree) => match real.agree(shown.ticked, false) {
+        Some(notice_view::Click::Agree) => match real.agree(shown.ticked, st.backend.as_ref().is_some_and(|b| b.account().signed_in())) {
             Ok(()) => {
                 st.notice = None;
                 st.refresh();
@@ -3565,6 +3567,10 @@ fn account(st: &mut State) {
 /// The key, the model and the money; with a service the account, and no money.
 fn claude(ui: &mut Ui, st: &mut State) {
     account(st);
+    if st.backend.is_some() && notice::real().left_behind() {
+        warning(ui, t(notice::LEFT_BEHIND));
+        ui.add_space(6.0);
+    }
     w::card(ui, |ui| {
         if let Some(b) = &st.backend {
             match account_view::show(ui, &mut st.account.shown) {
@@ -3684,7 +3690,7 @@ fn suggests(ui: &mut Ui, c: &Shown, sent: &[Card]) -> bool {
         // It is trying again.
         Ai::Failed(_) if c.thinking => {}
         Ai::Failed(e) => trouble(ui, silent(e)),
-        Ai::Stopped(e) if Trouble::says(e) => trouble(ui, t(e).into()),
+        Ai::Stopped(e) if Trouble::says(e) => trouble(ui, t(notice::while_it_runs(e)).into()),
         Ai::Stopped(e) => trouble(ui, tf("Claude is off: {}", &[&t(e)])),
     }
     let mut more = false;
