@@ -1,98 +1,166 @@
 //! Sound to words, by way of `interview-audio`, the part that the interviewers'
 //! app has, too. This header is the agreement: what the App does today, what
-//! the shared part can take over, and what stays.
+//! the shared part does from now on, and what stays.
 //!
-//! # What the App does today, and who does it from now on
+//! Capture and recognition change in one go, never one of them alone. An
+//! interview then has one `Session` of the shared part, begun by [`run`], which
+//! takes the place of `mod::run`, `mod::feed`, `mod::change_language`,
+//! `mod::Ear`, `own` and the stream in `listen`. `Log` and all that reads it
+//! (`coach`, the window, `past`) stay as they are: what `run` does shows there.
 //!
-//! "Ear": this file, on the shared part's `Engine` and `Hearing`. "Stays": the
-//! App's own code. "Later": moves with the capture. Both change in one go, once
-//! the shared part has what is listed under "Before the capture can move"; not
-//! the recognition first and the capture another time.
+//! # What changes, one by one
 //!
-//! | What | Where | Now | Why not all of it |
-//! |---|---|---|---|
-//! | They and the person apart | `listen` (one stream, two outputs), `own` | Stays, later | |
-//! | Which microphone, and it is gone | `listen`, `mod::feed`, `app::interview::mic` | Stays, later | The shared part is better here: a microphone that comes back is heard again. Now only the call is heard from then on. |
-//! | Pause | None in an interview; a recording has its own | Stays | |
-//! | Who speaks, by hand | None: the two sounds are apart | Stays | |
-//! | Chinese and English | `mod::change_language`, `own` | Stays, each `Ear` has one language | `Session` takes back lines of the old language and changes later; here old lines stay, and the new one takes over once it is ready. |
-//! | A recording at the same time | `screen`, `mixer`: a stream of its own | Stays | See "Recording". |
-//! | Times of the lines | `pace::Ahead`, `Log::base` | Ear | From the first sample that this ear got. |
-//! | Words so far, and final ones | `Log::take` | Ear writes the same lines | |
-//! | The pause after a question | `mod::feed` (`loud`, `began`, `steady`), `pace`, `coach` | Stays; the silence ahead goes through the ear | `Session` doesn't tell how loud it is. |
-//! | Echo of the call | `own::Gate`, `Log::echo` | Stays | `Session` lets the first seconds through and has another rule for short words. |
-//! | Permissions | `tcc`, `listen`, `app::interview` | Stays | |
-//! | The transcriber crashes | Theirs: the interview ends and says why. Own: it goes on without | Ear says why, once | Neither starts it again. Nor does the shared part. |
-//! | Nothing is lost in a long one | A queue of 10 s, then it says so | Ear, the same | |
-//! | Loading a model | "downloading", however long; no sound before it is ready | Ear, the same | `Session` listens at once and gives up after two minutes. |
-//! | The practice's voice | `practice`, helper/voice.swift | Stays | Out of this. So openiv-transcriber is still built and shipped. |
+//! "Today" is what the App does now; "then" what it does with the shared part.
+//! "Not worse" is what the checks in `ear/run_tests.rs` hold it to.
 //!
-//! # Before the capture can move
+//! ## What the shared part does
 //!
-//! `Session` would take over `listen` and most of `own`. The shared part needs
-//! these first, as each would make something worse; they are agreed there, in
-//! CONTRACT.md, and being built. The App's own renaming has to be merged, too:
+//! **The sound.** Today one ScreenCaptureKit stream has both, and a microphone
+//! that fails takes it down: it is started again without, and a moment is lost.
+//! Then the two are apart, `Sides { theirs: Computer, mic }`. Not worse:
+//! - No microphone wanted: `Mic::Off`. It isn't opened, looked at or asked for.
+//!   Never `Call`, whose `None` is the Mac's own choice.
+//! - What the files and `Silence` of the tests play comes from no device, also
+//!   if the plan has a microphone.
+//! - Nothing is captured before the model is there, however long it is fetched;
+//!   the person can stop meanwhile. `Session` listens at once and gives up
+//!   after 30 s without a sign of life, so [`run`] opens the engine first, and
+//!   hands that same one to the session: it isn't loaded twice.
 //!
-//! 1. A call without a microphone. `Call { mic: None }` opens the default one,
-//!    also for somebody who turned it off.
-//! 2. How loud their sound is, as it comes. Without that the App doesn't know
-//!    when a question is over, and every answer comes later.
-//! 3. Their sound handed over live, with a real microphone: the practice.
+//! **Permission.** Today the first interview makes macOS ask for the screen, as
+//! listing the displays does. The shared part never asks. Then `run` looks at
+//! [`Desk::access`], asks once by [`Desk::ask`], as the person has just pressed
+//! Start, and ends with [`NO_SYSTEM`]. Not worse: only for `Source::System`,
+//! and no other text than one that `i18n` has in Chinese.
 //!
-//! Then the App also has to: open the engine before the capture, so that a
-//! download can take its time; count times from `Log::since`; have words for
-//! `NoPermission` and `NoDevice` in `i18n`; and decide about echo and language.
+//! **A microphone that goes away.** Today it is gone for good, and
+//! `mine.problem` says so. Then the shared part takes the next one within 3 s,
+//! and hears one that comes back; without any, or if it was chosen by name and
+//! stays away, `Lost(Mine)`. Not worse: their side goes on without a gap, the
+//! session isn't begun again, and `mine.problem` says why in words. In a
+//! practice a slow microphone may be `Ready` and then `Lost`: that counts, too.
 //!
-//! # Recording
+//! **Their sound goes away.** Today that ends the interview. Then the shared
+//! part tries again for up to 5 minutes (screen locked, asleep) and tells
+//! nobody; `Lost(Theirs)` ends the interview with its reason, as does stopping
+//! it in macOS's menu.
 //!
-//! A recording opens its own stream in `screen`, and nothing here touches it.
-//! `listen` only borrows `mixer::Resampler`, `mixer::decode`,
-//! `screen::displays` and `screen::wait_err`; those stay where they are.
+//! **Echo.** Today `own::Gate`, by loudness, and then `mod::echo`, by words.
+//! Then the shared part's in place of the gate. It lets the first 3 s through,
+//! so `Log::own` with `mod::echo` stays, for what gets by. Not worse: in a
+//! practice that is said aloud, the question never becomes the person's words.
 //!
-//! # For whoever builds it
+//! **How loud they are.** Today `feed` looks at each piece. Then `levels()`, at
+//! least every 20 ms, also while no event comes. `loud`, `began`, `steady` and
+//! `heard_sound` are worked out as in `feed`, of `Theirs` only. Not worse:
+//! - `loud` is when it was said, not when `run` looked: `Instant::now()` less
+//!   `now()` is the session's beginning, and that plus the level's end is it.
+//! - A device that gives nothing while it is quiet gives no level either. So
+//!   being quiet is that `loud` gets older, never a level that says so.
+//! - The times of the levels may go back once: `loud` doesn't.
 //!
-//! - `Ear` keeps the face that `mod::Ear` has, except that it gets an `Engine`
-//!   and not a program. One thread of its own has the `Hearing`; `start` and
-//!   `send` never wait, whatever the engine does.
-//! - `hear` gets the lines that openiv-transcriber writes, as JSON: `type`
-//!   ("downloading", "ready", "partial", "final", "error"), `text`, `start`,
-//!   `end`. `Log` and its tests don't change.
-//! - Sound goes through `pace::Ahead` on its way in, times on their way out.
-//! - What fails is told once, as an "error" line after all words from before
-//!   it, and by `check` from then on. A panic in the engine is a failure, too.
-//!   But what fails after `finish` was called is only its result, no line: the
-//!   person stopped the interview, and a slow end is nothing to tell them.
-//! - Partial words with the same end come together, once 9 ms have brought no
-//!   more: Apple's model writes a result letter by letter. Each step here is
-//!   short (1 to 3 ms), as all of it is on the way to the answer. Without this,
-//!   `coach` asked for half a question in each round of the measurement, and
-//!   again 0.6 s later. It can happen without this file, too, by chance.
-//! - `finish` is back within 4.5 s, with the last words told. After `drop`
-//!   nothing is told any more, and `drop` doesn't wait for the engine.
-//! - Then, in `mod.rs`: `Ear` and `write` go; `Helper` and `transcriber` stay
-//!   for `voice`. `paid`, `run` and `own` take an `Arc<dyn Engine>`, and `start`
-//!   and `batch` pass `interview_audio::engine::apple()`. `with` and `saving`
-//!   are for tests: they keep their path and wrap it in `Script`, so no test
-//!   there changes. In `batch`, one test wraps its script itself.
-//! - `scripts/build-app.sh` copies interview-transcriber from target/release
-//!   beside openiv, and signs it before the whole. The shared part has the same
-//!   license and the same holder as this one: LICENSE-MIT and LICENSE-APACHE
-//!   cover both. There is no NOTICE in either.
-//! - The revision in Cargo.toml only changes together with the measurements. No
-//!   single question may be answered more than 0.05 s later than the slowest one
-//!   was; the middle may be 0.05 s later for now.
-//! - Sound is never written to a file.
+//! **Practice.** Today `practice::ask` sends pieces of 20 ms into the capture's
+//! queue. Then into a `Feeder`, `Sides { theirs: Fed, mic }`, as they are said:
+//! small and on time, or the shared part's clock and its echo are off. After
+//! the end `push` says `Over`, which is no failure. A voice that fails ends it.
+//!
+//! **Language.** Today the next transcriber takes over once it is ready; old
+//! lines stay, and their last words (10 s) are heard once more, as they are why
+//! it was changed. The microphone hears the new language from then on. The
+//! shared part has two ways:
+//! - `set_lang`: the last 10 s are heard again, and the lines since then are
+//!   "void". The App keeps those all the same, which is what it does today.
+//! - `set_lang_from_now`: all lines stay, nothing is heard again, and the words
+//!   may stop for 4.5 s. The question that made the person change the language
+//!   would get no answer.
+//!
+//! So it is `set_lang`, for now; to change that is one line in [`Real`], and one
+//! check goes. Not worse: no line of theirs or the person's is taken back; the
+//! person's aren't there twice; `log.lang` changes with `Lang(Theirs)` and not
+//! before; the words count as another language's (`foreign`) until new ones are
+//! there. `LangFailed` doesn't say why, but `log.lang_problem` does today: the
+//! engine that `run` hands over keeps the reason ([`Quick::why`]).
+//!
+//! **A transcriber that crashes.** Today theirs ends the interview and says why,
+//! the person's own only that side. The same then. Neither starts it again.
+//!
+//! ## What the App still does
+//!
+//! - The silence that goes ahead (`pace::Ahead`), without which the last words
+//!   come up to a second later, and the letters of one result that come one by
+//!   one, put together. Both around the engine: [`Quick`].
+//! - The right terms (`Terms::fix`), the cards, when a question is over
+//!   (`pace`, `coach`), the saved text.
+//! - The practice's voice (`voice`, helper/voice.swift). So openwhy-transcriber
+//!   is still built and shipped, with `Helper` and `transcriber` in `mod`.
+//! - Recording: `screen` and `mixer` have a stream of their own and know nothing
+//!   of an interview. Both at once is two apps' worth of capture to macOS, as it
+//!   is today.
+//! - Nobody can pause an interview or say by hand who speaks: neither does the
+//!   shared part.
+//!
+//! # Times
+//!
+//! All are seconds since the session began, for both sides, also after a change
+//! of language: `Log::base` stays 0. `Log::since` is that beginning, set
+//! together with `Phase::Listening` when the session has begun, not when the
+//! model was ready.
+//!
+//! # The end
+//!
+//! `run` returns when it is stopped, the file is over or something ends it.
+//! First the phase is `Stopping`; `stop()` gives the last words, which still
+//! count; what is lost among them is no reason to show. It takes 6 s at most,
+//! also with an engine that hangs, and leaves no engine and no device behind.
+//! An `Interview` that is dropped is one that is stopped.
+//!
+//! # For whoever builds it, in this order
+//!
+//! 1. [`Quick`]: `ear/tests.rs` is about it. All of it is on the way to the
+//!    answer, and `Session` asks only every 20 ms. Letters wait for more of the
+//!    same result (the same end) for 9 ms and not for the next look; ask the
+//!    engine on a thread of its own if need be. Hand on what an engine says of
+//!    itself, `load_timeout` and the like.
+//! 2. [`words`] and [`Real`]. Never call `Real` with a device in a test.
+//! 3. [`run`]: first with files, then `System`, the microphone, language,
+//!    practice.
+//! 4. `mod.rs`: `paid` calls `run` with an `Arc<dyn Engine>`; `start` and `batch`
+//!    pass `interview_audio::engine::apple()`; `with` and `saving` wrap their
+//!    path in `Script`. One of the scripts in its tests needs times in its line
+//!    ("How do you", 0 to 1), as words that last no time are none to `Session`.
+//!    The tests of `hand_over`, `Recent` and `Gate` go with what they test.
+//! 5. `scripts/build-app.sh` copies interview-transcriber from target/release
+//!    beside openwhy, and signs it before the whole. The shared part has the
+//!    same license and holder: LICENSE-MIT and LICENSE-APACHE cover both. There
+//!    is no NOTICE in either.
+//! 6. The measurements (`#[ignore]`), with `heavy.py --alone` or nothing else
+//!    running: no single question later than the slowest was and 0.05 s; the
+//!    middle at most 0.02 s for the words, 0.05 s for the call. The revision in
+//!    Cargo.toml only changes together with them.
+//!
+//! Somebody else has `i18n.rs`. It needs these in Chinese, or
+//! `why_nothing_is_heard_is_there_in_both_languages` fails: [`NO_SYSTEM`],
+//! 「OpenWhy 沒有權限聽這台 Mac 播放的聲音。請到「系統設定 > 隱私權與安全性 >
+//! 螢幕與系統錄音」開啟，再重新打開 OpenWhy。」 and [`NO_DEVICE`],
+//! 「找不到麥克風。請接上麥克風，或選另一支。」 [`NO_MIC`] is there.
+//!
+//! Sound is never written to a file.
 //!
 //! # Only by hand
 //!
 //! No test can do these; each needs a person at a Mac, and none has been done:
 //!
 //! - A real call: they and the person apart, with headphones and without.
-//! - Unplug the microphone, change it, take AirPods off, in the middle.
-//! - Refuse and then allow the screen and the microphone.
-//! - Stop it from macOS's menu.
-//! - Sleep and wake in the middle.
+//! - Unplug the microphone, change it, take AirPods off and put them back, in
+//!   the middle; also one that was chosen by name.
+//! - Refuse and then allow the screen and the microphone; the first interview
+//!   ever, where macOS asks. Whether it has to be opened again after that.
+//! - Stop it from macOS's menu. Lock the screen; sleep and wake.
+//! - Whether macOS gives sound or nothing while nothing plays, and that a
+//!   question is over just as soon in both.
 //! - A recording and an interview at the same time, and stop one of them.
+//! - A practice aloud, without headphones: its first question, too.
+//! - Change the language in the middle of a real question.
 //! - The first start on a Mac without the speech model.
 //! - The signed and notarized app: interview-transcriber is found and may run.
 //! - An hour with real sound from a call.
@@ -100,46 +168,100 @@
 // Until it is built, and wired in `mod`.
 #![allow(dead_code, unused_variables)]
 
-use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::Result;
-use interview_audio::Engine;
+use interview_audio::{Access, Device, Engine, Event, Hearing, Input, Level, Why};
 
-use super::Lang;
+use super::cards::Card;
+use super::{Lang, Log, Source, Wake, Who, practice};
 
-/// A transcriber for one language, with its sound and its words.
-pub(crate) struct Ear {
-    pub(super) id: usize,
-    pub(super) lang: Lang,
+/// Why they aren't heard, or the person isn't. Keys of `i18n`.
+pub(super) const NO_SYSTEM: &str = "OpenWhy may not listen to what this Mac plays. Allow it in System Settings > Privacy & Security > Screen & System Audio Recording, then open OpenWhy again.";
+/// The same as in `app::interview`.
+pub(super) const NO_MIC: &str = "OpenWhy may not use the microphone. Allow it in System Settings > Privacy & Security > Microphone.";
+pub(super) const NO_DEVICE: &str = "No microphone was found. Connect one, or choose another.";
+
+/// `why` for the person. Without a model: "no speech model for zh-TW", as
+/// openwhy-transcriber says it.
+pub(super) fn words(who: Who, why: &Why, lang: Lang) -> String {
+    todo!("C4c")
 }
 
-impl Ear {
-    /// `hear` gets each line, as openiv-transcriber writes it.
-    pub fn start(engine: &Arc<dyn Engine>, id: usize, lang: Lang, hear: impl FnMut(&str) + Send + 'static) -> Result<Ear> {
+/// An engine, as fast as the App needs it: see the header.
+pub(super) struct Quick {
+    inner: Arc<dyn Engine>,
+}
+
+impl Quick {
+    pub fn new(inner: Arc<dyn Engine>) -> Arc<Quick> {
+        Arc::new(Quick { inner })
+    }
+
+    /// Why this language couldn't be had, the last time.
+    pub fn why(&self, lang: Lang) -> Option<String> {
+        todo!("C4c")
+    }
+}
+
+impl Engine for Quick {
+    fn open(&self, lang: interview_audio::Lang) -> Result<Box<dyn Hearing>> {
+        todo!("C4c")
+    }
+}
+
+/// Where a session is had: the computer's, or a test's.
+pub(super) trait Desk: Send + Sync {
+    /// Only looks.
+    fn access(&self, device: Device) -> Access;
+    /// macOS asks the person.
+    fn ask(&self, device: Device);
+    fn begin(&self, input: Input, lang: interview_audio::Lang, engine: Arc<dyn Engine>) -> Result<Box<dyn Talk>>;
+}
+
+/// A session that has begun; `Session` says what each does.
+pub(super) trait Talk: Send {
+    /// The next event, if one comes that soon.
+    fn next(&self, wait: Duration) -> Option<Event>;
+    fn levels(&self) -> Vec<Level>;
+    fn now(&self) -> f64;
+    fn change(&self, lang: interview_audio::Lang);
+    fn stop(self: Box<Self>) -> Vec<Event>;
+}
+
+/// The shared part, as it is. With a device it really listens, and `ask` really
+/// asks: not in a test.
+pub(super) struct Real;
+
+impl Desk for Real {
+    fn access(&self, device: Device) -> Access {
         todo!("C4c")
     }
 
-    /// Why it stopped, if it did.
-    pub fn check(&mut self) -> Result<()> {
+    fn ask(&self, device: Device) {
         todo!("C4c")
     }
 
-    /// Never waits. An error once ten seconds of sound wait.
-    pub fn send(&self, sound: &[f32]) -> Result<()> {
+    fn begin(&self, input: Input, lang: interview_audio::Lang, engine: Arc<dyn Engine>) -> Result<Box<dyn Talk>> {
         todo!("C4c")
     }
+}
 
-    /// No more sound: wait for the last words.
-    pub fn finish(&mut self) -> Result<()> {
-        todo!("C4c")
-    }
+/// An interview's sound, from the model to the last words, into `log`. An error
+/// is why it ended, if the person didn't stop it. `mic` as in `Plan`; `ready`
+/// are the questions of a practice, by `practice::prepare`, and None otherwise.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run(desk: &dyn Desk, engine: Arc<dyn Engine>, source: Source, ready: Option<practice::Ready>, mic: Option<Option<String>>, cards: Option<Vec<Card>>, log: &Arc<Mutex<Log>>, stop: &Arc<AtomicBool>, wake: &Wake) -> Result<()> {
+    todo!("C4c")
 }
 
 #[cfg(test)]
 pub(super) use stand_in::Script;
 
 /// A program in the transcriber's place, for tests: gets the sound as
-/// openiv-transcriber does and writes the same lines, JSON.
+/// openwhy-transcriber does and writes the same lines, JSON.
 #[cfg(test)]
 mod stand_in {
     use std::io::{BufRead, BufReader, Write};
@@ -250,3 +372,6 @@ mod stand_in {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod run_tests;

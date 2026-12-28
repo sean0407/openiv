@@ -1,4 +1,5 @@
-//! What the header of `ear` promises. Everything without `#[ignore]` runs
+//! What the header of `ear` promises of the engine, and of what is shipped; the
+//! interview itself is in `run_tests`. Everything without `#[ignore]` runs
 //! without a device, a speech model or the network. The rest needs Apple's speech
 //! models and macOS's voices, on files made here: no microphone, nothing aloud.
 
@@ -13,8 +14,8 @@ use interview_audio::{Engine, Heard, Hearing, Span, Why};
 use super::super::cards::Card;
 use super::super::listen::RATE;
 use super::super::yours::stand::Stand;
-use super::super::{Consent, Interview, Lang, Line, Log, Phase, Plan, Source};
-use super::{Ear, Script};
+use super::super::{Consent, Interview, Lang, Phase, Plan, Source};
+use super::{Quick, Script};
 
 // ---- an engine that does as it is told
 
@@ -22,23 +23,25 @@ type Does = Box<dyn FnMut(&mut Model, &[f32]) -> Result<()> + Send>;
 
 /// One that a test holds the strings of.
 #[derive(Default)]
-struct Model {
+pub struct Model {
     /// All that it was given.
-    got: Vec<f32>,
+    pub got: Vec<f32>,
     /// What it says next, and once it is to finish.
-    says: Vec<Heard>,
-    last: Vec<Heard>,
-    opened: Vec<interview_audio::Lang>,
-    dropped: usize,
+    pub says: Vec<Heard>,
+    pub last: Vec<Heard>,
+    pub opened: Vec<interview_audio::Lang>,
+    pub dropped: usize,
     /// How long these take.
-    opens: Duration,
-    finishes: Duration,
-    refuses: Option<String>,
-    crashes: bool,
+    pub opens: Duration,
+    pub finishes: Duration,
+    pub refuses: Option<String>,
+    pub crashes: bool,
+    /// As an engine says it of itself.
+    pub patience: Option<Duration>,
 }
 
 #[derive(Clone, Default)]
-struct Made {
+pub struct Made {
     model: Arc<Mutex<Model>>,
     /// Asked whenever it gets sound.
     does: Arc<Mutex<Option<Does>>>,
@@ -47,20 +50,20 @@ struct Made {
 struct Own(Made);
 
 impl Made {
-    fn engine(&self) -> Arc<dyn Engine> {
+    pub fn engine(&self) -> Arc<dyn Engine> {
         Arc::new(self.clone())
     }
 
-    fn with(self, does: impl FnMut(&mut Model, &[f32]) -> Result<()> + Send + 'static) -> Made {
+    pub fn with(self, does: impl FnMut(&mut Model, &[f32]) -> Result<()> + Send + 'static) -> Made {
         *self.does.lock().unwrap() = Some(Box::new(does));
         self
     }
 
-    fn set(&self, f: impl FnOnce(&mut Model)) {
+    pub fn set(&self, f: impl FnOnce(&mut Model)) {
         f(&mut self.model.lock().unwrap());
     }
 
-    fn see<T>(&self, f: impl FnOnce(&Model) -> T) -> T {
+    pub fn see<T>(&self, f: impl FnOnce(&Model) -> T) -> T {
         f(&self.model.lock().unwrap())
     }
 }
@@ -74,6 +77,14 @@ impl Engine for Made {
             bail!("{why}");
         }
         Ok(Box::new(Own(self.clone())))
+    }
+
+    fn load_timeout(&self) -> Duration {
+        self.see(|m| m.patience).unwrap_or(Duration::from_secs(30))
+    }
+
+    fn words_stay(&self) -> bool {
+        self.see(|m| m.patience.is_some())
     }
 }
 
@@ -112,28 +123,52 @@ impl Drop for Own {
     }
 }
 
-/// The lines, and when each came.
-#[derive(Clone, Default)]
-struct Lines(Arc<Mutex<Vec<(Instant, serde_json::Value)>>>);
+/// Uses the engine as a session does: one thread hands over sound and asks for
+/// words, though a session asks less often.
+struct Ear {
+    hearing: Box<dyn Hearing>,
+    heard: Vec<(Instant, Heard)>,
+}
 
-impl Lines {
-    fn all(&self) -> Vec<serde_json::Value> {
-        self.0.lock().unwrap().iter().map(|l| l.1.clone()).collect()
+fn start(made: &Made, lang: Lang) -> Ear {
+    Ear { hearing: Quick::new(made.engine()).open(theirs(lang)).unwrap(), heard: vec![] }
+}
+
+pub fn theirs(lang: Lang) -> interview_audio::Lang {
+    if lang == Lang::Chinese { interview_audio::Lang::ZhTw } else { interview_audio::Lang::EnUs }
+}
+
+impl Ear {
+    fn send(&mut self, sound: &[f32]) {
+        self.hearing.push(sound).unwrap();
     }
 
-    fn kinds(&self) -> Vec<String> {
-        self.all().iter().map(|l| l["type"].as_str().unwrap().to_string()).collect()
+    fn all(&mut self) -> Vec<Heard> {
+        self.look();
+        self.heard.iter().map(|h| h.1.clone()).collect()
+    }
+
+    fn look(&mut self) {
+        let new = self.hearing.poll();
+        self.heard.extend(new.into_iter().map(|h| (Instant::now(), h)));
+    }
+
+    fn finish(mut self) -> Vec<Heard> {
+        let mut all = self.all();
+        all.extend(self.hearing.finish());
+        all
     }
 }
 
-fn start(made: &Made, lang: Lang) -> (Ear, Lines) {
-    let lines = Lines::default();
-    let to = lines.0.clone();
-    let ear = Ear::start(&made.engine(), 0, lang, move |l| to.lock().unwrap().push((Instant::now(), serde_json::from_str(l).expect("a line is JSON")))).unwrap();
-    (ear, lines)
+/// The time of words, and the words.
+fn said(h: &Heard) -> (&str, f64, f64) {
+    match h {
+        Heard::Partial(t, s) | Heard::Final(t, s) => (t, s.start, s.end),
+        h => panic!("no words: {h:?}"),
+    }
 }
 
-fn until(what: &str, mut is: impl FnMut() -> bool) {
+pub fn until(what: &str, mut is: impl FnMut() -> bool) {
     let t = Instant::now();
     while !is() {
         assert!(t.elapsed() < Duration::from_secs(20), "never: {what}");
@@ -141,12 +176,12 @@ fn until(what: &str, mut is: impl FnMut() -> bool) {
     }
 }
 
-fn span(start: f64, end: f64) -> Span {
+pub fn span(start: f64, end: f64) -> Span {
     Span { start, end }
 }
 
 /// Pieces of 20 ms: how loud, for how many ms. No two samples in a row alike.
-fn sound(parts: &[(f32, u32)]) -> Vec<Vec<f32>> {
+pub fn sound(parts: &[(f32, u32)]) -> Vec<Vec<f32>> {
     let mut n = 0;
     let mut one = |loud: f32| {
         n += 1;
@@ -155,37 +190,56 @@ fn sound(parts: &[(f32, u32)]) -> Vec<Vec<f32>> {
     parts.iter().flat_map(|(loud, ms)| (0..ms / 20).map(|_| *loud)).map(|loud| (0..960).map(|_| one(loud)).collect()).collect()
 }
 
-fn secs(samples: usize) -> f64 {
+pub fn secs(samples: usize) -> f64 {
     samples as f64 / RATE
 }
 
-// ---- the same lines as before
+// ---- it is still that engine
 
 #[test]
-fn the_log_understands_what_it_writes() {
-    let made = Made::default();
-    made.set(|m| m.says = vec![Heard::Downloading, Heard::Ready, Heard::Partial("你怎麼處理".into(), span(0.0, 1.0)), Heard::Final("你怎麼處理幻覺？".into(), span(0.5, 2.0))]);
-    let (_ear, lines) = start(&made, Lang::Chinese);
-    until("four lines", || lines.all().len() == 4);
-    let mut log = Log::default();
-    let mut phases = vec![];
-    for l in lines.all() {
-        log.take(&l.to_string(), None);
-        phases.push((log.phase.clone(), log.partial.clone()));
-    }
-    let on = |s: &str| (Phase::Listening, s.to_string());
-    assert_eq!(phases, [(Phase::Downloading, String::new()), on(""), on("你怎麼處理"), on("")]);
-    assert_eq!(log.lines, [Line { text: "你怎麼處理幻覺？".into(), start: 0.5, end: 2.0, ..Line::default() }]);
-}
-
-#[test]
-fn it_opens_the_language_that_was_asked_for() {
+fn it_opens_the_language_that_was_asked_for_and_lets_go_of_it() {
     for (lang, is) in [(Lang::Chinese, interview_audio::Lang::ZhTw), (Lang::English, interview_audio::Lang::EnUs)] {
         let made = Made::default();
-        let (ear, _) = start(&made, lang);
-        until("opened", || made.see(|m| m.opened == [is]));
-        assert_eq!((ear.id, ear.lang), (0, lang));
+        let mut ear = start(&made, lang);
+        assert!(made.see(|m| m.opened == [is]));
+        made.set(|m| m.says = vec![Heard::Downloading, Heard::Ready]);
+        until("both", || ear.all() == [Heard::Downloading, Heard::Ready]);
+        drop(ear);
+        until("it is let go", || made.see(|m| m.dropped == 1));
     }
+}
+
+/// `Session` asks the engine it is given, not the one inside.
+#[test]
+fn what_an_engine_says_of_itself_is_handed_on() {
+    for patience in [None, Some(Duration::from_millis(1234))] {
+        let made = Made::default();
+        made.set(|m| m.patience = patience);
+        let (inner, quick) = (made.engine(), Quick::new(made.engine()));
+        assert_eq!((quick.load_timeout(), quick.catch_up_timeout(), quick.load_buffer(), quick.words_stay()), (inner.load_timeout(), inner.catch_up_timeout(), inner.load_buffer(), inner.words_stay()));
+        assert_eq!(quick.words_stay(), patience.is_some());
+    }
+}
+
+/// `LangFailed` comes without it.
+#[test]
+fn it_keeps_why_a_language_failed() {
+    let made = Made::default();
+    let quick = Quick::new(made.engine());
+    assert_eq!(quick.why(Lang::English), None);
+    let mut h = quick.open(theirs(Lang::English)).unwrap();
+    made.set(|m| m.says = vec![Heard::Failed(Why::Failed("offline".into()))]);
+    until("it fails", || h.poll().iter().any(|h| matches!(h, Heard::Failed(_))));
+    assert_eq!((quick.why(Lang::English).as_deref(), quick.why(Lang::Chinese)), (Some("offline"), None));
+    // Or it doesn't open at all; the last time counts.
+    made.set(|m| m.refuses = Some("interview-transcriber is missing".into()));
+    assert!(quick.open(theirs(Lang::English)).is_err());
+    assert_eq!(quick.why(Lang::English).as_deref(), Some("interview-transcriber is missing"));
+    made.set(|m| m.refuses = None);
+    let mut h = quick.open(theirs(Lang::Chinese)).unwrap();
+    made.set(|m| m.says = vec![Heard::Failed(Why::NoModel)]);
+    until("it fails", || h.poll().iter().any(|h| matches!(h, Heard::Failed(_))));
+    assert_eq!(quick.why(Lang::Chinese).as_deref(), Some("no speech model for zh-TW"));
 }
 
 // ---- as fast as before
@@ -196,50 +250,63 @@ fn it_opens_the_language_that_was_asked_for() {
 fn silence_goes_ahead_and_the_times_are_those_of_the_sound() {
     // Talk to 1.0, quiet to 1.5, talk to 2.5.
     let made = Made::default();
-    let (ear, lines) = start(&made, Lang::Chinese);
+    let mut ear = start(&made, Lang::Chinese);
     let mut given = 0;
     for p in sound(&[(0.2, 1000), (0.0, 280)]) {
         given += p.len();
-        ear.send(&p).unwrap();
+        ear.send(&p);
     }
     until("it has all of it", || made.see(|m| m.got.len()) >= given);
     assert_eq!(made.see(|m| m.got.len()), given, "not before they are quiet");
     for p in sound(&[(0.0, 220)]) {
         given += p.len();
-        ear.send(&p).unwrap();
+        ear.send(&p);
     }
     until("a second of silence", || secs(made.see(|m| m.got.len())) > secs(given) + 0.7);
     for p in sound(&[(0.3, 1000)]) {
-        ear.send(&p).unwrap();
+        ear.send(&p);
     }
     until("the second talk", || made.see(|m| m.got.iter().filter(|s| s.abs() > 0.25).count()) >= 48000);
     let begins = secs(made.see(|m| m.got.iter().position(|s| s.abs() > 0.25)).unwrap());
     assert!(begins > 2.0, "{begins}");
     made.set(|m| m.says = vec![Heard::Final("第二句".into(), span(begins, begins + 1.0))]);
-    until("its words", || !lines.all().is_empty());
-    let l = &lines.all()[0];
-    let (a, b) = (l["start"].as_f64().unwrap(), l["end"].as_f64().unwrap());
+    until("its words", || !ear.all().is_empty());
+    let all = ear.all();
+    let (_, a, b) = said(&all[0]);
     assert!((a - 1.5).abs() < 0.05 && (b - 2.5).abs() < 0.05, "{a} to {b}");
 }
 
-/// Two ears, as when the language changes: each has its own silence ahead, and
-/// its times count from its first sample.
+/// The two sides, or two languages: each has its own silence ahead, and its times
+/// count from its first sample.
 #[test]
-fn each_ear_has_a_time_of_its_own() {
+fn each_has_a_time_of_its_own() {
     let (one, other) = (Made::default(), Made::default());
-    let (a, _) = start(&one, Lang::Chinese);
+    let (mut a, mut b) = (start(&one, Lang::Chinese), start(&other, Lang::English));
     for p in sound(&[(0.2, 1000), (0.0, 400)]) {
-        a.send(&p).unwrap();
+        a.send(&p);
     }
-    let (b, lines) = start(&other, Lang::English);
     for p in sound(&[(0.2, 1000)]) {
-        b.send(&p).unwrap();
+        b.send(&p);
     }
     until("both have it", || secs(one.see(|m| m.got.len())) > 1.9 && secs(other.see(|m| m.got.len())) > 0.99);
     assert_eq!(other.see(|m| m.got.len()), 48000);
     other.set(|m| m.says = vec![Heard::Partial("So".into(), span(0.25, 1.0))]);
-    until("its words", || !lines.all().is_empty());
-    assert_eq!((lines.all()[0]["start"].as_f64(), lines.all()[0]["end"].as_f64()), (Some(0.25), Some(1.0)));
+    until("its words", || !b.all().is_empty());
+    assert_eq!(b.all(), [Heard::Partial("So".into(), span(0.25, 1.0))]);
+}
+
+/// A session hands over up to 10 seconds at once when the language changes.
+#[test]
+fn a_big_piece_is_as_good_as_many_small_ones() {
+    let parts = sound(&[(0.2, 1000), (0.0, 600), (0.3, 1000), (0.0, 1000)]);
+    let [many, one] = [parts.clone(), vec![parts.concat()]].map(|pieces| {
+        let made = Made::default();
+        let mut ear = start(&made, Lang::Chinese);
+        pieces.iter().for_each(|p| ear.send(p));
+        ear.finish();
+        made.see(|m| m.got.clone())
+    });
+    assert!(many.len() > 48000 * 4 && many == one, "{} and {}", many.len(), one.len());
 }
 
 /// What is heard is there at once, but for the wait for the rest of it (below),
@@ -248,17 +315,16 @@ fn each_ear_has_a_time_of_its_own() {
 fn words_dont_wait() {
     for sounds in [false, true] {
         let made = Made::default();
-        let (ear, lines) = start(&made, Lang::Chinese);
-        until("opened", || made.see(|m| m.opened.len() == 1));
+        let mut ear = start(&made, Lang::Chinese);
         let mut took = vec![];
         for i in 0..40 {
             if sounds {
-                ear.send(&[0.1; 960]).unwrap();
+                ear.send(&[0.1; 960]);
             }
             let t = Instant::now();
             made.set(|m| m.says = vec![Heard::Partial(format!("{i}"), span(0.0, 0.1))]);
-            until("a line", || lines.all().len() > i);
-            took.push(lines.0.lock().unwrap()[i].0.saturating_duration_since(t));
+            until("a line", || ear.all().len() > i);
+            took.push(ear.heard[i].0.saturating_duration_since(t));
             std::thread::sleep(Duration::from_millis(7));
         }
         took.sort();
@@ -273,178 +339,67 @@ fn words_dont_wait() {
 #[test]
 fn letters_of_one_result_come_together() {
     let made = Made::default();
-    let (_ear, lines) = start(&made, Lang::Chinese);
-    until("opened", || made.see(|m| m.opened.len() == 1));
-    let said = ["你", "你對", "你對我"];
+    let mut ear = start(&made, Lang::Chinese);
+    let letters = ["你", "你對", "你對我"];
     for (n, end) in [1.0, 2.0].into_iter().enumerate() {
-        for t in said {
+        for t in letters {
             made.set(|m| m.says.push(Heard::Partial(t.into(), span(0.0, end))));
-            std::thread::sleep(Duration::from_millis(5));
+            let until = Instant::now() + Duration::from_millis(5);
+            while Instant::now() < until {
+                ear.look();
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
-        until("a line", || lines.all().len() > n);
+        until("a line", || ear.all().len() > n);
     }
     std::thread::sleep(Duration::from_millis(40));
-    let all: Vec<_> = lines.all().iter().map(|l| (l["text"].as_str().unwrap().to_string(), l["end"].as_f64().unwrap())).collect();
-    assert_eq!(all, [("你對我".to_string(), 1.0), ("你對我".to_string(), 2.0)]);
+    assert_eq!(ear.all(), [1.0, 2.0].map(|end| Heard::Partial("你對我".into(), span(0.0, end))));
 }
 
-// ---- nobody waits for it
-
-/// The thread that hands over the sound also stops the capture.
+/// Words that wait for more letters come before what ends them, and none is lost.
 #[test]
-fn neither_starting_nor_sending_ever_waits() {
-    let made = Made::default().with(|_, _| {
-        std::thread::sleep(Duration::from_secs(1));
-        Ok(())
-    });
-    made.set(|m| m.opens = Duration::from_millis(1500));
-    let t = Instant::now();
-    let (ear, _) = start(&made, Lang::Chinese);
-    let mut longest = t.elapsed();
-    // Ten seconds of sound wait, no more; and then it says so.
-    let mut full = None;
-    for i in 0..2000 {
-        let t = Instant::now();
-        let r = ear.send(&[0.1; 960]);
-        longest = longest.max(t.elapsed());
-        assert!(longest < Duration::from_millis(200), "it waited for {longest:?}");
-        if let Err(e) = r {
-            full = Some((i, e.to_string()));
-            break;
+fn waiting_letters_come_before_what_follows() {
+    let words = Heard::Partial("最後".into(), span(0.0, 1.0));
+    for next in [Heard::Final("最後一句".into(), span(0.0, 1.5)), Heard::Failed(Why::Failed("gone".into()))] {
+        for at_the_end in [false, true] {
+            let made = Made::default();
+            let mut ear = start(&made, Lang::Chinese);
+            for p in sound(&[(0.2, 2000)]) {
+                ear.send(&p);
+            }
+            let both = vec![words.clone(), next.clone()];
+            if at_the_end {
+                made.set(|m| m.last = both.clone());
+                assert_eq!(ear.finish(), both);
+            } else {
+                made.set(|m| m.says = both.clone());
+                until("both", || ear.all().len() >= 2);
+                assert_eq!(ear.all(), both);
+            }
+            assert_eq!(made.see(|m| m.got.len()), 96000, "all of the sound comes before the end");
         }
     }
-    let (many, why) = full.expect("40 seconds waited for it and nobody was told");
-    assert!((450..=600).contains(&many) && why == "the transcriber doesn't keep up", "{many}: {why}");
-    let t = Instant::now();
-    drop(ear);
-    assert!(t.elapsed() < Duration::from_millis(500), "dropping took {:?}", t.elapsed());
 }
 
-/// All sound from before it was ready is heard, in its order.
+/// What it understood until then comes first, and then why.
 #[test]
-fn sound_that_comes_while_it_opens_is_kept() {
-    let made = Made::default();
-    made.set(|m| m.opens = Duration::from_millis(400));
-    let (mut ear, _) = start(&made, Lang::Chinese);
-    let all = sound(&[(0.2, 5000)]);
-    for p in &all {
-        ear.send(p).unwrap();
-    }
-    ear.finish().unwrap();
-    assert!(made.see(|m| m.got == all.concat()));
-}
-
-// ---- when it goes wrong
-
-/// The first reason counts, what was understood before still comes, and `check`
-/// knows it too.
-#[test]
-fn a_failure_is_told_once_and_after_the_words() {
-    let cases: [(Why, &str); 2] = [(Why::Failed("gone".into()), "gone"), (Why::NoModel, "no speech model for zh-TW")];
-    for (why, text) in cases {
-        let made = Made::default();
-        let (mut ear, lines) = start(&made, Lang::Chinese);
-        assert!(ear.check().is_ok());
-        made.set(|m| m.says = vec![Heard::Ready, Heard::Final("好".into(), span(0.0, 0.5)), Heard::Failed(why.clone()), Heard::Failed(Why::Failed("later".into()))]);
-        until("it says so", || lines.all().len() >= 3);
-        until("check knows", || ear.check().is_err());
-        assert_eq!(ear.check().unwrap_err().to_string(), text);
-        std::thread::sleep(Duration::from_millis(50));
-        assert_eq!(lines.kinds(), ["ready", "final", "error"]);
-        assert_eq!(lines.all()[2]["text"], text);
-        assert!(ear.finish().is_err());
-    }
-}
-
-#[test]
-fn an_engine_that_doesnt_open_or_takes_no_sound_is_told() {
-    let made = Made::default();
-    made.set(|m| m.refuses = Some("interview-transcriber is missing".into()));
-    let (mut ear, lines) = start(&made, Lang::Chinese);
-    until("it doesn't open", || ear.check().is_err());
-    assert_eq!((ear.check().unwrap_err().to_string().as_str(), lines.kinds()), ("interview-transcriber is missing", vec!["error".to_string()]));
-
-    // It breaks on the way, with words that nobody has asked for yet.
+fn one_that_takes_no_sound_says_so() {
     let made = Made::default().with(|m, _| {
         m.says.push(Heard::Final("最後一句".into(), span(0.0, 0.01)));
         bail!("the transcriber stopped")
     });
-    let (mut ear, lines) = start(&made, Lang::Chinese);
-    ear.send(&[0.1; 960]).unwrap();
-    until("it takes no more", || ear.check().is_err());
-    assert_eq!(lines.kinds(), ["final", "error"]);
-}
-
-#[test]
-fn a_crash_ends_the_ear_and_not_the_app() {
-    let made = Made::default();
-    let (mut ear, lines) = start(&made, Lang::Chinese);
-    made.set(|m| m.crashes = true);
-    until("it is noticed", || ear.check().is_err());
-    assert_eq!(lines.kinds(), ["error"]);
-    assert!(ear.finish().is_err());
-}
-
-// ---- the end
-
-#[test]
-fn the_last_words_are_there_when_finish_returns() {
-    let made = Made::default();
-    made.set(|m| (m.finishes, m.last) = (Duration::from_millis(600), vec![Heard::Final("最後一句".into(), span(0.0, 1.0))]));
-    let (mut ear, lines) = start(&made, Lang::Chinese);
-    for p in sound(&[(0.2, 1000)]) {
-        ear.send(&p).unwrap();
-    }
-    ear.finish().unwrap();
-    assert_eq!(lines.all().last().unwrap()["text"], "最後一句");
-    assert_eq!(made.see(|m| m.got.len()), 48000, "all of the sound comes before the end");
-    drop(ear);
-    until("it is let go", || made.see(|m| m.dropped == 1));
-}
-
-/// They stopped the interview, and the last words took too long: `finish` says
-/// so, and whoever called it decides. An "error" line would be shown to them.
-#[test]
-fn what_fails_at_the_end_is_no_line() {
-    let made = Made::default();
-    made.set(|m| m.last = vec![Heard::Final("最後一句".into(), span(0.0, 1.0)), Heard::Failed(Why::Failed("too late".into()))]);
-    let (mut ear, lines) = start(&made, Lang::Chinese);
-    ear.send(&[0.1; 960]).unwrap();
-    assert_eq!(ear.finish().unwrap_err().to_string(), "too late");
-    drop(ear);
-    assert_eq!(lines.kinds(), ["final"]);
-}
-
-#[test]
-fn one_that_doesnt_end_is_left_behind() {
-    let made = Made::default();
-    made.set(|m| (m.finishes, m.last) = (Duration::from_secs(8), vec![Heard::Final("太晚".into(), span(0.0, 1.0))]));
-    let (mut ear, lines) = start(&made, Lang::Chinese);
-    let t = Instant::now();
-    assert_eq!(ear.finish().unwrap_err().to_string(), "the transcriber didn't finish in time");
-    drop(ear);
-    let took = t.elapsed();
-    assert!((Duration::from_millis(3900)..Duration::from_millis(5000)).contains(&took), "{took:?}");
-    std::thread::sleep(Duration::from_millis(4500));
-    assert!(lines.all().is_empty(), "nobody wants to hear from it any more");
-}
-
-/// As when they change back before the other language is ready.
-#[test]
-fn after_it_is_dropped_nothing_comes_and_nothing_stays() {
-    let made = Made::default().with(|m, _| {
-        m.says.push(Heard::Partial("還在說".into(), span(0.0, 0.01)));
-        Ok(())
+    let quick = Quick::new(made.engine());
+    let mut h = quick.open(theirs(Lang::Chinese)).unwrap();
+    let mut why = h.push(&[0.1; 960]).err().map(|e| e.to_string());
+    let mut all = vec![];
+    until("its words and why", || {
+        all.extend(h.poll());
+        if let Some(Heard::Failed(Why::Failed(w))) = all.iter().find(|h| matches!(h, Heard::Failed(_))) {
+            why.get_or_insert(w.clone());
+        }
+        why.is_some() && !all.is_empty()
     });
-    let (ear, lines) = start(&made, Lang::Chinese);
-    for _ in 0..50 {
-        ear.send(&[0.1; 960]).unwrap();
-    }
-    drop(ear);
-    let many = lines.all().len();
-    until("it is let go", || made.see(|m| m.dropped == 1));
-    std::thread::sleep(Duration::from_millis(50));
-    assert_eq!(lines.all().len(), many);
+    assert_eq!((said(&all[0]).0, why.as_deref()), ("最後一句", Some("the transcriber stopped")));
 }
 
 // ---- long
@@ -462,9 +417,9 @@ fn memory() -> (f64, f64) {
 /// order and with its time, though two seconds of silence went ahead in each.
 #[test]
 fn an_hour_is_all_there() {
-    let said = Arc::new(AtomicUsize::new(0));
+    let written = Arc::new(AtomicUsize::new(0));
     let (mut talking, mut from, mut at) = (0usize, 0usize, 0usize);
-    let n = said.clone();
+    let n = written.clone();
     // It writes a sentence once half a second of silence follows some talk.
     let made = Made::default().with(move |m, s| {
         m.got.clear();
@@ -482,27 +437,24 @@ fn an_hour_is_all_there() {
         }
         Ok(())
     });
-    let (mut ear, lines) = start(&made, Lang::Chinese);
+    let mut ear = start(&made, Lang::Chinese);
     let ten = sound(&[(0.2, 2000), (0.0, 600), (0.0, 1400), (0.0, 6000)]);
     let mut early = 0.0;
     for i in 0..360 {
         for p in &ten {
-            while let Err(e) = ear.send(p) {
-                assert_eq!(e.to_string(), "the transcriber doesn't keep up");
-                std::thread::sleep(Duration::from_millis(1));
-            }
+            ear.send(p);
+            ear.look();
         }
         if i == 60 {
-            until("ten minutes", || lines.all().len() >= 60);
+            until("ten minutes", || ear.all().len() >= 60);
             early = memory().0;
         }
     }
-    ear.finish().unwrap();
-    let all = lines.all();
+    let all = ear.finish();
     assert_eq!(all.len(), 360);
     for (i, l) in all.iter().enumerate() {
-        let (a, b) = (l["start"].as_f64().unwrap(), l["end"].as_f64().unwrap());
-        assert_eq!(l["text"], format!("第{i}句"));
+        let (text, a, b) = said(l);
+        assert_eq!(text, format!("第{i}句"));
         assert!((a - i as f64 * 10.0).abs() < 0.05 && (b - i as f64 * 10.0 - 2.0).abs() < 0.05, "{i}: {a} to {b}");
     }
     let late = memory().0;
@@ -510,8 +462,6 @@ fn an_hour_is_all_there() {
 }
 
 // ---- what is built and shipped
-
-const SOURCE: &str = include_str!("../ear.rs");
 
 #[test]
 fn one_revision_and_no_folder() {
@@ -534,30 +484,57 @@ fn the_app_takes_the_new_program_along_signed_and_the_licenses() {
     assert!(copies, "it isn't copied");
     assert!(signs.is_some() && signs < whole, "each signature seals what it contains");
     // The practice's voice is still in this one.
-    assert!(script.contains("release/openiv-transcriber\""));
+    assert!(script.contains("release/openwhy-transcriber\""));
     assert!(script.contains("cp LICENSE-MIT LICENSE-APACHE"));
 }
 
-/// The sound is never written down: neither the ear nor the capture has
-/// anything to do with files.
+/// The files here as they are built, without tests and comments. One that is gone
+/// has nothing in it.
+fn code(name: &str) -> String {
+    let at = Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join(name);
+    let all = std::fs::read_to_string(at).unwrap_or_default();
+    let code = all.split("#[cfg(test)]\nmod tests").next().unwrap();
+    let code = if name == "interview/ear.rs" { code.split("#[cfg(test)]").next().unwrap() } else { code };
+    code.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n")
+}
+
+/// The sound is never written down: what has it has nothing to do with files.
 #[test]
 fn no_sound_goes_to_a_file() {
-    let ear = SOURCE.split("#[cfg(test)]").next().unwrap();
-    for (name, code) in [("ear.rs", ear), ("listen.rs", include_str!("../listen.rs"))] {
-        for no in ["fs::", "File", "temp_dir", "OpenOptions"] {
-            let found = code.lines().find(|l| !l.trim_start().starts_with("//") && l.contains(no));
+    assert!(code("interview/ear.rs").contains("fn run("));
+    for name in ["interview/ear.rs", "interview/listen.rs", "interview/own.rs", "interview/pace.rs"] {
+        for no in ["fs::", "File::", "temp_dir", "OpenOptions", ".wav"] {
+            let code = code(name);
+            let found = code.lines().find(|l| l.contains(no));
             assert!(found.is_none(), "{name}: {found:?}");
         }
     }
 }
 
-/// The App has only this way to words: the old one is gone.
+/// The App has only this way to words: the old one is gone, and nobody listens
+/// to the Mac beside it.
 #[test]
 fn an_interview_listens_with_it() {
-    let code = include_str!("../mod.rs").split("#[cfg(test)]\nmod tests {").next().unwrap();
+    let code_of = code;
+    let code = code_of("interview/mod.rs");
     assert!(code.contains("engine::apple()"), "nobody asks for Apple's");
-    for old in ["struct Ear", "fn write(mut input: ChildStdin"] {
+    assert!(code.contains("ear::run(") && code.contains("ear::Real"), "it isn't used");
+    for old in ["struct Ear", "fn write(mut input: ChildStdin", "fn feed(", "fn change_language(", "SystemSound"] {
         assert!(!code.contains(old), "still there: {old}");
+    }
+    assert!(!code_of("interview/listen.rs").contains("SCStream::") && !code_of("interview/own.rs").contains("struct Gate"));
+}
+
+/// A recording has a stream of its own: neither knows of the other.
+#[test]
+fn a_recording_has_nothing_to_do_with_it() {
+    for name in ["screen.rs", "mixer.rs", "record.rs"] {
+        let code = code(name);
+        assert!(!code.is_empty() && !code.contains("interview_audio") && !code.contains("interview::"), "{name}");
+    }
+    let ear = code("interview/ear.rs");
+    for no in ["crate::screen", "crate::mixer", "crate::record"] {
+        assert!(!ear.contains(no), "{no}");
     }
 }
 
@@ -579,12 +556,12 @@ const ASKED: [(Lang, &str); 12] = [
     (Lang::English, "How would you explain a delay to your manager?"),
 ];
 
-struct Folder(PathBuf);
+pub struct Folder(pub PathBuf);
 
 impl Folder {
-    fn new() -> Folder {
+    pub fn new() -> Folder {
         static N: AtomicUsize = AtomicUsize::new(0);
-        let at = std::env::temp_dir().join(format!("openiv-ear-{}-{}", std::process::id(), N.fetch_add(1, SeqCst)));
+        let at = std::env::temp_dir().join(format!("openwhy-ear-{}-{}", std::process::id(), N.fetch_add(1, SeqCst)));
         std::fs::create_dir_all(&at).unwrap();
         Folder(at)
     }
@@ -624,7 +601,7 @@ fn apple() -> Arc<dyn Engine> {
 
 /// As the App starts one: `paid` with what `start` gives it. Once that is an
 /// engine, this only compiles with `apple()`; the measurements stay as they are.
-fn as_the_app(setup: super::super::coach::Setup, source: Source, plan: Plan) -> Interview {
+pub fn as_the_app(setup: super::super::coach::Setup, source: Source, plan: Plan) -> Interview {
     let agreed = Consent { told: true, transcript: true, suggestions: true, cloud: true, ..Consent::default() }.agreed().unwrap();
     Interview::paid(super::super::transcriber(), setup, agreed, source, plan, Arc::new(|| {}), PathBuf::new(), None)
 }
@@ -634,7 +611,7 @@ fn plan(lang: Lang) -> Plan {
 }
 
 /// Seconds from the end of a question to its last words and to the call for an
-/// answer, measured on 28 December 2026 with openiv-transcriber on an Apple
+/// answer, measured on 28 December 2026 with openwhy-transcriber on an Apple
 /// M-series Mac: the middle and the slowest of the twelve.
 /// Of three rounds; their middles were 0.313 to 0.318 and 0.342 to 0.346.
 const BEFORE: [(f64, f64); 2] = [(0.318, 0.333), (0.345, 0.390)];
@@ -691,24 +668,22 @@ fn from_the_end_of_a_question_to_the_call() {
     assert!(slower.is_empty(), "slower than before: {slower:#?}");
 }
 
-/// Everything that an ear with `engine` writes down of `sound`, as fast as it
-/// takes it.
-fn writes(engine: &Arc<dyn Engine>, lang: Lang, sound: &[f32]) -> Vec<serde_json::Value> {
-    let lines = Lines::default();
-    let to = lines.0.clone();
-    let mut ear = Ear::start(engine, 0, lang, move |l| to.lock().unwrap().push((Instant::now(), serde_json::from_str(l).unwrap()))).unwrap();
-    until("ready", || lines.kinds().contains(&"ready".into()));
+/// Everything that `engine` writes down of `sound`, as fast as it takes it: the
+/// words, and when.
+fn writes(engine: &Arc<dyn Engine>, lang: Lang, sound: &[f32]) -> Vec<(String, f64, f64)> {
+    let mut ear = Ear { hearing: Quick::new(engine.clone()).open(theirs(lang)).unwrap(), heard: vec![] };
+    until("ready", || ear.all().contains(&Heard::Ready));
     for p in sound.chunks(960) {
-        while let Err(e) = ear.send(p) {
-            assert_eq!(e.to_string(), "the transcriber doesn't keep up");
+        while ear.hearing.push(p).is_err() {
             std::thread::sleep(Duration::from_millis(5));
         }
+        ear.look();
     }
-    ear.finish().unwrap();
-    lines.all().into_iter().filter(|l| l["type"] == "final").collect()
+    let terms = super::super::Terms::default();
+    ear.finish().iter().filter(|h| matches!(h, Heard::Final(..))).map(|h| said(h)).map(|(t, a, b)| (terms.fix(t).trim().to_string(), a, b)).filter(|l| !l.0.is_empty()).collect()
 }
 
-/// openiv-transcriber still writes down what it always did, until the voice has
+/// openwhy-transcriber still writes down what it always did, until the voice has
 /// a program of its own.
 #[test]
 #[ignore = "needs Apple's speech models and macOS's voices"]
@@ -720,7 +695,7 @@ fn the_same_words_at_the_same_times_as_before() {
         // Twice, with a pause that gets silence ahead.
         let one = samples(&folder.says(i));
         let sound = [&one[..], &[0.0; 72000], &one, &[0.0; 96000]].concat();
-        let [a, b] = [&old, &new].map(|e| writes(e, *lang, &sound).into_iter().map(|l| (super::super::Terms::default().fix(l["text"].as_str().unwrap()).trim().to_string(), l["start"].as_f64().unwrap(), l["end"].as_f64().unwrap())).filter(|l| !l.0.is_empty()).collect::<Vec<_>>());
+        let [a, b] = [&old, &new].map(|e| writes(e, *lang, &sound));
         println!("{b:?}");
         assert!(!a.is_empty(), "{text}");
         assert_eq!(a.iter().map(|l| &l.0).collect::<Vec<_>>(), b.iter().map(|l| &l.0).collect::<Vec<_>>(), "{text}");
@@ -738,34 +713,31 @@ fn the_last_words_as_soon_as_before() {
     let engines: [Arc<dyn Engine>; 2] = [Arc::new(Script(super::super::transcriber().unwrap())), apple()];
     let mut later = vec![];
     for (i, (lang, text)) in ASKED.iter().enumerate() {
-        let lines = [Lines::default(), Lines::default()];
-        let ears: Vec<Ear> = (0..2)
-            .map(|n| {
-                let to = lines[n].0.clone();
-                Ear::start(&engines[n], n, *lang, move |l| to.lock().unwrap().push((Instant::now(), serde_json::from_str(l).unwrap()))).unwrap()
-            })
-            .collect();
-        until("both are ready", || lines.iter().all(|l| l.kinds().contains(&"ready".into())));
+        let mut ears = engines.each_ref().map(|e| Ear { hearing: Quick::new(e.clone()).open(theirs(*lang)).unwrap(), heard: vec![] });
+        until("both are ready", || ears.iter_mut().all(|e| e.all().contains(&Heard::Ready)));
         let sound = [samples(&folder.says(i)), vec![0.0; 48000 * 3]].concat();
         let began = Instant::now();
         for (n, p) in sound.chunks(960).enumerate() {
-            std::thread::sleep((began + Duration::from_millis(20) * n as u32).saturating_duration_since(Instant::now()));
+            let next = began + Duration::from_millis(20) * n as u32;
+            while Instant::now() < next {
+                ears.iter_mut().for_each(Ear::look);
+                std::thread::sleep(Duration::from_millis(1));
+            }
             // Neither is always the first.
             for e in 0..2 {
-                ears[(e + n) % 2].send(p).unwrap();
+                ears[(e + n) % 2].send(p);
             }
         }
         // When all letters were there for the first time, and then stayed.
-        let [old, new] = lines.map(|l| {
+        let [old, new] = ears.map(|ear| {
             let (mut done, mut had, mut at) = (String::new(), String::new(), None);
-            for (t, l) in l.0.lock().unwrap().iter() {
-                let text = l["text"].as_str().unwrap();
-                let all: String = match l["type"].as_str() {
-                    Some("final") => {
+            for (t, h) in &ear.heard {
+                let all: String = match h {
+                    Heard::Final(text, _) => {
                         done += text;
                         done.clone()
                     }
-                    Some("partial") => format!("{done}{text}"),
+                    Heard::Partial(text, _) => format!("{done}{text}"),
                     _ => continue,
                 };
                 let all: String = all.chars().filter(|c| c.is_alphanumeric()).collect();
@@ -784,14 +756,14 @@ fn the_last_words_as_soon_as_before() {
     assert!(middle < 0.03 && later[10] < 0.15, "it is slower than before");
 }
 
-/// Minutes from OPENIV_TALK_MINUTES, or an hour: a question every few seconds at
+/// Minutes from OPENWHY_TALK_MINUTES, or an hour: a question every few seconds at
 /// the speed of talk, through a whole interview with a stand-in for Claude.
 /// Nothing ends, no question is missing, and after ten minutes (a sixth of it,
 /// if shorter) it takes at most a fifth more memory.
 #[test]
-#[ignore = "takes an hour, or OPENIV_TALK_MINUTES; needs Apple's speech model and macOS's voice"]
+#[ignore = "takes an hour, or OPENWHY_TALK_MINUTES; needs Apple's speech model and macOS's voice"]
 fn an_hour_of_questions() {
-    let minutes: f64 = std::env::var("OPENIV_TALK_MINUTES").map_or(60.0, |m| m.parse().unwrap());
+    let minutes: f64 = std::env::var("OPENWHY_TALK_MINUTES").map_or(60.0, |m| m.parse().unwrap());
     let folder = Folder::new();
     // Chinese only: it stays in one language.
     let talk: Vec<Vec<f32>> = (0..8).map(|i| samples(&folder.says(i))).collect();
@@ -837,7 +809,7 @@ fn an_hour_of_questions() {
 }
 
 /// 16 bits, mono, at `RATE`.
-fn write_wav(at: &Path, sound: &[f32]) {
+pub fn write_wav(at: &Path, sound: &[f32]) {
     let data: Vec<u8> = sound.iter().flat_map(|s| ((s * 32767.0) as i16).to_le_bytes()).collect();
     let mut all = b"RIFF".to_vec();
     all.extend((36 + data.len() as u32).to_le_bytes());

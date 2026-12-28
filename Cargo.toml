@@ -33,7 +33,7 @@ objc2-screen-capture-kit = { version = "0.3", features = ["block2", "dispatch2",
 
 # Sound and speech to text, shared with the interviewers' app; what this app uses
 # of it is in src/interview/ear.rs. Always one revision, never a folder.
-interview-audio = { git = "https://github.com/sean0407/interview-audio", rev = "e91ec3388d17fc55e9f5df40c562576d96a3904c" }
+interview-audio = { git = "https://github.com/sean0407/interview-audio", rev = "afdd9dd4683759da08cb95fdcd881dacb63a1ff3" }
 
 egui = "0.36"
 egui-wgpu = "0.36"

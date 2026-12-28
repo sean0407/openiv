@@ -1128,7 +1128,7 @@ dependencies = [
 [[package]]
 name = "interview-audio"
 version = "0.1.0"
-source = "git+https://github.com/sean0407/interview-audio?rev=e91ec3388d17fc55e9f5df40c562576d96a3904c#e91ec3388d17fc55e9f5df40c562576d96a3904c"
+source = "git+https://github.com/sean0407/interview-audio?rev=afdd9dd4683759da08cb95fdcd881dacb63a1ff3#afdd9dd4683759da08cb95fdcd881dacb63a1ff3"
 dependencies = [
  "anyhow",
  "block2 0.6.2",

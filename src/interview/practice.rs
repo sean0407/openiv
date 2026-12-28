@@ -102,7 +102,7 @@ pub fn prepare(log: &Arc<Mutex<Log>>, lang: Lang, stop: &Arc<AtomicBool>) -> Rea
     preparing(voice::Teller::new(say, lang), log, stop)
 }
 
-fn preparing(mut teller: voice::Teller, log: &Arc<Mutex<Log>>, stop: &Arc<AtomicBool>) -> Ready {
+pub(super) fn preparing(mut teller: voice::Teller, log: &Arc<Mutex<Log>>, stop: &Arc<AtomicBool>) -> Ready {
     let (tx, ready) = channel();
     let (log, stop) = (log.clone(), stop.clone());
     std::thread::spawn(move || {
