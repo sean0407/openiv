@@ -83,7 +83,28 @@ static DEVICES_CHANGED: AtomicBool = AtomicBool::new(false);
 /// REC_GUI_BACKGROUND: open windows without taking focus from the app in
 /// use (scripted runs and screenshots while someone works).
 fn background() -> bool {
-    std::env::var_os("REC_GUI_BACKGROUND").is_some() || QUIET.load(Ordering::SeqCst)
+    scripted() || QUIET.load(Ordering::SeqCst)
+}
+
+/// Only REC_GUI_BACKGROUND. Then nothing may make macOS ask the person for a
+/// permission: they didn't open this window, and every build is a new app to macOS.
+pub fn scripted() -> bool {
+    std::env::var_os("REC_GUI_BACKGROUND").is_some()
+}
+
+/// macOS's list of displays or windows. Asking for it without Screen Recording
+/// `allowed` finds nothing, and makes macOS ask the person.
+fn listed<T>(allowed: bool, list: impl FnOnce() -> Result<Vec<T>>) -> Vec<T> {
+    if allowed { list().unwrap_or_default() } else { vec![] }
+}
+
+fn screen_allowed() -> bool {
+    crate::tcc::screen_status() == crate::tcc::Status::Granted
+}
+
+/// May the lists be filled in when a window opens?
+fn may_list(allowed: bool, scripted: bool) -> bool {
+    allowed && !scripted
 }
 
 /// An update reopened the app while nobody was there: don't take the focus
@@ -577,8 +598,9 @@ fn list_displays(st: &mut State, displays: &[crate::screen::DisplayInfo]) {
 }
 
 fn load_devices(st: &mut State) {
-    list_displays(st, &crate::screen::displays().unwrap_or_default());
-    let windows = crate::screen::windows().unwrap_or_default();
+    let may = may_list(screen_allowed(), scripted());
+    list_displays(st, &listed(may, crate::screen::displays));
+    let windows = listed(may, crate::screen::windows);
     let label = |w: &crate::screen::WindowInfo| crate::screen::window_label(&w.app, &w.title);
     let me = std::process::id() as i32;
     let others = || windows.iter().filter(|w| w.pid != me);
@@ -682,7 +704,7 @@ impl App {
         };
         std::thread::spawn(|| crate::interview::voice::tidy(&std::env::temp_dir()));
         // Interviews that the service doesn't know are over.
-        if let Some(b) = crate::interview::service::Backend::real() {
+        if let Some(b) = crate::interview::service::Backend::real().filter(|_| !scripted()) {
             std::thread::spawn(move || objc2::rc::autoreleasepool(|_| b.catch_up()));
         }
         st.live.set_config(st.settings.live_config());
@@ -929,10 +951,13 @@ impl App {
     }
 
     fn options(&mut self, output: Option<&std::path::Path>) -> Result<(record::Options, Option<crate::screen::Target>)> {
-        let displays = crate::screen::displays().unwrap_or_default();
-        // Nothing could be listed before Screen Recording was allowed.
-        if self.st.display_ids.is_empty() {
+        // The preview gets here as soon as the window opens, too.
+        let displays = listed(screen_allowed(), crate::screen::displays);
+        // Nothing could be listed before Screen Recording was allowed: now the
+        // windows and the apps to hide can be, too.
+        if self.st.display_ids.is_empty() && !displays.is_empty() {
             list_displays(&mut self.st, &displays);
+            self.st.refresh_devices |= !scripted();
         }
         // A display that was unplugged falls back to the main one.
         let mut settings = self.st.settings.clone();
@@ -2519,6 +2544,27 @@ pub fn run(start_recording: bool, settings: bool, window: Option<u32>) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// macOS asks the person as soon as its lists are asked for without the
+    /// permission, and a build that is new each time never has it.
+    #[test]
+    fn nothing_is_listed_without_permission_or_for_a_script() {
+        use std::cell::Cell;
+        for (allowed, scripted, times) in [(false, false, 0), (false, true, 0), (true, true, 0), (true, false, 1)] {
+            let asked = Cell::new(0);
+            let found = listed(may_list(allowed, scripted), || {
+                asked.set(asked.get() + 1);
+                Ok(vec![1])
+            });
+            assert_eq!((asked.get(), found.len()), (times, times), "allowed {allowed}, scripted {scripted}");
+        }
+        // And there is no way around it.
+        let code = include_str!("mod.rs").split("#[cfg(test)]\nmod tests").next().unwrap();
+        let calls: Vec<&str> = code.lines().filter(|l| ["screen::displays", "screen::windows"].iter().any(|w| l.contains(w))).collect();
+        assert!(calls.len() == 3 && calls.iter().all(|l| l.contains("listed(")), "{calls:#?}");
+        // Nor is the microphone asked for but by `ask_for_mic`.
+        assert_eq!(include_str!("interview.rs").matches("tcc::request_all(").count(), 1);
+    }
 
     /// Another source, or turning off a microphone without permission, takes
     /// back the error of a capture that failed; nothing else does.

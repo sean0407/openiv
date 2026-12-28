@@ -531,8 +531,11 @@ impl Key {
         unsafe { SecItemCopyMatching(&self.query(), std::ptr::null_mut()) == 0 }
     }
 
-    /// macOS may ask the person, for as long as they take.
+    /// macOS may ask the person, for as long as they take; so not for a script.
     pub fn read(self) -> Result<Option<String>> {
+        if crate::app::scripted() {
+            bail!("a script's window doesn't read the keychain");
+        }
         let q = self.query();
         let mut data = std::ptr::null_mut();
         // SAFETY: the result is a CFData that is ours to release, which is an

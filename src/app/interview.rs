@@ -898,7 +898,7 @@ impl State {
             self.live = Some(Interview::start(agreed, source, Plan { cards: self.facts.material(&self.cards, &self.job), job: self.job.clone(), lang: self.lang, mic, say: self.prefs.say.clone() }, Arc::new(super::wake)));
             if denied && let Some(l) = &self.live {
                 l.log().mine.problem = Some(NO_MIC.into());
-                tcc::request_all(false, true, false, Duration::ZERO);
+                ask_for_mic();
             }
         }
     }
@@ -916,7 +916,7 @@ impl State {
         self.live = Some(Interview::start(Agreed::practice(), source, Plan { cards: self.facts.material(&self.cards, &self.job), job: self.job.clone(), lang: self.lang, mic, say: self.prefs.say.clone() }, Arc::new(super::wake)));
         if denied && let Some(l) = &self.live {
             l.log().mine.problem = Some(NO_MIC.into());
-            tcc::request_all(false, true, false, Duration::ZERO);
+            ask_for_mic();
         }
     }
 
@@ -1281,6 +1281,13 @@ fn priced(free: bool, says: [&str; 2], args: &[&dyn std::fmt::Display], most: im
     tf(says[0], &[args, &[&most]].concat())
 }
 
+/// Not in a window of a script: see `scripted`.
+fn ask_for_mic() {
+    if !super::scripted() {
+        tcc::request_all(false, true, false, Duration::ZERO);
+    }
+}
+
 /// What says that something goes to Claude, and with a service (`free`) that this has
 /// it on the way.
 fn by_way(free: bool, says: &str) -> String {
@@ -1341,7 +1348,7 @@ fn practicing(ui: &mut Ui, st: &mut State) {
                 }
             } else if ui.add_enabled(some && st.has_key, Button::new(t("Practice"))).clicked() {
                 if tcc::mic_status() != Status::Granted {
-                    tcc::request_all(false, true, false, Duration::ZERO);
+                    ask_for_mic();
                 }
                 st.asking = Some(practice::questions(prep(&st.backend).for_a_practice(), &st.facts.material(&st.cards, &st.job), &st.job, st.lang, Arc::new(super::wake)));
             }
@@ -1828,7 +1835,7 @@ fn prepare(ui: &mut Ui, st: &mut State) {
                     st.prefs.save(&Prefs::path());
                 }
                 if on {
-                    tcc::request_all(false, true, false, Duration::ZERO);
+                    ask_for_mic();
                 }
             }
             w::hint(ui, "Ticks off the points you've made. Works without headphones: what your loudspeakers play is left out.");
