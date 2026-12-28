@@ -251,6 +251,12 @@ fn browse(service: &Service, url: &str, open: &dyn Fn(&str)) -> anyhow::Result<(
 }
 
 impl Desk {
+    /// In place of the browser.
+    #[cfg(test)]
+    pub fn open_with(&mut self, open: impl Fn(&str) + Send + Sync + 'static) {
+        self.open = Arc::new(open);
+    }
+
     /// Does it on a thread of its own.
     fn off<T: Send + 'static>(act: impl FnOnce() -> T + Send + 'static) -> Receiver<T> {
         let (tx, rx) = channel();

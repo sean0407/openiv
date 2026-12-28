@@ -800,6 +800,7 @@ mod tests {
 
     /// Answers every call with `reply`.
     fn server(reply: String) -> String {
+        crate::notice::for_tests::agreed();
         use std::io::{Read, Write};
         let s = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/", s.local_addr().unwrap());
@@ -940,6 +941,7 @@ mod tests {
 
     /// Like `server`, and keeps what it was asked.
     fn hearing(reply: String) -> (String, Arc<Mutex<Vec<String>>>) {
+        crate::notice::for_tests::agreed();
         use std::io::{Read, Write};
         let s = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let (url, asked) = (format!("http://{}/", s.local_addr().unwrap()), Arc::<Mutex<Vec<String>>>::default());
@@ -965,6 +967,48 @@ mod tests {
             }
         });
         (url, asked)
+    }
+
+    /// See `notice`.
+    #[test]
+    fn no_page_and_no_resume_goes_anywhere_before_they_agree() {
+        use crate::notice::{Stop, for_tests::alone};
+        let a = alone();
+        let page = format!("HTTP/1.1 200 OK\r\ncontent-type: text/plain; charset=utf-8\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{CV}", CV.len());
+        let (url, asked) = hearing(page.clone());
+        assert_eq!(read_url(&url).map(|_| ()).unwrap_err().to_string(), Stop::Unagreed.text());
+        for memory in [false, true] {
+            let book = std::env::temp_dir().join(format!("openwhy-import-notice-{}.json", std::process::id()));
+            let o = Organizer::with(Setup { url: url.clone(), book, key: Box::new(|| Ok(Some("k".into()))), service: None }, CV.into(), memory, Arc::new(|| {}));
+            let t = std::time::Instant::now();
+            while o.found().state == State::Working && t.elapsed().as_secs() < 10 {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert_eq!(o.found().state, State::Failed(Stop::Unagreed.text().into()));
+        }
+        assert!(asked.lock().unwrap().is_empty());
+        // What is on this Mac is read all the same.
+        let file = std::env::temp_dir().join(format!("openwhy-notice-{}.txt", std::process::id()));
+        std::fs::write(&file, CV).unwrap();
+        assert!(read_file(&file).unwrap().text.contains("架構師"));
+        std::fs::remove_file(&file).unwrap();
+        a.agree();
+        assert!(read_url(&server(page)).unwrap().text.contains("架構師"));
+    }
+
+    /// A file that only says it is a document, and names a picture elsewhere.
+    #[test]
+    fn a_file_makes_nobody_fetch_what_it_names() {
+        let (url, asked) = hearing("HTTP/1.1 404 Not Found\r\nconnection: close\r\ncontent-length: 0\r\n\r\n".into());
+        for kind in ["doc", "rtf", "odt", "docx"] {
+            let file = std::env::temp_dir().join(format!("openwhy-names-{}.{kind}", std::process::id()));
+            std::fs::write(&file, format!("<html><head><link rel=stylesheet href=\"{url}a.css\"></head><body><img src=\"{url}a.png\"><p>{CV}</p></body></html>")).unwrap();
+            // Whether it can be read is another matter.
+            let _ = read_file(&file);
+            std::fs::remove_file(&file).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            assert!(asked.lock().unwrap().is_empty(), "{kind}: {:?}", asked.lock().unwrap());
+        }
     }
 
     #[test]

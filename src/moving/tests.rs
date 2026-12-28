@@ -16,6 +16,7 @@
 //! | `cards.json` | interview | `cards` | the experience cards |
 //! | `job.json` | interview | `cards` | what the job asks for |
 //! | `material.json` | interview | `vet` | what Claude found in the material; not in Time Machine |
+//! | `agreement.json` | OpenWhy | `notice` | which privacy notice and terms they agreed to, and when |
 //! | `claude.json` | interview | `budget` | model, the month's limit and what was spent |
 //! | `interviews/*.json` | interview | `past` | a talk's text with its review and score; not in Time Machine |
 //! | `facts/facts.json` | interview | `facts` | what the person confirmed; not in Time Machine |
@@ -60,6 +61,7 @@ use crate::interview::past::{self, Past};
 use crate::interview::prefs::Prefs;
 use crate::interview::vet::{self, Vet};
 use crate::interview::{Line, Who};
+use crate::notice::{Agreement, Notice, Now, Text, Texts, texts::MADE_UP};
 use crate::settings::Settings;
 
 /// As 0.4.1 wrote it.
@@ -117,8 +119,8 @@ const SETTINGS: &str = r#"{
 }"#;
 
 /// The files of [`Mac::now`] that come along.
-const ALL: [&str; 10] = [
-    "cards.json", "claude.json", "facts/facts.json", "interview.json", "interviews/1766700000-1-0.json", "interviews/1766800000-1-0.json",
+const ALL: [&str; 11] = [
+    "agreement.json", "cards.json", "claude.json", "facts/facts.json", "interview.json", "interviews/1766700000-1-0.json", "interviews/1766800000-1-0.json",
     "job.json", "material.json", "settings.json", "一份舊檔.txt",
 ];
 /// Those that don't.
@@ -294,6 +296,8 @@ impl Mac {
         let fact = json!({"version": 1, "facts": [{"id": 7, "text": "我教過陶藝", "said": "我週末教過陶藝", "at": 1_766_700_000, "practice": true, "settled": [3]}]});
         m.put("OpenIV/facts/facts.json", &fact.to_string());
         mark(&own("facts"), &own("interviews"));
+        let agreed = Agreement { privacy: MADE_UP.privacy.version(), terms: MADE_UP.terms.version(), at: 1_766_700_000_000, used: true };
+        crate::interview::budget::write_private(&own("agreement.json"), &serde_json::to_vec(&agreed).unwrap()).unwrap();
         // What a crash leaves, and what isn't the app's.
         for (name, text) in [("cards.json.new", "[{\"title\":\"半途"), ("facts/facts.json.new", "{\"facts\":[\"半途"), ("facts/facts.lock", ""), ("interviews/1766900000-1-0.json.new", "{\"半途"), (".DS_Store", "x"), ("一份舊檔.txt", "盤點表")] {
             m.put(&format!("OpenIV/{name}"), text);
@@ -509,6 +513,24 @@ fn the_list_has_everything_that_is_saved() {
     for f in found {
         assert!(ALL.iter().any(|a| *a == f || a.starts_with(&format!("{f}/"))), "{f} is saved: list it, and check that it comes along");
     }
+}
+
+/// See `notice`: nobody is asked again because of the move, and a new version still asks.
+#[test]
+fn what_they_agreed_to_comes_along() {
+    let m = Mac::now();
+    let opens = |dir: PathBuf, texts| Notice::new(&dir.join("agreement.json"), texts);
+    let before = opens(m.at().old(), MADE_UP).agreement().expect("they have agreed");
+    assert_eq!((before.at, before.used), (1_766_700_000_000, true));
+    let Start::Say(came) = at_start(&m.at(), &quiet()) else { panic!("it says what came") };
+    // By a word that tells them what it is, and not as one of the other files.
+    let (zh, en) = (say::words(&came, true), say::words(&came, false));
+    assert!(zh.contains("你同意過的條款") && en.contains("what you agreed to"), "{zh}\n{en}");
+    let new = opens(m.at().new(), MADE_UP);
+    assert_eq!((new.now(), new.agreement()), (Now::Agreed, Some(before)));
+    assert!(matches!(new.at_the_door(), Now::Ask { .. }), "a sign-in had used it");
+    let newer = Texts { terms: Text { zh: "另一份假條款。", ..MADE_UP.terms }, ..MADE_UP };
+    assert_eq!(opens(m.at().new(), newer).now(), Now::Ask { again: true });
 }
 
 // ---- Once, and then apart

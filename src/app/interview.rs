@@ -42,6 +42,7 @@ use crate::tcc::{self, Status};
 
 mod account_view;
 mod facts_view;
+mod notice_view;
 mod score_view;
 
 const ORANGE: Color32 = Color32::from_rgb(0xff, 0x95, 0x00);

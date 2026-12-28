@@ -253,6 +253,8 @@ pub enum Trouble {
     /// Whether the account is deleted.
     Unsure,
     Deleted,
+    /// It never went, as they haven't agreed: see `notice`.
+    Notice(crate::notice::Stop),
 }
 
 /// What nothing says any more: a check looks out for it.
@@ -283,6 +285,7 @@ impl Trouble {
             Trouble::Locked => "The sign-in can't be read from this Mac's keychain. Allow OpenWhy to use it, then try again.",
             Trouble::Unsure => "The account may already be deleted. Try again in a moment, or sign in again to see.",
             Trouble::Deleted => "The account is deleted.",
+            Trouble::Notice(why) => why.text(),
         }
     }
 
@@ -722,6 +725,12 @@ impl Backend {
         r
     }
 
+    /// The same for somebody who is about to delete it, also without having agreed to
+    /// the notice.
+    pub fn who_leaves(&self) -> Result<Me, Trouble> {
+        self.me()
+    }
+
     /// Whether the account may be deleted: `me` finds out.
     pub fn unsure(&self) -> bool {
         self.it.unsure.load(SeqCst)
@@ -1055,6 +1064,14 @@ mod tests {
         assert_eq!(lines.len(), ALL.len() * 2);
         for (trouble, words) in ALL.iter().zip(lines.chunks(2)) {
             assert_eq!((trouble.text(), crate::i18n::translate(true, trouble.text())), (words[0], words[1]), "{trouble:?}");
+        }
+    }
+
+    /// See `notice`: it won't be any better in a moment.
+    #[test]
+    fn what_wasnt_agreed_to_isnt_tried_again() {
+        for stop in [crate::notice::Stop::Unagreed, crate::notice::Stop::Unfinished] {
+            assert!(matches!(Trouble::Notice(stop).in_a_call(), claude::Trouble::Never(why) if why == stop.text()));
         }
     }
 
