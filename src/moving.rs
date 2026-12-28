@@ -58,7 +58,18 @@
 //! ([`Brought::kept`]), unless it is the same, or says that there is nothing: no
 //! card, an empty job, no fact. If it is interrupted, the next [`carry`] adds the
 //! rest. Another program that makes the folder in between doesn't lose anything
-//! either (`RENAME_EXCL`).
+//! either (`RENAME_EXCL`). A folder with nothing but a `.DS_Store` has no data.
+//!
+//! - The copies are on the disk (`F_FULLFSYNC`) before the first one gets its name.
+//!   Before that, the note says which files are about to come, so that the next try
+//!   knows them again: one that is torn, or older than OpenIV's by now, isn't
+//!   mistaken for the person's own. The note that it is done is written when every
+//!   folder that got a file is on the disk, too.
+//! - Where something takes the place of a file that says nothing, the two change
+//!   places, and what was there is looked at once more. If the person had just
+//!   written in it, it goes back. If the app dies in between, the next one puts it
+//!   back, or next to the file if that has changed since (`cards.own-1.json`), and
+//!   says so. Before that is done, nothing there is deleted.
 //!
 //! # Private
 //!
@@ -115,14 +126,30 @@
 //! 3. [`Start::Stuck`]: a window with nothing but [`show`]. No menu bar item, no
 //!    shortcut, no updater, no other window. [`Answer::Again`]: `at_start` once
 //!    more. [`Answer::Empty`]: [`begin_empty`]; if that fails, its trouble is the new
-//!    `Stuck`. Closing the window quits, and the next start asks again.
+//!    `Stuck` (a link called `OpenWhy`, or no right to write, is in the way of that,
+//!    too). Closing the window quits, and the next start asks again.
 //! 4. If something came: [`choices`] of [`old_defaults`], each only if the new app
 //!    has no choice of its own yet.
 //!
-//! In the settings window, with [`State::Later`]: [`carry`]. Only while nothing is
-//! recorded and no interview is on, and *the app has to be opened anew right
-//! after*: it still has its own empty cards in memory, and would save them over
-//! what came.
+//! In the settings window, with [`State::Later`]. The app still has its own empty
+//! cards in memory, and would save them over what came. So the first change that
+//! [`carry`] makes closes [`folder`] for good, in this process: [`must_quit`].
+//!
+//! 1. Offer it only while nothing is recorded, no interview is on and no update is
+//!    under way: they couldn't save any more. Save first what is still to be saved.
+//! 2. [`carry`]. If another OpenWhy is open it is [`Trouble::Another`], and nothing
+//!    was changed: that one would save, too. (The command line is no app, and isn't
+//!    seen. It saves next to nothing, and only for self-tests.)
+//! 3. It worked: end the app at once and open it anew, without another question and
+//!    without saving. The next start says what came.
+//! 4. It didn't: nothing but [`show_later`] in the window. If [`must_quit`], also
+//!    without menu bar item and shortcuts. [`Answer::Again`]: from 2.
+//!    [`Answer::Quit`], or closing the window: end the app at once.
+//!    [`Answer::Seen`] is only there if nothing was changed: back to the settings.
+//!
+//! A path that someone got from [`folder`] before keeps leading there: that is why
+//! nothing may be under way. The check in `moving/gate.rs` wants [`must_quit`] and
+//! [`show_later`] wherever the app calls [`carry`].
 //!
 //! Copying takes as long as the disk needs. It asks for no window and no main
 //! thread.
@@ -133,8 +160,9 @@
 mod gate;
 mod say;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CStr, CString};
+use std::fmt;
 use std::fs::{DirBuilder, File, Metadata, OpenOptions, Permissions};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
@@ -146,9 +174,9 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 #[allow(unused_imports)] // As above.
-pub use gate::{Ready, folder, ready};
+pub use gate::{Ready, folder, must_quit, ready};
 #[allow(unused_imports)]
-pub use say::{key_words, show, trouble_words, words};
+pub use say::{key_words, later_words, show, show_later, trouble_words, words};
 
 /// The app's name, everywhere.
 pub const NAME: &str = "OpenWhy";
@@ -162,9 +190,16 @@ pub const OLDEST: &str = "OpenREC";
 pub const OLD_BUNDLE_ID: &str = "io.github.sean0407.openiv";
 
 /// Where the folders are.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Places {
     support: PathBuf,
+}
+
+/// Not where: the person's name is in it.
+impl fmt::Debug for Places {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("Places")
+    }
 }
 
 impl Places {
@@ -217,16 +252,25 @@ pub enum State {
 }
 
 /// What came along: files by their path in the folder, in order.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub struct Brought {
     /// Are now in the new folder, as they are in the old one.
     pub files: Vec<String>,
-    /// Weren't taken: the new folder has its own.
+    /// Weren't taken: the new folder has its own. After them, what the person wrote
+    /// at the last moment and is now next to its file ([`is_aside`]).
     pub kept: Vec<String>,
     /// Weren't taken: links and the like.
     pub left: Vec<String>,
     /// Of `files`, those that say `.json` and aren't.
     pub damaged: Vec<String>,
+}
+
+/// Only how many: a name can say something, too.
+impl fmt::Debug for Brought {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let Brought { files, kept, left, damaged } = self;
+        write!(f, "Brought({} files, {} kept, {} left, {} damaged)", files.len(), kept.len(), left.len(), damaged.len())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -235,6 +279,8 @@ pub enum Trouble {
     NotYet,
     /// The old version is open.
     Running,
+    /// Another OpenWhy is open, or is at it just now.
+    Another,
     /// The old files didn't stay the same for long enough.
     Changing,
     /// The disk is full.
@@ -250,7 +296,7 @@ pub enum Trouble {
 }
 
 /// Just before each of these, [`Watch::step`] is called.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Step<'a> {
     /// Copy this file.
     File(&'a str),
@@ -261,6 +307,18 @@ pub enum Step<'a> {
     Place,
     /// All is in place; clearing up is left. An error here doesn't count.
     Placed,
+}
+
+/// Without the file's name.
+impl fmt::Debug for Step<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(match self {
+            Step::File(_) => "File",
+            Step::Check => "Check",
+            Step::Place => "Place",
+            Step::Placed => "Placed",
+        })
+    }
 }
 
 /// What [`carry`] asks around it. The checks let the disk fail with it.
@@ -275,14 +333,23 @@ impl Watch<'_> {
     /// `running`: [`old_is_open`] with the apps that are open
     /// (`NSWorkspace::runningApplications`).
     pub fn real() -> Watch<'static> {
-        Watch { running: &|| old_is_open(&open_apps()), step: &|_| Ok(()) }
+        Watch { running: &|| old_is_open(&open_apps().into_iter().map(|a| a.0).collect::<Vec<_>>()), step: &|_| Ok(()) }
     }
 }
 
-/// The bundle ids of the apps that are open.
-fn open_apps() -> Vec<String> {
+/// The bundle ids of the apps that are open, with their process's number.
+fn open_apps() -> Vec<(String, i32)> {
+    // A check says itself whether another one is open.
+    if cfg!(test) {
+        return std::env::var("OPENWHY_ALSO").ok().map(|id| (id, 1)).into_iter().collect();
+    }
     let all = objc2_app_kit::NSWorkspace::sharedWorkspace().runningApplications();
-    all.iter().filter(|a| !a.isTerminated()).filter_map(|a| Some(a.bundleIdentifier()?.to_string())).collect()
+    all.iter().filter(|a| !a.isTerminated()).filter_map(|a| Some((a.bundleIdentifier()?.to_string(), a.processIdentifier()))).collect()
+}
+
+/// Whether one of these is this app, but not this process.
+fn another_is_open(apps: &[(String, i32)], me: u32) -> bool {
+    apps.iter().any(|(id, pid)| id == BUNDLE_ID && i64::from(*pid) != i64::from(me))
 }
 
 /// Whether the old version is among the apps with these bundle ids.
@@ -355,7 +422,7 @@ fn look(at: &Places) -> Result<Found, Trouble> {
                 go(&e.path(), &format!("{path}/"), disk, found)?;
             } else if name.ends_with(".lock") || name.ends_with(".new") || name == ".DS_Store" {
                 continue;
-            } else if m.is_file() && !path.eq_ignore_ascii_case(NOTE) {
+            } else if m.is_file() && !path.eq_ignore_ascii_case(NOTE) && !path.starts_with(SWAPPED) {
                 found.files.insert(path, stamp(&m));
             } else {
                 found.left.push(path);
@@ -444,12 +511,33 @@ struct Note {
     kept: Vec<String>,
     left: Vec<String>,
     damaged: Vec<String>,
+    /// While it isn't done: the files that were about to come, each as its copies
+    /// were. More than one if more than one try was interrupted.
+    adding: BTreeMap<String, Vec<Placed>>,
+    /// Found after a crash, and put next to its file: [`rescue`].
+    aside: Vec<String>,
+}
+
+/// One copy, whatever is in it now: its inode, and when it was written.
+type Placed = (u64, i64, i64);
+
+fn placed(m: &Metadata) -> Placed {
+    (m.ino(), m.mtime(), m.mtime_nsec())
 }
 
 impl Note {
     fn of(b: &Brought) -> Note {
         let Brought { files, kept, left, damaged } = b.clone();
-        Note { done: true, seen: false, files, kept, left, damaged }
+        Note { done: true, files, kept, left, damaged, ..Note::default() }
+    }
+
+    /// Whether `file`, the new folder's `rel`, is a copy of an earlier try that
+    /// nobody has written to since, or what is left of one. `whole` is the old file
+    /// or a copy of it.
+    fn ours(&self, rel: &str, file: &Path, whole: &Path) -> bool {
+        let (Some(all), Ok(Some(m))) = (self.adding.get(rel), there(file)) else { return false };
+        let is = placed(&m);
+        all.contains(&is) || all.iter().any(|a| a.0 == is.0) && torn(file, whole)
     }
 
     fn read(at: &Places) -> Option<Note> {
@@ -462,6 +550,7 @@ impl Note {
         f.write_all(&serde_json::to_vec_pretty(self)?)?;
         flush(&f, true)?;
         std::fs::rename(&new, &to)?;
+        log("note", || to);
         flush(&File::open(dir)?, true)
     }
 }
@@ -472,9 +561,30 @@ fn c(p: &Path) -> io::Result<CString> {
     Ok(CString::new(p.as_os_str().as_bytes())?)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// What was flushed and renamed, in order: no check can take the power away.
+    static LOG: std::cell::RefCell<Vec<(&'static str, PathBuf)>> = const { std::cell::RefCell::new(vec![]) };
+}
+
+fn log(_what: &'static str, _path: impl FnOnce() -> PathBuf) {
+    #[cfg(test)]
+    LOG.with_borrow_mut(|l| l.push((_what, _path())));
+}
+
+#[cfg(test)]
+fn path_of(f: &File) -> PathBuf {
+    let mut b = [0u8; libc::PATH_MAX as usize];
+    // SAFETY: the buffer is as long as macOS wants it.
+    unsafe { libc::fcntl(f.as_raw_fd(), libc::F_GETPATH, b.as_mut_ptr()) };
+    CStr::from_bytes_until_nul(&b).unwrap().to_str().unwrap().into()
+}
+
 /// Out of memory, and if `whole` also out of the disk's own: then everything
 /// flushed before is there, too.
 fn flush(f: &File, whole: bool) -> io::Result<()> {
+    #[cfg(test)]
+    log(if whole { "whole" } else { "flush" }, || path_of(f));
     if whole {
         match f.sync_all() {
             // A disk that knows no such thing.
@@ -517,7 +627,31 @@ fn rename(from: &Path, to: &Path, how: libc::c_uint) -> io::Result<()> {
     if unsafe { libc::renamex_np(c(from)?.as_ptr(), c(to)?.as_ptr(), how) } != 0 {
         return Err(io::Error::last_os_error());
     }
+    log("rename", || to.into());
     Ok(())
+}
+
+/// A plain file, to read; no link and no pipe.
+fn plain(p: &Path) -> Option<File> {
+    let f = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(p).ok()?;
+    f.metadata().ok()?.is_file().then_some(f)
+}
+
+fn both_say(a: &Path, b: &Path) -> bool {
+    plain(a).zip(plain(b)).is_some_and(|(a, b)| same(&a, &b).unwrap_or(false))
+}
+
+/// Whether `file` is only the beginning of `whole`, or none of it, perhaps with
+/// zeros after it: what a disk without power leaves.
+fn torn(file: &Path, whole: &Path) -> bool {
+    let read = |p| {
+        let mut b = vec![];
+        plain(p)?.read_to_end(&mut b).ok()?;
+        Some(b)
+    };
+    let (Some(is), Some(whole)) = (read(file), read(whole)) else { return false };
+    let end = is.iter().rposition(|b| *b != 0).map_or(0, |i| i + 1);
+    is != whole && whole.starts_with(&is[..end])
 }
 
 /// Whether two files say the same.
@@ -558,10 +692,19 @@ fn folders(rel: &str, old: &Path, to: &Path, made: &mut Vec<String>) -> io::Resu
 fn rights(made: &[String], to: &Path, found: &Found) -> io::Result<()> {
     for d in made.iter().rev() {
         let f = File::open(to.join(d))?;
-        flush(&f, false)?;
         f.set_permissions(Permissions::from_mode(found.dirs.get(d).copied().unwrap_or(0o700)))?;
+        flush(&f, false)?;
     }
     Ok(())
+}
+
+/// Every folder in `top` on the way to one of these files, whoever made it, then
+/// `top`, and all of it out of the disk's own memory.
+fn settle<'a>(top: &Path, files: impl Iterator<Item = &'a String>) -> io::Result<()> {
+    for d in files.flat_map(|f| parents(f)).collect::<BTreeSet<_>>().into_iter().rev() {
+        flush(&File::open(top.join(d))?, false)?;
+    }
+    flush(&File::open(top)?, true)
 }
 
 /// How a try is called while it isn't done, with the process's number after it.
@@ -578,6 +721,97 @@ fn leftovers(at: &Places) -> Vec<PathBuf> {
     std::fs::read_dir(&at.support).into_iter().flatten().flatten().filter(ours).map(|e| e.path()).collect()
 }
 
+/// A new one, for this user only.
+fn begin(at: &Places) -> io::Result<PathBuf> {
+    // One that had to stay may have this process's number.
+    for n in 0.. {
+        let p = at.support.join(format!("{TRY}{}{}", std::process::id(), if n > 0 { format!("{n:03}") } else { String::new() }));
+        match DirBuilder::new().mode(0o700).create(&p) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && n < 999 => {}
+            r => return r.map(|()| p),
+        }
+    }
+    unreachable!()
+}
+
+/// In a try: where a copy changes places with a file of the new folder. So whatever
+/// is in it may be the person's.
+const SWAPPED: &str = ".openwhy-swapped";
+
+/// In the name of what [`rescue`] puts next to its file.
+const ASIDE: &str = ".own-";
+
+pub fn is_aside(file: &str) -> bool {
+    file.contains(ASIDE)
+}
+
+/// Whether what the new folder had as `rel`, now at `file`, may go.
+fn may_go(rel: &str, file: &Path, whole: &Path, note: &Note) -> bool {
+    says_nothing(rel, file) || note.ours(rel, file, whole)
+}
+
+/// What the person wrote and a try took away goes back. False if that isn't sure:
+/// then nothing of the try may be deleted.
+fn rescue(at: &Places, left: &Path) -> bool {
+    fn all(dir: &Path, rel: &str, out: &mut Vec<String>) -> io::Result<()> {
+        for e in std::fs::read_dir(dir)? {
+            let e = e?;
+            let path = format!("{rel}{}", e.file_name().to_string_lossy());
+            if e.file_type()?.is_dir() { all(&e.path(), &format!("{path}/"), out)? } else { out.push(path) }
+        }
+        Ok(())
+    }
+    let back = || -> io::Result<()> {
+        let from = left.join(SWAPPED);
+        if there(&from)?.is_none() {
+            return Ok(());
+        }
+        let mut files = vec![];
+        all(&from, "", &mut files)?;
+        for rel in files {
+            let (file, to, old) = (from.join(&rel), at.new().join(&rel), at.old().join(&rel));
+            let note = Note::read(at).unwrap_or_default();
+            if both_say(&file, &old) || both_say(&file, &to) || may_go(&rel, &file, &old, &note) {
+                continue;
+            }
+            for d in parents(&rel) {
+                if !there(&at.new().join(d))?.is_some_and(|m| m.is_dir()) {
+                    return Err(io::ErrorKind::NotADirectory.into());
+                }
+            }
+            if there(&to)?.is_none() {
+                rename(&file, &to, libc::RENAME_EXCL)?;
+            } else if both_say(&to, &old) || note.ours(&rel, &to, &old) {
+                rename(&file, &to, libc::RENAME_SWAP)?;
+            } else {
+                // They went on with the other one. Both stay.
+                let name = |n: i32| match rel.rsplit_once('.') {
+                    Some((a, b)) if !b.contains('/') => format!("{a}{ASIDE}{n}.{b}"),
+                    _ => format!("{rel}{ASIDE}{n}"),
+                };
+                let mut n = 1;
+                while there(&at.new().join(name(n)))?.is_some() {
+                    n += 1;
+                }
+                let mut note = note;
+                let list = if note.done { &mut note.kept } else { &mut note.aside };
+                // It may be there from a rescue that was interrupted here.
+                if !list.contains(&name(n)) {
+                    list.push(name(n));
+                }
+                note.seen = false;
+                note.write(&at.new())?;
+                rename(&file, &at.new().join(name(n)), libc::RENAME_EXCL)?;
+            }
+            settle(&at.new(), [&rel].into_iter())?;
+        }
+        Ok(())
+    };
+    // A link would lead out of the folder.
+    let real = there(left).is_ok_and(|m| m.is_some()) && !matches!(has_new(at), Err(Trouble::Link));
+    real && back().is_ok()
+}
+
 /// Needs the [`lock`]: another process may be at it.
 fn clear(at: &Places) {
     /// A folder that may not be written to can't be emptied.
@@ -590,6 +824,9 @@ fn clear(at: &Places) {
         }
     }
     for p in leftovers(at) {
+        if !rescue(at, &p) {
+            continue;
+        }
         open_up(&p);
         // Doesn't follow links.
         let _ = std::fs::remove_dir_all(p);
@@ -597,21 +834,26 @@ fn clear(at: &Places) {
 }
 
 /// Only one at a time, also of two processes. It is on `Application Support`
-/// itself, so that no file has to be made; it ends with the process.
-fn lock(at: &Places) -> Result<File, Trouble> {
+/// itself, so that no file has to be made; it ends with the process. Waits `secs`
+/// for another one to finish, then it is [`Trouble::Another`].
+fn lock(at: &Places, secs: u64) -> Result<File, Trouble> {
     let f = File::open(&at.support)?;
     let begun = Instant::now();
     // SAFETY: a plain call.
     while unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         let e = io::Error::last_os_error();
-        let wait = matches!(e.raw_os_error(), Some(libc::EWOULDBLOCK | libc::EINTR));
-        if !wait || begun.elapsed() > Duration::from_secs(20) {
+        if !matches!(e.raw_os_error(), Some(libc::EWOULDBLOCK | libc::EINTR)) {
             return Err(e.into());
+        }
+        if begun.elapsed() >= Duration::from_secs(secs) {
+            return Err(Trouble::Another);
         }
         std::thread::sleep(Duration::from_millis(50));
     }
     Ok(f)
 }
+
+const WAIT: u64 = if cfg!(test) { 2 } else { 20 };
 
 // ---- What there is
 
@@ -620,7 +862,8 @@ fn has_new(at: &Places) -> Result<bool, Trouble> {
     match there(&at.new())? {
         None => Ok(false),
         Some(m) if m.is_symlink() => Err(Trouble::Link),
-        Some(m) if m.is_dir() => Ok(std::fs::read_dir(at.new())?.next().is_some()),
+        // Finder writes that when someone looks into it.
+        Some(m) if m.is_dir() => Ok(std::fs::read_dir(at.new())?.any(|e| e.map_or(true, |e| e.file_name() != ".DS_Store"))),
         Some(_) => Ok(true),
     }
 }
@@ -649,19 +892,30 @@ pub fn carry(at: &Places, watch: &Watch) -> Result<Brought, Trouble> {
     if (watch.running)() {
         return Err(Trouble::Running);
     }
-    let _lock = lock(at)?;
+    // The app is on, with the new data in memory.
+    let in_use = gate::in_use(at);
+    if in_use && another_is_open(&open_apps(), std::process::id()) {
+        return Err(Trouble::Another);
+    }
+    let _lock = lock(at, WAIT)?;
     // Another one was faster.
     if state(at) == State::Nothing {
         return Ok(Brought::default());
     }
+    if let Err(e @ (Trouble::Link | Trouble::Denied)) = look(at) {
+        return Err(e);
+    }
+    // From here on something changes.
+    if in_use {
+        gate::close();
+    }
     clear(at);
-    let stage = at.support.join(format!("{TRY}{}", std::process::id()));
     let mut r = Err(Trouble::Changing);
     for n in 0..TRIES {
         if n > 0 {
             std::thread::sleep(Duration::from_millis(100));
         }
-        r = attempt(at, watch, &stage);
+        r = attempt(at, watch);
         clear(at);
         if r != Err(Trouble::Changing) {
             break;
@@ -670,11 +924,11 @@ pub fn carry(at: &Places, watch: &Watch) -> Result<Brought, Trouble> {
     r
 }
 
-fn attempt(at: &Places, watch: &Watch, stage: &Path) -> Result<Brought, Trouble> {
+fn attempt(at: &Places, watch: &Watch) -> Result<Brought, Trouble> {
     let found = look(at)?;
     let old = Reader::new(at, &found)?;
     let mut b = Brought { left: found.left.clone(), ..Brought::default() };
-    DirBuilder::new().mode(0o700).create(stage)?;
+    let stage = &begin(at)?;
     if old.old.is_some() {
         take_mark(&at.old(), stage)?;
     }
@@ -734,6 +988,10 @@ fn place(stage: &Path, new: &Path) -> io::Result<bool> {
         Err(e) if taken(&e) => {}
         r => return r.map(|()| true),
     }
+    // Finder's own note comes along: with it, the folder isn't empty.
+    if plain(&new.join(".DS_Store")).is_some() {
+        let _ = rename(&new.join(".DS_Store"), &stage.join(".DS_Store"), libc::RENAME_EXCL);
+    }
     // Takes the place of an empty folder, and of nothing else.
     match std::fs::rename(stage, new) {
         Err(e) if taken(&e) => Ok(false),
@@ -745,12 +1003,12 @@ fn place(stage: &Path, new: &Path) -> io::Result<bool> {
 enum Own {
     Free,
     Same,
-    /// It says that there is nothing.
-    Nothing,
+    /// It says that there is nothing, or an earlier try left it.
+    Replace,
     Kept,
 }
 
-fn own(new: &Path, rel: &str, copy: &Path) -> io::Result<Own> {
+fn own(new: &Path, rel: &str, copy: &Path, note: &Note) -> io::Result<Own> {
     for d in parents(rel) {
         match there(&new.join(d))? {
             Some(m) if m.is_dir() => {}
@@ -764,9 +1022,10 @@ fn own(new: &Path, rel: &str, copy: &Path) -> io::Result<Own> {
         Some(m) if m.is_file() => {}
         Some(_) => return Ok(Own::Kept),
     }
-    Ok(match File::open(new.join(rel)) {
-        Ok(f) if same(&f, &File::open(copy)?)? => Own::Same,
-        Ok(_) if says_nothing(rel, &new.join(rel)) => Own::Nothing,
+    let file = new.join(rel);
+    Ok(match plain(&file) {
+        Some(f) if same(&f, &File::open(copy)?)? => Own::Same,
+        Some(_) if may_go(rel, &file, copy, note) => Own::Replace,
         _ => Own::Kept,
     })
 }
@@ -790,9 +1049,22 @@ fn add(at: &Places, watch: &Watch, stage: &Path, found: &Found, mut b: Brought) 
         return Err(Trouble::Changing);
     }
     let (new, mut made) = (at.new(), vec![]);
+    let before = Note::read(at).unwrap_or_default();
+    let mut note = before.clone();
+    for rel in found.files.keys() {
+        let copy = stage.join(rel);
+        if matches!(own(&new, rel, &copy, &before)?, Own::Free | Own::Replace) {
+            note.adding.entry(rel.clone()).or_default().push(placed(&std::fs::symlink_metadata(copy)?));
+        }
+    }
+    // Whole on the disk before the first one gets its name, and known by name.
+    settle(stage, found.files.keys())?;
+    if note.adding != before.adding {
+        note.write(&new)?;
+    }
     for rel in found.files.keys() {
         let (copy, to) = (stage.join(rel), new.join(rel));
-        let came = match own(&new, rel, &copy)? {
+        let came = match own(&new, rel, &copy, &before)? {
             Own::Same => true,
             Own::Kept => false,
             Own::Free => {
@@ -803,14 +1075,22 @@ fn add(at: &Places, watch: &Watch, stage: &Path, found: &Found, mut b: Brought) 
                     r => r.map(|()| true)?,
                 }
             }
-            Own::Nothing => {
+            Own::Replace => {
                 (watch.step)(Step::Place)?;
                 folders(rel, &at.old(), &new, &mut made)?;
-                rename(&copy, &to, libc::RENAME_SWAP)?;
+                let swapped = stage.join(SWAPPED);
+                if there(&swapped)?.is_none() {
+                    DirBuilder::new().mode(0o700).create(&swapped)?;
+                }
+                folders(rel, &at.old(), &swapped, &mut vec![])?;
+                let taken = swapped.join(rel);
+                rename(&copy, &taken, libc::RENAME_EXCL)?;
+                rename(&taken, &to, libc::RENAME_SWAP)?;
                 // Did someone write something in it just before?
-                let nothing = says_nothing(rel, &copy);
+                let old = if rel == SETTINGS_FILE && found.oldest { at.oldest() } else { at.old() }.join(rel);
+                let nothing = may_go(rel, &taken, &old, &before);
                 if !nothing {
-                    rename(&copy, &to, libc::RENAME_SWAP)?;
+                    rename(&taken, &to, libc::RENAME_SWAP)?;
                 }
                 nothing
             }
@@ -819,7 +1099,10 @@ fn add(at: &Places, watch: &Watch, stage: &Path, found: &Found, mut b: Brought) 
     }
     b.damaged.retain(|d| b.files.contains(d));
     rights(&made, &new, found)?;
+    // Also folders that were there before: a file is new in them.
+    settle(&new, b.files.iter())?;
     clear(at);
+    b.kept.extend(Note::read(at).unwrap_or_default().aside);
     Note::of(&b).write(&new)?;
     let _ = (watch.step)(Step::Placed);
     Ok(b)
@@ -827,15 +1110,17 @@ fn add(at: &Places, watch: &Watch, stage: &Path, found: &Found, mut b: Brought) 
 
 /// Without the old data. They can still come later.
 pub fn begin_empty(at: &Places) -> Result<(), Trouble> {
-    let _lock = lock(at)?;
+    let _lock = lock(at, WAIT)?;
     clear(at);
     if state(at) != State::First {
         return Ok(());
     }
     // It must not be there without its note, or the person is asked again.
     has_new(at)?;
-    let stage = at.support.join(format!("{TRY}{}", std::process::id()));
-    let r = DirBuilder::new().mode(0o700).create(&stage).and_then(|()| Note::default().write(&stage)).and_then(|()| place(&stage, &at.new()));
+    let r = begin(at).and_then(|stage| {
+        Note::default().write(&stage)?;
+        place(&stage, &at.new())
+    });
     clear(at);
     // Someone made it in between: then there are new data.
     r?;
@@ -845,7 +1130,11 @@ pub fn begin_empty(at: &Places) -> Result<(), Trouble> {
 
 /// What came along, until the person has [`seen`] it.
 pub fn to_say(at: &Places) -> Option<Brought> {
-    let Note { files, kept, left, damaged, .. } = Note::read(at).filter(|n| n.done && !n.seen)?;
+    let Note { done, files, kept, left, damaged, aside, .. } = Note::read(at).filter(|n| !n.seen)?;
+    if !done {
+        // Nothing came, but something of theirs was found again.
+        return (!aside.is_empty()).then(|| Brought { kept: aside, ..Brought::default() });
+    }
     Some(Brought { files, kept, left, damaged })
 }
 
@@ -876,7 +1165,7 @@ pub fn at_start(at: &Places, watch: &Watch) -> Start {
         };
     }
     // Copies that a crash left when the person asked for them later.
-    if !leftovers(at).is_empty() && let Ok(_lock) = lock(at) {
+    if !leftovers(at).is_empty() && let Ok(_lock) = lock(at, 0) {
         clear(at);
     }
     to_say(at).map_or(Start::Go, Start::Say)
@@ -909,6 +1198,8 @@ pub enum Answer {
     Again,
     /// Begin empty.
     Empty,
+    /// End the app; only of [`show_later`].
+    Quit,
 }
 
 /// The buttons.
@@ -920,6 +1211,8 @@ pub fn label(a: Answer, zh: bool) -> &'static str {
         (Answer::Seen, false) => "OK",
         (Answer::Again, false) => "Try Again",
         (Answer::Empty, false) => "Start Empty",
+        (Answer::Quit, true) => "結束 OpenWhy",
+        (Answer::Quit, false) => "Quit OpenWhy",
     }
 }
 

@@ -3,7 +3,7 @@
 
 use egui::{Align, Button, FontFamily, FontId, Frame, Label, Layout, Margin, RichText, ScrollArea, Ui, vec2};
 
-use super::{Answer, Brought, Note, Places, Start, Trouble, label};
+use super::{Answer, Brought, Note, Places, Start, Trouble, is_aside, label};
 
 /// What files are to the person, each once, in this order. Never a name of a file.
 fn kinds(files: &[String], zh: bool) -> String {
@@ -47,11 +47,22 @@ pub fn words(b: &Brought, zh: bool) -> String {
         }
     };
     let k = |files: &[String]| kinds(files, zh);
+    let (aside, kept): (Vec<String>, Vec<String>) = b.kept.iter().cloned().partition(|f| is_aside(f));
+    let own = (
+        format!("上次中斷時你剛寫的內容找回來了。因為原本的檔案後來又改過，所以另外存在 OpenWhy 的資料夾，沒有蓋掉任何東西：{} 個檔案，名稱裡有「own」。位置是 ~/Library/Application Support/OpenWhy。", aside.len()),
+        format!("What you had just written when it was interrupted was found again. Its file has changed since, so it was saved as a separate file and nothing was replaced: {} in the OpenWhy folder, with \"own\" in the name: ~/Library/Application Support/OpenWhy.", aside.len()),
+    );
+    if b.files.is_empty() && kept.is_empty() && !aside.is_empty() {
+        say(true, "找回了你寫的內容".into(), "What You Wrote Was Found Again".into());
+        say(true, own.0, own.1);
+        return all.join("\n");
+    }
     let came = !b.files.is_empty();
-    say(came, "已經把 OpenIV 的資料帶過來了".into(), "Your OpenIV Data Are Here".into());
+    say(came,"已經把 OpenIV 的資料帶過來了".into(), "Your OpenIV Data Are Here".into());
     say(!came, "OpenIV 的資料不需要帶過來".into(), "Nothing Had to Come from OpenIV".into());
     say(came, format!("帶過來的：{}。", k(&b.files)), format!("What came along: {}.", k(&b.files)));
-    say(!b.kept.is_empty(), format!("OpenWhy 已經有自己的，所以沒有覆蓋：{}。", k(&b.kept)), format!("OpenWhy already has its own, so these were not replaced: {}.", k(&b.kept)));
+    say(!kept.is_empty(), format!("OpenWhy 已經有自己的，所以沒有覆蓋：{}。", k(&kept)), format!("OpenWhy already has its own, so these were not replaced: {}.", k(&kept)));
+    say(!aside.is_empty(), own.0, own.1);
     say(!b.damaged.is_empty(), format!("原本就損壞、讀不出來，照原樣帶過來的：{}。", k(&b.damaged)), format!("Damaged before, so they can't be read; they came along as they are: {}.", k(&b.damaged)));
     say(!b.left.is_empty(), format!("沒有帶過來的連結或特殊檔案：{} 個。", b.left.len()), format!("Links or special files that did not come along: {}.", b.left.len()));
     // Then it may have come from there.
@@ -63,10 +74,49 @@ pub fn words(b: &Brought, zh: bool) -> String {
     all.join("\n")
 }
 
-/// What went wrong, that nothing is lost, and what they can do. The first line is
-/// the title.
+/// What went wrong at the start of the app, that nothing is lost, and what they can
+/// do. The first line is the title.
 pub fn trouble_words(trouble: Trouble, zh: bool) -> String {
+    // Only where it is possible.
+    let empty = match (trouble, zh) {
+        (Trouble::Another, _) => "",
+        (Trouble::Link, true) => "\n如果連結是 OpenIV 那個，也可以先用空的開始，之後再到設定裡把資料帶過來。如果是 OpenWhy，就要先換回真的資料夾。",
+        (Trouble::Link, false) => "\nIf OpenIV is the link, you can also start empty and bring the data over later, in Settings. If it is OpenWhy, the real folder has to be there first.",
+        (Trouble::Denied, true) => "\n如果只是讀不到 OpenIV 的資料，可以先用空的開始，之後再到設定裡帶過來。",
+        (Trouble::Denied, false) => "\nIf it is only OpenIV's data that can't be read, you can also start empty and bring them over later, in Settings.",
+        (Trouble::Full, true) => "\n只要還有一點空間，也可以先用空的開始，之後再到設定裡把資料帶過來。",
+        (Trouble::Full, false) => "\nIf there is a little space left, you can also start empty and bring the data over later, in Settings.",
+        (Trouble::Disk(_), true) => "\n只要磁碟還能寫入，也可以先用空的開始，之後再到設定裡把資料帶過來。",
+        (Trouble::Disk(_), false) => "\nIf the disk can still be written to, you can also start empty and bring the data over later, in Settings.",
+        (_, true) => "\n你也可以先用空的開始，之後再到設定裡把資料帶過來。",
+        (_, false) => "\nYou can also start empty and bring the data over later, in Settings.",
+    };
+    let cause = cause(trouble, zh);
+    if zh {
+        format!("{cause}\nOpenIV 的資料都還在原處，沒有遺失，也沒有改動。{empty}")
+    } else {
+        format!("{cause}\nOpenIV's data are still there: nothing is lost or changed.{empty}")
+    }
+}
+
+/// The same for data that were to come later, from the settings window. `quit`:
+/// [`super::must_quit`]; else nothing was changed.
+pub fn later_words(trouble: Trouble, quit: bool, zh: bool) -> String {
+    let cause = cause(trouble, zh);
+    match (quit, zh) {
+        (true, true) => format!("{cause}\n可能已經補了一部分。再試一次會接著補完，不會蓋掉你在 OpenWhy 寫的內容。OpenIV 的資料沒有改動。\n在重新打開之前，OpenWhy 不會再存任何東西，以免蓋掉剛帶過來的。你也可以現在結束，重新打開後再到設定裡接著補。"),
+        (true, false) => format!("{cause}\nSome of it may have come already. Trying again adds the rest and replaces nothing you wrote in OpenWhy. OpenIV's data are unchanged.\nUntil it is opened again, OpenWhy no longer saves anything, so that nothing that came is overwritten. You can also quit now, open it again and go on in Settings."),
+        (false, true) => format!("{cause}\n這次還沒有帶任何東西過來。OpenIV 和 OpenWhy 的資料都沒有改動。"),
+        (false, false) => format!("{cause}\nNothing was brought over this time. The data of OpenIV and OpenWhy are unchanged."),
+    }
+}
+
+fn cause(trouble: Trouble, zh: bool) -> String {
     let (z, e) = match trouble {
+        Trouble::Another => (
+            "另一個 OpenWhy 也開著\n它可能正在帶資料過來，或正在存檔。請等它做完並結束它，只留下這一個，再試一次。",
+            "Another OpenWhy Is Open\nIt may be bringing the data over just now, or saving something. Let it finish and quit it, so that only this one is open, then try again.",
+        ),
         Trouble::Running => (
             "OpenIV 還開著\n請先結束 OpenIV，再按「再試一次」。這樣才不會漏掉它還沒存好的資料。",
             "OpenIV Is Still Open\nQuit OpenIV, then click Try Again, so that nothing it hasn't saved yet is missed.",
@@ -101,11 +151,7 @@ pub fn trouble_words(trouble: Trouble, zh: bool) -> String {
         (Trouble::Disk(n), false) => format!(" (Error {n})"),
         _ => String::new(),
     };
-    if zh {
-        format!("{z}{number}\nOpenIV 的資料都還在原處，沒有遺失，也沒有改動。\n你也可以先用空的開始，之後再到設定裡把資料帶過來。")
-    } else {
-        format!("{e}{number}\nOpenIV's data are still there: nothing is lost or changed.\nYou can also start empty and bring the data over later, in Settings.")
-    }
+    format!("{}{number}", if zh { z } else { e })
 }
 
 /// Where a key of one's own is needed: that it has to be saved once more. None if
@@ -121,12 +167,21 @@ pub fn key_words(at: &Places, saved: bool, zh: bool) -> Option<String> {
 /// follows from the answer is up to who calls it. It fills the window; the
 /// buttons stay in sight, and the text above them scrolls.
 pub fn show(ui: &mut Ui, start: &Start, zh: bool) -> Option<Answer> {
-    // The first one is what most want.
-    let (text, answers): (String, &[Answer]) = match start {
-        Start::Go => return None,
-        Start::Say(b) => (words(b, zh), &[Answer::Seen]),
-        Start::Stuck(t) => (trouble_words(*t, zh), &[Answer::Again, Answer::Empty]),
-    };
+    match start {
+        Start::Go => None,
+        Start::Say(b) => page(ui, &words(b, zh), &[Answer::Seen], zh),
+        Start::Stuck(Trouble::Another) => page(ui, &trouble_words(Trouble::Another, zh), &[Answer::Again], zh),
+        Start::Stuck(t) => page(ui, &trouble_words(*t, zh), &[Answer::Again, Answer::Empty], zh),
+    }
+}
+
+/// The same when old data were to come later and didn't: [`later_words`].
+pub fn show_later(ui: &mut Ui, trouble: Trouble, quit: bool, zh: bool) -> Option<Answer> {
+    page(ui, &later_words(trouble, quit, zh), &[Answer::Again, if quit { Answer::Quit } else { Answer::Seen }], zh)
+}
+
+/// The first answer is what most want.
+fn page(ui: &mut Ui, text: &str, answers: &[Answer], zh: bool) -> Option<Answer> {
     let mut answer = None;
     egui::Panel::bottom("moving-answers").frame(Frame::NONE.inner_margin(Margin::symmetric(20, 14))).show(ui, |ui| {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
