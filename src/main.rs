@@ -12,6 +12,7 @@ mod interview;
 mod live;
 mod look;
 mod mixer;
+mod moving;
 mod outlatency;
 mod play;
 mod probe;
