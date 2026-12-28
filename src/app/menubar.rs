@@ -73,8 +73,16 @@ impl Target {
     }
 }
 
+/// Whether what runs from this bundle gets an icon in the menu bar. macOS keeps
+/// a switch in System Settings for every program that ever put one there, so a
+/// build run from `target` would leave one more each time.
+fn has_icon(bundle: &str) -> bool {
+    bundle.trim_end_matches('/').ends_with(".app")
+}
+
 pub struct MenuBar {
-    status: Retained<NSStatusItem>,
+    /// None outside the app. The menu is there all the same.
+    status: Option<Retained<NSStatusItem>>,
     record: Retained<NSMenuItem>,
     pause: Retained<NSMenuItem>,
     reveal: Retained<NSMenuItem>,
@@ -110,7 +118,8 @@ impl MenuBar {
             }
             it
         };
-        let status = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
+        let status = has_icon(&NSBundle::mainBundle().bundlePath().to_string())
+            .then(|| NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength));
         let menu = NSMenu::new(mtm);
         menu.setAutoenablesItems(false);
         let mut fixed = vec![];
@@ -140,16 +149,22 @@ impl MenuBar {
         menu.addItem(&hotkey);
         fixed.push((item("Quit OpenIV", Some(sel!(quit:)), "q"), "Quit OpenIV"));
         menu.addItem(&fixed[fixed.len() - 1].0);
-        status.setMenu(Some(&menu));
+        if let Some(status) = &status {
+            status.setMenu(Some(&menu));
+        }
         let mut mb = MenuBar { status, record, pause, reveal, replay, hotkey, fixed, hotkey_ok: true, _target: target, last: None };
         mb.update(&View { recording: false, paused: false, finishing: false, clock: "", has_last: false, replay: false });
         mb
     }
 
+    fn button(&self, mtm: MainThreadMarker) -> Option<Retained<NSStatusBarButton>> {
+        self.status.as_ref()?.button(mtm)
+    }
+
     /// Open the status item's menu (REC_SHOW_MENU, for screenshots).
     pub fn pop_up(&self) {
         if let Some(mtm) = MainThreadMarker::new()
-            && let Some(b) = self.status.button(mtm)
+            && let Some(b) = self.button(mtm)
         {
             unsafe { b.performClick(None) };
         }
@@ -177,7 +192,7 @@ impl MenuBar {
 
     pub fn title(&self) -> Option<String> {
         let mtm = MainThreadMarker::new()?;
-        self.status.button(mtm).map(|b| b.title().to_string())
+        self.button(mtm).map(|b| b.title().to_string())
     }
 
     pub fn update(&mut self, v: &View) {
@@ -199,7 +214,7 @@ impl MenuBar {
         self.reveal.setEnabled(v.has_last);
         self.replay.setEnabled(v.replay);
         let Some(mtm) = MainThreadMarker::new() else { return };
-        let Some(button) = self.status.button(mtm) else { return };
+        let Some(button) = self.button(mtm) else { return };
         let (symbol, title, red) = if v.finishing {
             ("record.circle", format!(" {}", t("Saving…")), false)
         } else if v.paused {
@@ -284,4 +299,22 @@ pub fn install_main_menu(mtm: MainThreadMarker) -> Retained<Target> {
     app.setMainMenu(Some(&main));
     app.setWindowsMenu(Some(&win_menu));
     target
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_app_puts_an_icon_in_the_menu_bar() {
+        assert!(has_icon("/Applications/OpenIV.app"));
+        assert!(has_icon("/Users/me/Applications/OpenIV.app/"));
+        // `cargo run`, a check, or a copy beside the app.
+        assert!(!has_icon("/Users/me/openiv/target/release"));
+        assert!(!has_icon("/Users/me/openiv/target/release/deps"));
+        assert!(!has_icon("/Applications"));
+        assert!(!has_icon(""));
+        // And so none is put there by these checks.
+        assert!(!has_icon(&NSBundle::mainBundle().bundlePath().to_string()));
+    }
 }
