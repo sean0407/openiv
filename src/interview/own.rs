@@ -148,7 +148,7 @@ impl Own {
         let s = self.gate.mine(s);
         self.total += s.len();
         match &self.ear {
-            Some(e) if !s.is_empty() => e.send(s.iter().flat_map(|v| v.to_le_bytes()).collect()),
+            Some(e) if !s.is_empty() => e.send(&s),
             _ => Ok(()),
         }
     }

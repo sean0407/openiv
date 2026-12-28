@@ -135,3 +135,19 @@ pub fn unregister(id: u32) {
         })
     });
 }
+
+/// What the log says if the shortcut is taken by another app.
+pub fn failed(code: i32, icon: bool) -> String {
+    let instead = if icon { "the menu or the window instead" } else { "the red button in the window instead" };
+    format!("rec: could not register ⇧⌘R (error {code}); use {instead}")
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn without_an_icon_nobody_is_sent_to_its_menu() {
+        assert!(super::failed(-9878, true).contains("use the menu or the window"));
+        let out = super::failed(-9878, false);
+        assert!(!out.contains("menu") && out.contains("-9878") && out.contains("the red button in the window"), "{out}");
+    }
+}

@@ -1,5 +1,30 @@
 //! Claude's Messages API, streamed, over macOS's own networking; and the API
 //! key, which is only ever in the login keychain.
+//!
+//! Why a call failed goes to the window, so a [`Trouble`] says one of these, a key
+//! for `i18n`, and never the API's own words, a status number or the system's:
+//!
+//! ```text
+//! Claude is busy. Try again in a moment.
+//! Claude 現在忙線，請稍後再試。
+//! The Claude account's credit or limit is used up. Look in Claude Console.
+//! Claude 帳戶的額度用完了，請到 Claude Console 查看。
+//! Claude doesn't take this API key. Save another one.
+//! 這把 API 金鑰不能用，請換一把再儲存。
+//! There is no connection to Claude. Check the network and try again.
+//! 連不上 Claude，請檢查網路後再試。
+//! Claude couldn't do this. Try again later.
+//! Claude 沒辦法處理這一次，請稍後再試。
+//! ```
+//!
+//! - Busy: 429 and 5xx, and an "error" in the stream. The account: 402, whatever
+//!   has the code "enforced_spend_limit_reached", and a 400 that speaks of "credit
+//!   balance" or "usage limits". The key: 401 and 403. The connection: every error
+//!   of the network, and an answer that breaks off. The last one is for the rest.
+//! - Whether it may be tried again (`Later`) or not (`Never`) is as before.
+//! - The status may go to the log for whoever looks for a mistake, without the
+//!   API's words: they may repeat what was sent.
+//! - Whoever shows it translates it: also `Ai::Failed` and `Ai::Stopped`.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -15,6 +40,13 @@ use objc2_foundation::*;
 use serde_json::Value;
 
 use super::budget::Usage;
+
+/// What a `Trouble` says.
+const BUSY: &str = "Claude is busy. Try again in a moment.";
+const ACCOUNT: &str = "The Claude account's credit or limit is used up. Look in Claude Console.";
+const THE_KEY: &str = "Claude doesn't take this API key. Save another one.";
+const NO_CONNECTION: &str = "There is no connection to Claude. Check the network and try again.";
+const OTHER: &str = "Claude couldn't do this. Try again later.";
 
 /// Why a call failed, and what that means for the next one.
 #[derive(Clone, Debug, PartialEq)]
@@ -126,7 +158,7 @@ impl Client {
         let (tx, rx) = channel();
         self.calls.lock().unwrap().insert(task.taskIdentifier(), tx);
         task.resume();
-        Call { task, rx, buf: vec![], usage: None, reached: false, stop: None }
+        Call { task, rx, buf: vec![], streamed: body["stream"] == true, usage: None, reached: false, stop: None }
     }
 }
 
@@ -141,6 +173,8 @@ pub struct Call {
     task: Retained<NSURLSessionDataTask>,
     rx: Receiver<Raw>,
     buf: Vec<u8>,
+    /// It comes bit by bit, and not all at once in the end.
+    streamed: bool,
     /// As far as the API has said.
     pub usage: Option<Usage>,
     /// It may have reached the API, so it may cost something.
@@ -163,7 +197,9 @@ impl Call {
                 Raw::Bytes(200, b) => {
                     self.reached = true;
                     self.buf.extend(b);
-                    while let Some(n) = self.buf.iter().position(|b| *b == b'\n') {
+                    while self.streamed
+                        && let Some(n) = self.buf.iter().position(|b| *b == b'\n')
+                    {
                         let line: Vec<u8> = self.buf.drain(..=n).collect();
                         if let Some(o) = self.line(&String::from_utf8_lossy(&line)) {
                             let last = matches!(o, Out::Done(_) | Out::Failed(_));
@@ -176,16 +212,28 @@ impl Call {
                 }
                 // The body of an error.
                 Raw::Bytes(_, b) => self.buf.extend(b),
-                Raw::End(200, _, None) => out.push(Out::Failed(later("the answer broke off"))),
+                Raw::End(200, _, None) if !self.streamed => out.push(self.whole()),
+                Raw::End(200, _, None) => out.push(Out::Failed(later(NO_CONNECTION))),
                 Raw::End(status, wait, None) => out.push(Out::Failed(refused(status, wait, &self.buf))),
                 Raw::End(status, _, Some((code, words))) => {
+                    eprintln!("rec: interview: no connection to Claude: {words} ({code})");
                     // Not connected, no such host, can't connect: never sent.
                     self.reached = status != 0 || !matches!(code, -1009 | -1003 | -1004);
-                    out.push(Out::Failed(later(&words)));
+                    out.push(Out::Failed(later(NO_CONNECTION)));
                 }
             }
         }
         out
+    }
+
+    /// An answer that wasn't streamed. Its text is of no use to anybody yet.
+    fn whole(&mut self) -> Out {
+        let v: Value = serde_json::from_slice(&self.buf).unwrap_or_default();
+        if v["type"] != "message" {
+            return Out::Failed(later(NO_CONNECTION));
+        }
+        self.count(&v["usage"]);
+        Out::Done(v["stop_reason"].as_str().unwrap_or_default().into())
     }
 
     /// A line of the event stream; "event:" lines say nothing more.
@@ -199,7 +247,7 @@ impl Call {
                 self.stop = v["delta"]["stop_reason"].as_str().map(Into::into);
             }
             "message_stop" => return Some(Out::Done(self.stop.take().unwrap_or_default())),
-            "error" => return Some(Out::Failed(later(v["error"]["message"].as_str().unwrap_or("error")))),
+            "error" => return Some(Out::Failed(later(BUSY))),
             _ => {}
         }
         None
@@ -228,8 +276,18 @@ fn later(why: &str) -> Trouble {
 fn refused(status: u16, wait: Option<u64>, body: &[u8]) -> Trouble {
     let v: Value = serde_json::from_slice(body).unwrap_or_default();
     let e = &v["error"];
-    let why = format!("{} ({status})", e["message"].as_str().unwrap_or("Claude refused"));
+    // Not its words: they may repeat what was sent.
+    eprintln!("rec: interview: Claude refused ({status})");
     let spent = e["details"]["error_code"] == "enforced_spend_limit_reached";
+    let words = e["message"].as_str().unwrap_or("").to_lowercase();
+    let why = match status {
+        _ if spent || status == 402 => ACCOUNT,
+        400 if words.contains("credit balance") || words.contains("usage limits") => ACCOUNT,
+        401 | 403 => THE_KEY,
+        429 | 500.. => BUSY,
+        _ => OTHER,
+    }
+    .to_string();
     match status {
         429 | 500.. if !spent => Trouble::Later(Duration::from_secs(wait.unwrap_or(2).clamp(1, 300)), why),
         _ => Trouble::Never(why),
@@ -358,7 +416,45 @@ mod tests {
         ] {
             assert_eq!(matches!(refused(status, None, &b), Trouble::Never(_)), good, "{status}");
         }
-        assert_eq!(refused(429, Some(7), b"{}"), Trouble::Later(Duration::from_secs(7), "Claude refused (429)".into()));
+        assert!(matches!(refused(429, Some(7), b"{}"), Trouble::Later(d, _) if d == Duration::from_secs(7)));
+    }
+
+    /// The words of the contract at the top: the key, and the Chinese below it.
+    fn words() -> Vec<(&'static str, &'static str)> {
+        let head = include_str!("claude.rs").split("use std::").next().unwrap();
+        let block = head.split("//! ```text\n").nth(1).unwrap().split("//! ```").next().unwrap();
+        let lines: Vec<&str> = block.lines().map(|l| l.trim_start_matches("//!").trim()).collect();
+        assert_eq!(lines.len(), 10);
+        lines.chunks(2).map(|c| (c[0], c[1])).collect()
+    }
+
+    #[test]
+    fn why_it_failed_is_said_in_plain_words() {
+        let all = words();
+        for (en, zh) in &all {
+            assert_eq!(crate::i18n::translate(true, en), *zh);
+        }
+        let [busy, account, key, _, other] = [0, 1, 2, 3, 4].map(|i| all[i].0);
+        let body = |t: &str| format!(r#"{{"type":"error","error":{t}}}"#).into_bytes();
+        for (status, b, says) in [
+            (429, body(r#"{"message":"slow down"}"#), busy),
+            (529, body(r#"{"message":"Overloaded"}"#), busy),
+            (529, vec![], busy),
+            (500, b"<html>".to_vec(), busy),
+            (503, vec![], busy),
+            (429, body(r#"{"message":"You have reached","details":{"error_code":"enforced_spend_limit_reached"}}"#), account),
+            (400, body(r#"{"message":"You have reached your specified API usage limits"}"#), account),
+            (400, body(r#"{"message":"Your credit balance is too low to access the API"}"#), account),
+            (402, vec![], account),
+            (401, body(r#"{"message":"invalid x-api-key"}"#), key),
+            (403, body(r#"{"message":"not allowed"}"#), key),
+            (400, body(r#"{"message":"messages: text is empty"}"#), other),
+            (413, vec![], other),
+            (302, vec![], other),
+        ] {
+            let (Trouble::Later(_, why) | Trouble::Never(why)) = refused(status, None, &b);
+            assert_eq!(why, says, "{status}");
+        }
     }
 
     /// Only for the test below, in a process of its own.

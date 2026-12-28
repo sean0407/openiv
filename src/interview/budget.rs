@@ -126,6 +126,10 @@ impl Book {
         Some(Reserved { month, dollars })
     }
 
+    fn reserve_extra(&mut self, dollars: f64, after: f64, month: String) -> Option<Reserved> {
+        if self.spent_in(&month) + dollars + after > self.limit { None } else { self.reserve(dollars, month) }
+    }
+
     fn settle(&mut self, r: Reserved, dollars: f64) {
         // A new month began meanwhile: it isn't the old one's file any more.
         if self.month == r.month {
@@ -137,6 +141,12 @@ impl Book {
 /// Room for a call that costs at most `dollars`; None if the limit is in the way.
 pub fn reserve(path: &Path, dollars: f64) -> Result<Option<Reserved>> {
     Ok(Book::update(path, |b| b.reserve(dollars, month()))?.1)
+}
+
+/// The same for a call that nobody would miss: only if there is still room for
+/// one of `after` dollars then.
+pub fn reserve_extra(path: &Path, dollars: f64, after: f64) -> Result<Option<Reserved>> {
+    Ok(Book::update(path, |b| b.reserve_extra(dollars, after, month()))?.1)
 }
 
 /// The call is over and cost `dollars`. Returns what the month has cost.
@@ -167,6 +177,17 @@ impl Purse {
             n.0 += dollars;
         }
         n.1.is_none()
+    }
+
+    /// The same for a call that nobody would miss: only if there is still room
+    /// for one of `after` dollars then. If not, nothing was refused.
+    pub fn reserve_extra(&self, dollars: f64, after: f64) -> bool {
+        let mut n = self.now.lock().unwrap();
+        let room = n.1.is_none() && n.0 + dollars + after <= self.most;
+        if room {
+            n.0 += dollars;
+        }
+        room
     }
 
     /// A call that had room for `reserved` is over and cost `dollars`.

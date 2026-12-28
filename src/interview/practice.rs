@@ -26,6 +26,12 @@ const MODEL: Model = Model::Sonnet;
 pub struct Shown {
     pub questions: Vec<String>,
     pub at: usize,
+    /// When the turn of each question came that had one, the first one's too:
+    /// always `at` + 1 of them. In seconds since the listening began, as
+    /// `Line::start`; 0 before that. Not when its sound is ready, and not
+    /// anew when it is said again. The first one's is when it is said: what
+    /// comes before it is no answer.
+    pub asked: Vec<f64>,
     pub speaking: bool,
     /// Not in tests.
     pub aloud: bool,
@@ -168,9 +174,18 @@ pub fn ask(log: &Mutex<Log>, ready: Ready, to: SyncSender<Sound>, stop: &AtomicB
         let mut s: Vec<f32> = sound.iter_mut().flat_map(|(s, _)| s.by_ref().take(step)).collect();
         let speaking = !s.is_empty();
         s.resize(step, 0.0);
-        if let Some(p) = &mut log.lock().unwrap().practice {
+        let mut l = log.lock().unwrap();
+        let now = l.since.map_or(0.0, |s| s.elapsed().as_secs_f64());
+        if let Some(p) = &mut l.practice {
             p.speaking = speaking;
+            if let [first] = &mut p.asked[..]
+                && speaking
+                && *first == 0.0
+            {
+                *first = now;
+            }
         }
+        drop(l);
         if to.send(Sound::Samples(s)).is_err() {
             break;
         }

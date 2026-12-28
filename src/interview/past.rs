@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use super::Line;
 use super::budget::write_private;
 use super::review::Review;
+use super::score::Score;
 
 /// Longer than this and it's time to think about deleting it.
 const OLD_DAYS: i64 = 30;
@@ -24,6 +25,8 @@ pub struct Past {
     pub practice: bool,
     pub lines: Vec<Line>,
     pub review: Option<Review>,
+    /// Of a practice.
+    pub score: Option<Score>,
 }
 
 impl Past {
@@ -86,6 +89,7 @@ pub fn samples() -> Vec<Past> {
             practice: days == 3,
             lines: vec![words(Who::Them, "請介紹一個你負責過的專案，遇到什麼困難，最後結果怎麼樣？", 1.0), words(Who::Me, "我負責 RAG 客服系統，一開始錯誤率有 12%，後來加上重新排序和離線評估，降到 3%。", 8.0)],
             review: None,
+            score: None,
         })
         .into()
 }
@@ -103,9 +107,18 @@ pub fn save(path: &Path, p: &Past) -> Result<()> {
 
 /// Its review; nothing if it was deleted since.
 pub fn reviewed(path: &Path, r: &Review) -> Result<()> {
+    add(path, |p| p.review = Some(r.clone()))
+}
+
+/// Its score, likewise.
+pub fn scored(path: &Path, s: &Score) -> Result<()> {
+    add(path, |p| p.score = Some(s.clone()))
+}
+
+fn add(path: &Path, change: impl FnOnce(&mut Past)) -> Result<()> {
     let Ok(b) = std::fs::read(path) else { return Ok(()) };
     let mut p: Past = serde_json::from_slice(&b)?;
-    p.review = Some(r.clone());
+    change(&mut p);
     save(path, &p)
 }
 

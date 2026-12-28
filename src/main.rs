@@ -81,6 +81,9 @@ enum Cmd {
         /// US dollars that all of them together may cost.
         #[arg(long, requires = "batch", conflicts_with = "file")]
         max_cost: Option<f64>,
+        /// Write down how long each question took, to a new file.
+        #[arg(long, value_name = "FILE", requires = "batch", conflicts_with = "file")]
+        times: Option<PathBuf>,
         /// Cards to pick from (default: the app's).
         #[arg(long)]
         cards: Option<PathBuf>,
@@ -755,7 +758,7 @@ fn main() {
             r
         }
         Cmd::Stop => record::stop_running(),
-        Cmd::InterviewCheck { batch: Some(list), max_cost, .. } => interview::batch::run(&list, max_cost.unwrap_or(0.0)),
+        Cmd::InterviewCheck { batch: Some(list), max_cost, times, .. } => interview::batch::run(&list, max_cost.unwrap_or(0.0), times.as_deref()),
         Cmd::InterviewCheck { file, mic, cards, locale, switch, claude, .. } => {
             interview::cards::load(&cards.unwrap_or_else(interview::cards::path)).and_then(|c| interview::check(file.expect("a file or a batch"), mic, c, locale, switch, claude))
         }
@@ -811,10 +814,10 @@ mod tests {
     #[test]
     fn several_questions_need_a_limit_and_one_is_as_it_was() {
         let parse = |a: &[&str]| Cli::try_parse_from([&["openiv", "interview-check"], a].concat());
-        for good in [&["a.wav"][..], &["a.wav", "--cards", "c.json", "--mic", "m.wav", "--locale", "en-US", "--switch", "3", "--claude"], &["--batch", "l.txt", "--max-cost", "0.5"]] {
+        for good in [&["a.wav"][..], &["a.wav", "--cards", "c.json", "--mic", "m.wav", "--locale", "en-US", "--switch", "3", "--claude"], &["--batch", "l.txt", "--max-cost", "0.5"], &["--batch", "l.txt", "--max-cost", "0.5", "--times", "t.tsv"]] {
             assert!(parse(good).is_ok(), "{good:?}");
         }
-        for bad in [&[][..], &["--batch", "l.txt"], &["a.wav", "--max-cost", "1"], &["a.wav", "--batch", "l.txt", "--max-cost", "1"], &["--batch", "l.txt", "--max-cost", "1", "--locale", "en-US"]] {
+        for bad in [&[][..], &["--batch", "l.txt"], &["a.wav", "--max-cost", "1"], &["a.wav", "--times", "t.tsv"], &["--batch", "l.txt", "--times", "t.tsv"], &["a.wav", "--batch", "l.txt", "--max-cost", "1"], &["--batch", "l.txt", "--max-cost", "1", "--locale", "en-US"]] {
             assert!(parse(bad).is_err(), "{bad:?}");
         }
     }

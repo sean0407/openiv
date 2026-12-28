@@ -877,6 +877,16 @@ pub(crate) mod stand {
         over: Arc<AtomicUsize>,
         met: Arc<AtomicUsize>,
         go: Sender<()>,
+        warm: Arc<Mutex<Warm>>,
+    }
+
+    /// Calls for no words at all, which only warm up (see `pace`): what they
+    /// were, and how they are answered.
+    struct Warm {
+        asked: Vec<Value>,
+        usage: Value,
+        /// Instead of an answer; 0: never one.
+        status: Option<u16>,
     }
 
     /// Only so that a test that would never end does.
@@ -910,31 +920,54 @@ pub(crate) mod stand {
             let gone = Arc::new(Mutex::new(Some(gone).filter(|_| waits)));
             let answers = Arc::new(answers);
             let met = Arc::<AtomicUsize>::default();
+            let warm = Arc::new(Mutex::new(Warm { asked: vec![], usage: json!({"input_tokens": 0, "output_tokens": 0}), status: None }));
+            let w = warm.clone();
             let (a, o, m) = (asked.clone(), over.clone(), met.clone());
             std::thread::spawn(move || {
                 for c in s.incoming() {
                     let Ok(c) = c else { break };
                     m.fetch_add(1, Ordering::SeqCst);
-                    let (answers, a, o, gone) = (answers.clone(), a.clone(), o.clone(), gone.clone());
+                    let (answers, a, o, gone, warm) = (answers.clone(), a.clone(), o.clone(), gone.clone(), w.clone());
                     std::thread::spawn(move || {
                         let mut r = BufReader::new(c);
-                        let mut len = 0;
-                        loop {
-                            let mut l = String::new();
-                            if r.read_line(&mut l).unwrap_or(0) == 0 || l.trim().is_empty() {
-                                break;
+                        // One that only warms up is answered and leaves the
+                        // connection open for the next.
+                        let body = loop {
+                            let mut len = 0;
+                            loop {
+                                let mut l = String::new();
+                                if r.read_line(&mut l).unwrap_or(0) == 0 || l.trim().is_empty() {
+                                    break;
+                                }
+                                if let Some(n) = l.to_lowercase().strip_prefix("content-length:") {
+                                    len = n.trim().parse().unwrap();
+                                }
                             }
-                            if let Some(n) = l.to_lowercase().strip_prefix("content-length:") {
-                                len = n.trim().parse().unwrap();
+                            // One that was cancelled before all of it was here
+                            // asked nothing.
+                            let mut body = vec![0; len];
+                            if len == 0 || r.read_exact(&mut body).is_err() {
+                                return;
                             }
-                        }
-                        // One that was cancelled before all of it was here
-                        // asked nothing.
-                        let mut body = vec![0; len];
-                        if len == 0 || r.read_exact(&mut body).is_err() {
-                            return;
-                        }
-                        let body = serde_json::from_slice(&body).expect("what is asked is JSON");
+                            let body: Value = serde_json::from_slice(&body).expect("what is asked is JSON");
+                            if body["max_tokens"] != 0 {
+                                break body;
+                            }
+                            let (status, usage) = {
+                                let mut w = warm.lock().unwrap();
+                                w.asked.push(body);
+                                (w.status.unwrap_or(200), w.usage.clone())
+                            };
+                            if status == 0 {
+                                // Until they hang up.
+                                let _ = r.read(&mut [0]);
+                                return;
+                            }
+                            let said = if status == 200 { json!({"type": "message", "content": [], "stop_reason": "max_tokens", "usage": usage}) } else { json!({}) }.to_string();
+                            if r.get_mut().write_all(format!("HTTP/1.1 {status} So\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{said}", said.len()).as_bytes()).is_err() {
+                                return;
+                            }
+                        };
                         let n = {
                             let mut a = a.lock().unwrap();
                             a.push(body);
@@ -943,6 +976,11 @@ pub(crate) mod stand {
                         let (now, later) = answers[n.min(answers.len() - 1)].clone();
                         let wait = if n == 0 { gone.lock().unwrap().take() } else { None };
                         let mut c = r.into_inner();
+                        // "HTTP 529": nothing but that.
+                        if let Some(status) = now.strip_prefix("HTTP ") {
+                            let _ = c.write_all(format!("HTTP/1.1 {status} No\r\nconnection: close\r\ncontent-length: 2\r\n\r\n{{}}").as_bytes());
+                            return;
+                        }
                         let ev = |v: Value| format!("data: {v}\n\n");
                         let text = |t: &str| ev(json!({"type": "content_block_delta", "delta": {"type": "text_delta", "text": t}}));
                         let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n".to_string();
@@ -958,7 +996,19 @@ pub(crate) mod stand {
                     });
                 }
             });
-            Stand { url, book, asked, over, met, go }
+            Stand { url, book, asked, over, met, go, warm }
+        }
+
+        /// How it answers a call that only warms up: what that used, or a
+        /// status (0: it never answers).
+        pub fn warms(&self, usage: Value, status: Option<u16>) {
+            let mut w = self.warm.lock().unwrap();
+            (w.usage, w.status) = (usage, status);
+        }
+
+        /// The calls that only warmed up. They aren't among `asked`.
+        pub fn warmed(&self) -> Vec<Value> {
+            self.warm.lock().unwrap().asked.clone()
         }
 
         /// The key is made up.

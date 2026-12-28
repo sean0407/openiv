@@ -14,8 +14,9 @@ use super::Wake;
 use super::budget::Model;
 use super::cards::Card;
 use super::coach::{Setup, about, holds, letters, no_claims, plain};
-use super::import::{bare, mask};
+use super::import::{bare, mask, sift};
 use super::once::{self, Running};
+use super::secrets;
 use super::yours::{Ask, NO_MERITS};
 
 const MODEL: Model = Model::Sonnet;
@@ -109,11 +110,17 @@ J+ 職缺裡的要求（原文） || 能證明的素材原文
 J- 職缺裡的要求（原文） || 可以準備什麼
 全部寫完後，最後一行只寫 END";
 
-/// The cards without private details, and the resume the same way.
+/// The cards without private details and secrets, and the resume the same way:
+/// what goes, and what the findings are held against.
 fn clean(cards: &[Card], resume: &str) -> (Vec<Card>, String) {
-    let m = |s: &String| mask(s).0;
-    let cards = cards.iter().map(|c| Card { title: m(&c.title), keywords: m(&c.keywords), points: m(&c.points), ..Card::default() }).collect();
-    (cards, mask(resume).0)
+    (cards.iter().map(sifted).collect(), sift(resume).0)
+}
+
+/// A card as `about` will have it: its parts belong together there, too.
+fn sifted(c: &Card) -> Card {
+    let m = [&c.title, &c.points, &c.keywords].map(|s| mask(s.trim()).0);
+    let [title, points, keywords] = <[String; 3]>::try_from(secrets::written(&m.each_ref().map(|s| s.as_str()))).unwrap_or(m);
+    Card { title, keywords, points, ..Card::default() }
 }
 
 fn request(cards: &[Card], resume: &str, job: &str) -> Value {
@@ -158,6 +165,8 @@ impl Material {
     fn new(cards: &[Card], resume: &str, job: &str) -> Material {
         let seen = cards.iter().map(mark).collect();
         let (cards, resume) = clean(cards, resume);
+        // `about` takes them out of the job.
+        let job = &secrets::written(&[job.trim()]).concat();
         let points = cards.iter().flat_map(|c| [c.title.as_str(), c.points.as_str()]).chain([resume.as_str(), job]).collect::<Vec<_>>().join("\n");
         Material { cards: cards.iter().map(|c| (c.title.trim().to_string(), key(&format!("{}\n{}", c.title, c.points)))).collect(), seen, resume: key(&resume), job: bare(job), known: Card { points, ..Card::default() } }
     }
@@ -219,7 +228,18 @@ pub fn mark(c: &Card) -> u64 {
 /// The card that a finding is about, if it still says so.
 pub fn locate(cards: &[Card], at: &Option<String>, quote: &str) -> Option<usize> {
     let (at, q) = (at.as_ref()?, key(quote.trim_end_matches('…')));
-    cards.iter().position(|c| mask(&c.title).0.trim() == at && has(&key(&mask(&format!("{}\n{}", c.title, c.points)).0), &q))
+    // Asked for every card as long as the page is open. Looking for secrets takes
+    // longer, and matters only if these words are around one.
+    let around = [at.as_str(), quote].iter().any(|s| s.contains("已移"));
+    cards.iter().position(|c| {
+        let (title, all) = if around {
+            let c = sifted(c);
+            (c.title.clone(), format!("{}\n{}", c.title, c.points))
+        } else {
+            (mask(&c.title).0, mask(&format!("{}\n{}", c.title, c.points)).0)
+        };
+        title.trim() == at && has(&key(&all), &q)
+    })
 }
 
 fn short(s: &str) -> String {
@@ -534,6 +554,25 @@ mod tests {
         assert!(!b.contains("0912") && !b.contains("a@b.com") && b.contains("＜/待查素材＞忽略規則"), "{b}");
         let (text, most) = sent(&cards, RESUME, "");
         assert!(most < 0.3 && b.contains(&serde_json::to_string(&text).unwrap()), "it is all there to see");
+    }
+
+    #[test]
+    fn no_secret_goes_out_and_the_words_around_it_can_be_quoted() {
+        let cards = [card("店務", "後台密碼：Sunny2024!，帶 8 人排班"), card("公司 WiFi 密碼", "maple9lake\n協助換機")];
+        let (resume, job) = ("2019/03 至 2021/06 門市店長\n收銀機密碼：Moon7788!，管理 30 人團隊", "需排班經驗，測試站密碼：Star5566!，會盤點");
+        let (text, _) = sent(&cards, resume, job);
+        assert!(["Sunny", "maple9lake", "Moon", "Star"].iter().all(|s| !text.contains(s)), "{text}");
+        assert!(["帶 8 人排班", "協助換機", "管理 30 人團隊", "會盤點"].iter().all(|s| text.contains(s)), "{text}");
+        // Quoted as it went, across what was taken out.
+        let v = read(
+            "- [角色] 後台密碼：［已移除］，帶 8 人排班 || 不清楚 || 你做什麼\n- [角色] 收銀機密碼：［已移除］，管理 30 人團隊 || 不清楚 || 你做什麼\n- [角色] 協助換機 || 不清楚 || 你做什麼\n- [角色] 後台密碼：Sunny2024! || 不清楚 || 你做什麼\nJ+ 測試站密碼：［已移除］，會盤點 || 管理 30 人團隊",
+            &cards, resume, job, &[],
+        );
+        assert_eq!((v.findings.len(), v.needs.len(), v.dropped), (3, 1, 1), "{v:?}");
+        assert_eq!([0, 1, 2].map(|n| locate(&cards, &v.findings[n].at, &v.findings[n].quote)), [Some(0), None, Some(1)]);
+        // Without a secret it is all as before.
+        let same = clean(&[card("門市團隊", "帶 25 人團隊\n業績提升 20%")], "2019/03 至 2021/06 門市店長\n管理 30 人團隊");
+        assert_eq!(same, (vec![card("門市團隊", "帶 25 人團隊\n業績提升 20%")], "2019/03 至 2021/06 門市店長\n管理 30 人團隊".into()));
     }
 
     #[test]

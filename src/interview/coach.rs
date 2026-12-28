@@ -20,8 +20,9 @@ use super::budget::{self, Book, Model, Purse, Reserved, Usage};
 use super::cards::{Card, POINTS};
 use super::claude::{Call, Client, KEY, Out, Trouble};
 use super::look::Picture;
+use super::pace::{Clock, Real, SOON};
 use super::yours::NO_MERITS;
-use super::{Log, Phase, Wake};
+use super::{Log, Phase, Wake, Who};
 
 /// How the AI is doing.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -101,6 +102,8 @@ pub struct Shown {
     pub cost: f64,
     pub month: f64,
     pub warn: bool,
+    /// Something was taken out of what went for this answer. Only the first time.
+    pub private: bool,
 }
 
 /// Where it calls, and with what.
@@ -159,9 +162,29 @@ const QUIET: Duration = Duration::from_millis(900);
 /// And the words rest for this long.
 const REST: Duration = Duration::from_millis(150);
 /// With sound all the time, no new words for this long. A question mark says
-/// so sooner.
+/// so sooner: see `pause`.
 const PAUSE: Duration = Duration::from_millis(1200);
 const PAUSE_ASKED: Duration = Duration::from_millis(400);
+/// Calls that may go out early in vain, in one interview: see `pace`.
+const IN_VAIN: usize = 10;
+/// Letters that a question may still get after that: more than three minutes.
+const MORE: u64 = 1000;
+/// After this long without a call, one without words keeps Anthropic's cache,
+/// which lasts for five minutes.
+const WARM: Duration = Duration::from_secs(240);
+/// And so many of them without any new words.
+const ALONE: usize = 5;
+
+/// By their sound, if it isn't only noise, it is known better: they may only pause after the question
+/// mark, and its words come soon after that (see `pace`).
+fn pause(text: &str, sound: bool) -> Duration {
+    match text.trim_end().ends_with(['？', '?']) {
+        true if sound => QUIET,
+        true => PAUSE_ASKED,
+        false => PAUSE,
+    }
+}
+
 /// More words this soon after a question belong to it.
 const SAME: Duration = Duration::from_secs(8);
 /// And only so often: they may go on talking about something else.
@@ -213,15 +236,19 @@ pub(super) fn plain(s: &str) -> String {
     s.replace('<', "＜").replace('>', "＞")
 }
 
-/// The job and the cards, for Claude.
+/// The job and the cards, for Claude, without what is clearly a secret in them
+/// (`secrets::written`). It is done here as every call with cards or a job is made
+/// of this, and all of an interview's begin the same.
 pub(super) fn about(cards: &[Card], job: &str) -> String {
     let mut out = String::new();
     if !job.trim().is_empty() {
-        let job: String = job.trim().chars().take(super::cards::JOB_ROOM).collect();
+        // Before it is cut: a half of a key is no longer known as one.
+        let job: String = super::secrets::kept(&[job.trim()]).concat().chars().take(super::cards::JOB_ROOM).collect();
         out += &format!("<職缺>\n{}\n</職缺>\n", plain(&job));
     }
     for (i, c) in cards.iter().enumerate() {
-        let c = [&c.title, &c.keywords, &c.points, &c.missing.join("、")].map(|s| plain(s.trim()));
+        let c = in_parts(c, super::secrets::kept);
+        let c = [&c[0], &c[2], &c[1], &c[3]].map(|s| plain(s));
         out += &format!("<經歷卡 編號=\"{}\">\n標題：{}\n關鍵字：{}\n內容：\n{}\n", i + 1, c[0], c[1], c[2]);
         if !c[3].is_empty() {
             out += &format!("還沒寫清楚的：{}\n", c[3]);
@@ -231,9 +258,48 @@ pub(super) fn about(cards: &[Card], job: &str) -> String {
     out
 }
 
+/// The parts of a card that go. The title says what is below it: "WiFi 密碼" /
+/// "maple9lake".
+fn in_parts<R>(c: &Card, with: impl FnOnce(&[&str]) -> R) -> R {
+    with(&[c.title.trim(), c.points.trim(), c.keywords.trim(), c.missing.join("、").trim()])
+}
+
+/// Whether something on this card is taken out before it goes.
+pub fn card_keeps_back(c: &Card) -> bool {
+    in_parts(c, |parts| *super::secrets::kept(parts) != parts)
+}
+
+/// The same for the job.
+pub fn job_keeps_back(job: &str) -> bool {
+    *super::secrets::kept(&[job.trim()]) != [job.trim()]
+}
+
+/// `Log::talk` without what is secret or private: from all of it, before only
+/// its end goes. Who said a line is what it begins with; without the
+/// microphone it is all theirs.
+fn clean(heard: &str) -> String {
+    let (mut names, mut said) = (vec![], vec![]);
+    for l in heard.lines() {
+        let (name, who, text) = [("面試官：", Who::Them), ("求職者：", Who::Me)].into_iter().find_map(|(n, w)| Some((n, w, l.strip_prefix(n)?))).unwrap_or(("", Who::Them, l));
+        names.push(name);
+        said.push((who, text));
+    }
+    names.iter().zip(super::secrets::talk(&said)).map(|(n, l)| format!("{n}{l}")).collect::<Vec<_>>().join("\n")
+}
+
+/// Whether something that was heard isn't in what goes.
+fn hides(body: &Value, heard: &str) -> bool {
+    let content = &body["messages"][0]["content"];
+    let text = content.as_str().or_else(|| content[1]["text"].as_str()).unwrap_or_default();
+    super::secrets::marks(text) > super::secrets::marks(heard)
+}
+
+/// What goes for a question. Whoever asks for it: nothing secret or private of
+/// `heard` is in it.
 fn request(model: Model, cards: &[Card], job: &str, heard: &str, picture: Option<&Picture>) -> Value {
     let mut system = format!("{RULES}\n\n{NO_MERITS}\n\n{SKILL}\n");
     system += &about(cards, job);
+    let heard = clean(heard);
     let skip = heard.chars().count().saturating_sub(RECENT);
     let recent: String = heard.chars().skip(skip).collect();
     let mut body = json!({
@@ -259,16 +325,75 @@ fn request(model: Model, cards: &[Card], job: &str, heard: &str, picture: Option
     body
 }
 
+/// As every question begins, with nothing said and nothing to answer: see
+/// `pace`. Made from a question, so that all but what was said is the same.
+fn warming(model: Model, cards: &[Card], job: &str) -> Value {
+    let mut body = request(model, cards, job, "", None);
+    body["max_tokens"] = 0.into();
+    body["stream"] = false.into();
+    body
+}
+
 /// The most it can cost: no text has more tokens than bytes, and a picture's
 /// are known.
 fn worst(model: Model, body: &Value, picture: Option<&Picture>) -> f64 {
     let input = body.to_string().len() - picture.map_or(0, |p| p.data.len());
-    model.cost(Usage { cache_write: input as u64 + picture.map_or(0, Picture::tokens), output: MAX_TOKENS, ..Default::default() })
+    model.cost(Usage { cache_write: input as u64 + picture.map_or(0, Picture::tokens), output: output(body), ..Default::default() })
+}
+
+/// The most the longest question can cost.
+fn longest(model: Model, cards: &[Card], job: &str, picture: Option<&Picture>) -> f64 {
+    // No letter that a transcriber writes takes more bytes.
+    worst(model, &request(model, cards, job, &"字".repeat(RECENT), picture), picture)
+}
+
+/// The most tokens that may come back.
+fn output(body: &Value) -> u64 {
+    body["max_tokens"].as_u64().unwrap_or(MAX_TOKENS)
+}
+
+/// "講一次你失敗的經驗" asks without a question word. "我講一個我們的案例"
+/// doesn't: they do that themselves.
+fn asks_for_one(text: &str) -> bool {
+    let ways = ["說", "講", "聊", "談"].iter().flat_map(|v| ["次", "個", "件", "段"].map(|n| format!("{v}一{n}")));
+    let what = ["你", "您", "經驗", "經歷", "例子", "案例", "故事"];
+    let asked = |before: &str| {
+        // Who does it, as far as the sentence says. "跟我講一次" is no "我講".
+        let clause: Vec<char> = before.chars().rev().take_while(|c| c.is_alphanumeric()).collect();
+        let who = clause.iter().position(|c| "你您我他她".contains(*c));
+        who.is_none_or(|n| "你您".contains(clause[n]) || (clause[n] == '我' && clause.get(n + 1).is_some_and(|c| "跟給對向和幫".contains(*c))))
+    };
+    ways.into_iter().any(|w| text.match_indices(&w).any(|(n, _)| asked(&text[..n]) && what.iter().any(|x| text[n + w.len()..].contains(x))))
+}
+
+/// The letters that asking takes, as they are written in Taiwan.
+fn traditional(text: &str) -> String {
+    let same = |c| match c {
+        '说' => '說',
+        '讲' => '講',
+        '谈' => '談',
+        '请' => '請',
+        '个' => '個',
+        '经' => '經',
+        '验' => '驗',
+        '历' => '歷',
+        '给' => '給',
+        '对' => '對',
+        '帮' => '幫',
+        c => c,
+    };
+    text.chars().map(same).collect()
+}
+
+/// Which question to ask once more if a picture fails that takes its place:
+/// the one under way, unless nobody knows of that yet; or else the new one.
+fn replaced(before: Option<usize>, under_way: bool, early: bool, retry: bool, asked: Option<usize>) -> Option<usize> {
+    before.filter(|_| (under_way && !early) || !retry).or(asked)
 }
 
 /// Whether `text` asks something of the person.
 fn asks(text: &str) -> bool {
-    let t = text.to_lowercase();
+    let t = traditional(&text.to_lowercase());
     let zh = [
         "？", "?", "嗎", "呢", "怎麼", "怎樣", "如何", "為什麼", "為何", "什麼", "哪", "誰", "多少", "幾", "是否", "有沒有", "能不能", "可不可以", "會不會", "是不是", "談談", "聊聊", "說說", "講講", "談一談", "介紹", "說明",
         "分享", "舉例", "舉個", "描述", "想了解", "想知道", "說一下", "講一下", "聊一下", "談一下", "請說", "請講", "舉一", "請你", "請您", "麻煩你",
@@ -277,7 +402,12 @@ fn asks(text: &str) -> bool {
         "what", "how", "why", "when", "where", "which", "who", "tell me", "tell us", "describe", "explain", "walk me", "walk us", "can you", "could you", "would you", "do you", "did you", "have you", "are you", "give me", "share", "talk about", "is there", "were you", "any experience",
     ];
     let words = format!(" {} ", t.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" "));
-    zh.iter().any(|q| t.contains(q)) || en.iter().any(|q| words.contains(&format!(" {q} ")))
+    zh.iter().any(|q| t.contains(q)) || en.iter().any(|q| words.contains(&format!(" {q} "))) || asks_for_one(&t)
+}
+
+/// What was said, without what changes when words are settled.
+fn spoken(s: &str) -> String {
+    s.chars().filter(|c| c.is_alphanumeric()).collect()
 }
 
 /// Letters and digits: punctuation changes when words are settled.
@@ -497,16 +627,29 @@ fn numbers(s: &str) -> Vec<(String, Unit)> {
 
 /// Every number in `point` is on the card, counting the same thing.
 pub(super) fn holds(point: &str, card: &Card) -> bool {
+    borne_out(point, card, |_, _| false)
+}
+
+/// The same, apart from a few of something to list.
+pub(super) fn holds_or_lists(point: &str, card: &Card) -> bool {
+    borne_out(point, card, |n, unit| listed(n, unit) && !n.contains('.'))
+}
+
+fn borne_out(point: &str, card: &Card, fine: impl Fn(&str, Unit) -> bool) -> bool {
     let known = numbers(&format!("{}\n{}\n{}", card.title, card.keywords, card.points));
     let said = numbers(point);
     // "from 26 minutes to 9" are minutes too.
     let same = |unit: Unit, u: Unit| unit == Unit::Plain && said.iter().any(|(_, other)| *other == u);
-    said.iter().all(|(n, unit)| known.iter().any(|(k, u)| k == n && (unit.fits(*u) || same(*unit, *u))))
+    said.iter().all(|(n, unit)| fine(n, *unit) || known.iter().any(|(k, u)| k == n && (unit.fits(*u) || same(*unit, *u))))
 }
 
 /// A few of something to list ("兩個方向", "three steps") is no claim.
 pub(super) fn no_claims(s: &str) -> bool {
-    numbers(s).iter().all(|(n, unit)| matches!(unit, Unit::Plain | Unit::Counter('個' | '項' | '件' | '題' | '層' | '條')) && n.parse::<f64>().is_ok_and(|n| n <= 5.0))
+    numbers(s).iter().all(|(n, unit)| listed(n, *unit))
+}
+
+fn listed(n: &str, unit: Unit) -> bool {
+    matches!(unit, Unit::Plain | Unit::Counter('個' | '項' | '件' | '題' | '層' | '條')) && n.parse::<f64>().is_ok_and(|n| n <= 5.0)
 }
 
 /// Has them say something. "「有，我…」" leaves it to them.
@@ -1114,19 +1257,34 @@ impl Reading {
     }
 }
 
+/// A call, and what it may cost.
+struct Sent {
+    call: Call,
+    model: Model,
+    /// The most tokens that may come back.
+    output: u64,
+    worst: f64,
+    /// None once it is paid.
+    reserved: Option<Reserved>,
+}
+
 /// A question that Claude is on.
 struct Asking {
-    call: Call,
+    sent: Sent,
     reading: Reading,
-    reserved: Option<Reserved>,
-    worst: f64,
-    model: Model,
     /// When the words of the question ended.
     since: Instant,
     /// It has a picture that the person asked for.
     looked: bool,
     /// Another question, not more words about the one before.
     fresh: bool,
+    /// It may not be over yet, and nobody knows of this call: what had been
+    /// `spoken` then.
+    early: Option<String>,
+    /// All of the answer is here and paid, before the question was over.
+    whole: bool,
+    /// Something of what was said was left out of it.
+    private: bool,
 }
 
 /// The coach's own state, apart from what it shows.
@@ -1138,8 +1296,17 @@ struct Coach {
     log: Arc<Mutex<Log>>,
     wake: Wake,
     now: Option<Asking>,
+    /// It was said once that something didn't go.
+    said_private: bool,
+    /// The call without words.
+    warm: Option<Sent>,
+    /// When the last call began, of either kind.
+    called: Option<Instant>,
+    /// Calls without words since the last new words of anybody.
+    alone: usize,
     /// What it may cost together with others.
     purse: Option<Arc<Purse>>,
+    clock: Arc<dyn Clock>,
 }
 
 impl Coach {
@@ -1153,38 +1320,111 @@ impl Coach {
         self.finish(None)?;
         let model = Book::load(&self.book)?.model;
         let body = request(model, &self.cards, &self.job, heard, picture);
+        let private = hides(&body, heard);
         let worst = worst(model, &body, picture);
-        let Some(reserved) = budget::reserve(&self.book, worst)? else {
+        let Some(sent) = self.send(model, &body, worst, None)? else {
             self.show(|s| s.ai = Ai::Limit);
             return Ok(false);
         };
-        if self.purse.as_ref().is_some_and(|p| !p.reserve(worst)) {
-            budget::settle(&self.book, reserved, 0.0)?;
-            self.show(|s| s.ai = Ai::Limit);
-            return Ok(false);
-        }
-        self.now = Some(Asking { call: self.client.send(&body), reading: Reading { screen: picture.is_some(), ..Reading::default() }, reserved: Some(reserved), worst, model, since, looked: picture.is_some_and(|p| !p.auto), fresh });
+        self.now = Some(Asking { sent, reading: Reading { screen: picture.is_some(), ..Reading::default() }, since, looked: picture.is_some_and(|p| !p.auto), fresh, early: None, whole: false, private });
+        self.say_private(private, fresh);
         self.show(|s| s.thinking = true);
         Ok(true)
     }
 
-    /// The call is over, or cut short here: write down what it cost.
+    /// Once in an interview, and only as long as the answer is about the same
+    /// question.
+    fn say_private(&mut self, private: bool, fresh: bool) {
+        let first = private && !self.said_private;
+        self.said_private |= private;
+        self.show(|s| s.private = first || s.private && !fresh);
+    }
+
+    /// Ask before it is certain that the question is over, if there is room
+    /// for asking it once more. Nothing of it shows until `adopt`.
+    fn ask_early(&mut self, heard: &str, spoken: String, since: Instant, picture: Option<&Picture>) -> Result<()> {
+        let model = Book::load(&self.book)?.model;
+        let body = request(model, &self.cards, &self.job, heard, picture);
+        let private = hides(&body, heard);
+        let worst = worst(model, &body, picture);
+        // It may get longer until it is over.
+        let more = model.cost(Usage { cache_write: MORE * 3, ..Default::default() });
+        let after = longest(model, &self.cards, &self.job, picture).min(worst + more);
+        if let Some(sent) = self.send(model, &body, worst, Some(after))? {
+            self.now = Some(Asking { sent, reading: Reading { screen: picture.is_some(), ..Reading::default() }, since, looked: picture.is_some_and(|p| !p.auto), fresh: true, early: Some(spoken), whole: false, private });
+        }
+        Ok(())
+    }
+
+    /// What had been said when the call went out that nobody knows of.
+    fn early(&self) -> Option<&str> {
+        self.now.as_ref()?.early.as_deref()
+    }
+
+    /// The question is over, and it is the one that was asked early.
+    fn adopt(&mut self, since: Instant) -> Result<()> {
+        let Some(a) = &mut self.now else { return Ok(()) };
+        (a.early, a.since) = (None, since);
+        let (whole, private) = (a.whole, a.private);
+        self.say_private(private, true);
+        self.present(whole);
+        if whole {
+            return self.answered(true);
+        }
+        self.show(|s| s.thinking = true);
+        Ok(())
+    }
+
+    /// `after`: nobody would miss it, so there has to be room for a call of so
+    /// many dollars after it. None if there is no room.
+    fn send(&mut self, model: Model, body: &Value, worst: f64, after: Option<f64>) -> Result<Option<Sent>> {
+        let reserved = match after {
+            None => budget::reserve(&self.book, worst)?,
+            Some(after) => budget::reserve_extra(&self.book, worst, after)?,
+        };
+        let Some(reserved) = reserved else { return Ok(None) };
+        let room = self.purse.as_ref().is_none_or(|p| after.map_or_else(|| p.reserve(worst), |after| p.reserve_extra(worst, after)));
+        if !room {
+            budget::settle(&self.book, reserved, 0.0)?;
+            return Ok(None);
+        }
+        self.called = Some(self.clock.now());
+        Ok(Some(Sent { call: self.client.send(body), model, output: output(body), worst, reserved: Some(reserved) }))
+    }
+
+    /// The question's call is over, or cut short here.
     fn finish(&mut self, whole: Option<()>) -> Result<()> {
         let Some(mut a) = self.now.take() else { return Ok(()) };
-        let dollars = match a.call.usage {
-            Some(u) if whole.is_some() => a.model.cost(u),
+        self.show(|s| s.thinking = false);
+        self.pay(&mut a.sent, whole.is_some())
+    }
+
+    /// Write down what it cost, once. `whole`: it is over, and that is known.
+    fn pay(&self, sent: &mut Sent, mut whole: bool) -> Result<()> {
+        let Some(reserved) = sent.reserved.take() else { return Ok(()) };
+        if !whole {
+            // What it used, or even that it is over, may have come just now.
+            for o in sent.call.poll() {
+                match o {
+                    Out::Text(_) => {}
+                    Out::Done(_) => whole = true,
+                    Out::Failed(_) => whole = !sent.call.reached,
+                }
+            }
+        }
+        let dollars = match sent.call.usage {
+            Some(u) if whole => sent.model.cost(u),
             // It may have written on for a while.
-            Some(u) => a.model.cost(Usage { output: MAX_TOKENS, ..u }),
-            None if a.call.reached || whole.is_none() => a.worst,
+            Some(u) => sent.model.cost(Usage { output: sent.output, ..u }),
+            None if sent.call.reached || !whole => sent.worst,
             None => 0.0,
         };
         if let Some(p) = &self.purse {
-            p.settle(a.worst, dollars);
+            p.settle(sent.worst, dollars);
         }
-        let r = budget::settle(&self.book, a.reserved.take().unwrap(), dollars);
+        let r = budget::settle(&self.book, reserved, dollars);
         let warn = Book::load(&self.book).map(|b| b.warn).unwrap_or(0.0);
         self.show(|s| {
-            s.thinking = false;
             s.cost += dollars;
             if let Ok(month) = &r {
                 s.month = *month;
@@ -1194,12 +1434,44 @@ impl Coach {
         r.map(|_| ()).context("writing down the cost")
     }
 
+    /// The call without words: send it when it is time, and take in what came
+    /// back. Whether it worked is nobody's business.
+    fn keep_warm(&mut self) -> Result<()> {
+        if let Some(w) = &mut self.warm {
+            let whole = w.call.poll().into_iter().find_map(|o| match o {
+                Out::Text(_) => None,
+                Out::Done(_) => Some(true),
+                Out::Failed(_) => Some(!w.call.reached),
+            });
+            if let Some(whole) = whole {
+                self.end_warm(whole)?;
+            }
+        }
+        let now = self.clock.now();
+        if self.alone >= ALONE || self.called.is_some_and(|t| now.saturating_duration_since(t) < WARM) {
+            return Ok(());
+        }
+        self.end_warm(false)?;
+        // Without room for it, too, the next time is later.
+        self.called = Some(now);
+        self.alone += 1;
+        let model = Book::load(&self.book)?.model;
+        let body = warming(model, &self.cards, &self.job);
+        let question = longest(model, &self.cards, &self.job, None);
+        self.warm = self.send(model, &body, worst(model, &body, None), Some(question))?;
+        Ok(())
+    }
+
+    fn end_warm(&mut self, whole: bool) -> Result<()> {
+        self.warm.take().map_or(Ok(()), |mut w| self.pay(&mut w, whole))
+    }
+
     /// Take in what arrived. Returns how long to wait before asking again, or
     /// None to stop for good.
     fn poll(&mut self) -> Result<Option<Duration>> {
         let go_on = Some(Duration::ZERO);
         let Some(a) = &mut self.now else { return Ok(go_on) };
-        let out = a.call.poll();
+        let out = if a.whole { vec![] } else { a.sent.call.poll() };
         if out.is_empty() {
             return Ok(go_on);
         }
@@ -1218,59 +1490,98 @@ impl Coach {
                 Out::Failed(t) => end = Some(Some(t)),
             }
         }
-        let known = a.call.usage.is_some() && end == Some(None);
-        let sent = a.call.reached;
+        // To the end, so that it is known what it cost; or never sent.
+        let whole = (a.sent.call.usage.is_some() && end == Some(None)) || !a.sent.call.reached;
+        if a.early.is_some() {
+            return match end {
+                None => Ok(go_on),
+                Some(None) => {
+                    let mut a = self.now.take().unwrap();
+                    a.whole = true;
+                    let r = self.pay(&mut a.sent, whole);
+                    self.now = Some(a);
+                    r.map(|_| go_on)
+                }
+                // The question is asked when it is over, and that will say.
+                Some(Some(trouble)) => {
+                    self.finish(whole.then_some(()))?;
+                    Ok(if let Trouble::Later(wait, _) = trouble { Some(wait) } else { go_on })
+                }
+            };
+        }
+        self.present(end == Some(None));
+        match end {
+            None => Ok(go_on),
+            Some(None) => self.answered(whole).map(|_| go_on),
+            Some(Some(trouble)) => {
+                self.finish(whole.then_some(()))?;
+                Ok(match trouble {
+                    Trouble::Later(wait, why) => {
+                        self.show(|s| s.ai = Ai::Failed(why));
+                        Some(wait)
+                    }
+                    Trouble::Never(why) => {
+                        self.show(|s| s.ai = Ai::Stopped(why));
+                        None
+                    }
+                })
+            }
+        }
+    }
+
+    /// Show what there is of the answer; `all` of it is here.
+    fn present(&mut self, all: bool) {
+        let Some(a) = &mut self.now else { return };
         let r = &mut a.reading;
         // A new question shows at once. More words about the last one take its
         // answer's place only when all is there: they may be reading it out.
-        let ready = if a.fresh { !r.answer.question.is_empty() || !r.answer.points.is_empty() || r.answer.dropped > 0 } else { end == Some(None) && (!r.answer.points.is_empty() || r.answer.nothing) };
-        if !r.none && ready {
-            if !r.answer.points.is_empty() || r.answer.nothing {
-                r.answer.took.get_or_insert(a.since.elapsed());
-            }
-            let mut l = self.log.lock().unwrap();
-            let now = l.since.map_or(0.0, |s| s.elapsed().as_secs_f64());
-            r.answer.from.get_or_insert(now);
-            l.coach.answer = Some(r.answer.clone());
-            l.tick_off();
-            drop(l);
-            (self.wake)();
+        let ready = if a.fresh { !r.answer.question.is_empty() || !r.answer.points.is_empty() || r.answer.dropped > 0 } else { all && (!r.answer.points.is_empty() || r.answer.nothing) };
+        if r.none || !ready {
+            return;
         }
-        let Some(trouble) = end else { return Ok(go_on) };
-        if trouble.is_none() && a.looked && a.reading.none {
+        if !r.answer.points.is_empty() || r.answer.nothing {
+            r.answer.took.get_or_insert(self.clock.now().saturating_duration_since(a.since));
+        }
+        let mut l = self.log.lock().unwrap();
+        let now = l.since.map_or(0.0, |s| s.elapsed().as_secs_f64());
+        r.answer.from.get_or_insert(now);
+        l.coach.answer = Some(r.answer.clone());
+        l.tick_off();
+        drop(l);
+        (self.wake)();
+    }
+
+    /// All of the answer is here, and shows.
+    fn answered(&mut self, whole: bool) -> Result<()> {
+        if self.now.as_ref().is_some_and(|a| a.looked && a.reading.none) {
             self.log.lock().unwrap().look.empty = true;
         }
-        self.finish((known || !sent).then_some(()))?;
-        Ok(match trouble {
-            None => {
-                self.show(|s| s.ai = Ai::Ready);
-                go_on
-            }
-            Some(Trouble::Later(wait, why)) => {
-                self.show(|s| s.ai = Ai::Failed(why));
-                Some(wait)
-            }
-            Some(Trouble::Never(why)) => {
-                self.show(|s| s.ai = Ai::Stopped(why));
-                None
-            }
-        })
+        self.finish(whole.then_some(()))?;
+        self.show(|s| s.ai = Ai::Ready);
+        Ok(())
     }
 }
 
 /// Follow the log until the interview stops.
 pub fn run(setup: Setup, cards: Vec<Card>, job: String, log: Arc<Mutex<Log>>, stop: Arc<AtomicBool>, wake: Wake, purse: Option<Arc<Purse>>) {
+    run_by(Arc::new(Real), setup, cards, job, log, stop, wake, purse);
+}
+
+/// The same by another clock: all its waiting is by this one.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_by(clock: Arc<dyn Clock>, setup: Setup, cards: Vec<Card>, job: String, log: Arc<Mutex<Log>>, stop: Arc<AtomicBool>, wake: Wake, purse: Option<Arc<Purse>>) {
     let say = |ai: Ai| {
         log.lock().unwrap().coach.ai = ai;
         wake();
     };
-    if let Err(e) = follow(setup, cards, job, &log, &stop, &wake, purse) {
+    if let Err(e) = follow(clock, setup, cards, job, &log, &stop, &wake, purse) {
         say(Ai::Stopped(format!("{e:#}")));
     }
     log.lock().unwrap().coach.thinking = false;
 }
 
-fn follow(setup: Setup, cards: Vec<Card>, job: String, log: &Arc<Mutex<Log>>, stop: &AtomicBool, wake: &Wake, purse: Option<Arc<Purse>>) -> Result<()> {
+#[allow(clippy::too_many_arguments)]
+fn follow(clock: Arc<dyn Clock>, setup: Setup, cards: Vec<Card>, job: String, log: &Arc<Mutex<Log>>, stop: &AtomicBool, wake: &Wake, purse: Option<Arc<Purse>>) -> Result<()> {
     let say = |ai: Ai| {
         log.lock().unwrap().coach.ai = ai;
         wake();
@@ -1291,11 +1602,16 @@ fn follow(setup: Setup, cards: Vec<Card>, job: String, log: &Arc<Mutex<Log>>, st
         (l.coach.ai, l.coach.month, l.coach.warn) = (Ai::Ready, book.spent(), book.spent() >= book.warn);
     }
     wake();
-    let mut coach = Coach { client: Client::new(&setup.url, key.trim().into(), Duration::from_secs(30))?, book: setup.book, cards, job, log: log.clone(), wake: wake.clone(), now: None, purse };
-    let (mut last, mut changed) = (String::new(), Instant::now());
+    let mut coach = Coach { client: Client::new(&setup.url, key.trim().into(), Duration::from_secs(30))?, book: setup.book, cards, job, log: log.clone(), wake: wake.clone(), now: None, warm: None, called: None, alone: 0, purse, clock: clock.clone(), said_private: false };
+    let ago = |t: Instant| clock.now().saturating_duration_since(t);
+    let (mut last, mut changed) = (String::new(), clock.now());
+    // What both had said.
+    let mut said = String::new();
     // Letters that were asked about, and when.
     let (mut asked, mut asked_at, mut follow_ups) = (0, None::<Instant>, 0);
-    let mut wait_until = Instant::now();
+    let mut wait_until = clock.now();
+    // Whether these words were asked about early, and how often in vain.
+    let (mut tried, mut in_vain) = (false, 0);
     // Before the last question, to ask it once more if that failed.
     let (mut before, mut again) = (None::<usize>, false);
     // What was on the screen last, and since when; and whether to try it again.
@@ -1304,69 +1620,97 @@ fn follow(setup: Setup, cards: Vec<Card>, job: String, log: &Arc<Mutex<Log>>, st
         if stop.load(Ordering::SeqCst) {
             break Ok(());
         }
-        let (text, talk, loud) = {
+        let (text, talk, loud, steady, covered) = {
             let l = log.lock().unwrap();
             if matches!(l.phase, Phase::Stopping | Phase::Ended(_)) {
                 break Ok(());
             }
-            (l.text(), l.talk(), l.loud)
+            (l.text(), l.talk(), l.loud, l.steady, l.covered())
         };
+        // Only words are somebody: a door or a keyboard is loud, too.
+        let both = spoken(&talk);
+        if both != said {
+            (coach.alone, said) = (0, both);
+        }
         if letters(&text) != letters(&last) {
-            changed = Instant::now();
+            changed = clock.now();
         }
         last = text;
         asked = asked.min(letters(&last));
         // Without the question mark of what was asked about.
         let new = after(&last, asked).trim_start_matches(|c: char| !c.is_alphanumeric());
-        let pause = if last.trim_end().ends_with(['？', '?']) { PAUSE_ASKED } else { PAUSE };
-        let more = follow_ups < FOLLOW_UPS && asked_at.is_some_and(|t| t.elapsed() < SAME);
+        let pause = pause(&last, loud.is_some() && !steady);
+        let more = follow_ups < FOLLOW_UPS && asked_at.is_some_and(|t| ago(t) < SAME);
         // A question mark that comes later isn't another question.
         let question = letters(new) >= 4 && asks(new);
-        let done = changed.elapsed() >= pause || (changed.elapsed() >= REST && loud.is_some_and(|t| t.elapsed() >= QUIET));
+        let done = ago(changed) >= pause || (ago(changed) >= REST && loud.is_some_and(|t| ago(t) >= QUIET));
+        // It was asked early, and then they went on.
+        if coach.early().is_some_and(|e| e != spoken(&last) || !question) {
+            in_vain += 1;
+            if let Err(e) = coach.finish(None) {
+                break Err(e);
+            }
+        }
         // When they stopped talking, if that is known.
         let since = loud.map_or(changed, |t| t.min(changed));
         // A picture doesn't wait for words; one that wasn't asked for waits
         // for the answer before it.
-        let (picture, turn) = {
+        let (picture, waits, turn) = {
             let mut l = log.lock().unwrap();
-            let go = Instant::now() >= wait_until && l.look.waiting.as_ref().is_some_and(|p| !p.auto || (coach.now.is_none() && !question));
-            (if go { l.look.waiting.take() } else { None }, l.look.turn)
+            let go = clock.now() >= wait_until && l.look.waiting.as_ref().is_some_and(|p| !p.auto || (coach.now.is_none() && !question));
+            (if go { l.look.waiting.take() } else { None }, l.look.waiting.is_some(), l.look.turn)
         };
-        seen = seen.filter(|s| s.1.elapsed() < STAYS && s.2.1 == turn.1 && (!s.0.auto || s.2.0 == turn.0));
+        seen = seen.filter(|s| ago(s.1) < STAYS && s.2.1 == turn.1 && (!s.0.auto || s.2.0 == turn.0));
         if let Some(p) = picture {
             retry = !seen.as_ref().is_some_and(|s| Arc::ptr_eq(&s.0, &p));
             // A question that this one takes the place of.
-            before = before.filter(|_| coach.now.is_some() || !retry).or(question.then_some(asked));
+            before = replaced(before, coach.now.is_some(), coach.early().is_some(), retry, question.then_some(asked));
             again = false;
+            // It takes the place of one that was asked early, too.
+            in_vain += coach.early().is_some() as usize;
+            tried = false;
             // The words so far go along.
-            (asked, asked_at, follow_ups) = (letters(&last), Some(Instant::now()), 0);
-            seen = Some((p.clone(), Instant::now(), turn));
-            match coach.ask(&talk, Instant::now(), Some(&p), !p.auto || question) {
+            (asked, asked_at, follow_ups) = (letters(&last), Some(clock.now()), 0);
+            seen = Some((p.clone(), clock.now(), turn));
+            match coach.ask(&talk, clock.now(), Some(&p), !p.auto || question) {
                 Ok(true) => {}
                 Ok(false) => break Ok(()),
                 Err(e) => break Err(e),
             }
-        } else if letters(new) >= 4 && done && Instant::now() >= wait_until && (more || question) {
+        } else if letters(new) >= 4 && done && clock.now() >= wait_until && (more || question) {
             let all = letters(&last);
             // The same words again: that is the second try.
             again &= before == Some(asked);
             before = Some(asked);
             asked = all;
             if question {
-                (asked_at, follow_ups) = (Some(Instant::now()), 0);
+                (asked_at, follow_ups) = (Some(clock.now()), 0);
             } else {
                 follow_ups += 1;
             }
-            retry = false;
-            match coach.ask(&talk, since, seen.as_ref().map(|s| &*s.0), question) {
+            (retry, tried) = (false, false);
+            let r = if coach.early().is_some() { coach.adopt(since).map(|_| true) } else { coach.ask(&talk, since, seen.as_ref().map(|s| &*s.0), question) };
+            match r {
                 Ok(true) => {}
                 Ok(false) => break Ok(()),
                 Err(e) => break Err(e),
             }
+        } else if question && covered && loud.is_some_and(|t| ago(t) >= SOON) && !tried && !waits && in_vain < IN_VAIN && coach.now.is_none() && clock.now() >= wait_until {
+            if let Err(e) = coach.ask_early(&talk, spoken(&last), since, seen.as_ref().map(|s| &*s.0)) {
+                break Err(e);
+            }
+            // The call without words may only hold the room until it is over.
+            tried = coach.early().is_some() || coach.warm.is_none();
         }
+        if let Err(e) = objc2::rc::autoreleasepool(|_| coach.keep_warm()) {
+            break Err(e);
+        }
+        let early = coach.early().is_some();
         match objc2::rc::autoreleasepool(|_| coach.poll()) {
+            // As if it had never been asked.
+            Ok(Some(wait)) if early => wait_until = wait_until.max(clock.now() + wait),
             Ok(Some(wait)) if wait > Duration::ZERO => {
-                wait_until = Instant::now() + wait;
+                wait_until = clock.now() + wait;
                 // Later than this it is no help any more.
                 if wait <= SAME && std::mem::take(&mut retry) && let Some(s) = &seen {
                     log.lock().unwrap().look.waiting.get_or_insert(s.0.clone());
@@ -1379,9 +1723,9 @@ fn follow(setup: Setup, cards: Vec<Card>, job: String, log: &Arc<Mutex<Log>>, st
             Ok(None) => break Ok(()),
             Err(e) => break Err(e),
         }
-        std::thread::sleep(Duration::from_millis(50));
+        clock.nap(Duration::from_millis(50));
     };
-    r.and(coach.finish(None))
+    r.and(coach.finish(None)).and(coach.end_warm(false))
 }
 
 #[cfg(test)]
@@ -2007,11 +2351,51 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn one_time_is_only_a_question_if_it_is_asked_for() {
+        for q in ["講一次你失敗的經驗", "说一个你解决冲突的例子", "请讲一次你的经验", "我覺得不錯，講一個你的例子", "我想請你講一次失敗的經驗", "跟我說一個你帶人的例子", "再講一個例子"] {
+            assert!(asks(q), "{q}");
+        }
+        for t in ["我再說一次你剛才的意思", "我講一個我們的案例", "我們先說一個客戶的故事", "他說一個案例", "我说一个我们的案例"] {
+            assert!(!asks(t), "{t}");
+        }
+        for t in ["他剛剛說一個月以後上線", "我們每天都會講一次電話", "聊一聊就好", "他說一不二"] {
+            assert!(!asks(t), "{t}");
+        }
+    }
+
+    #[test]
+    fn a_picture_takes_the_place_of_the_right_question() {
+        // The one before was answered: it isn't asked once more.
+        assert_eq!(replaced(Some(0), true, true, true, Some(20)), Some(20));
+        assert_eq!(replaced(Some(0), true, false, true, Some(20)), Some(0), "that one is under way");
+        assert_eq!(replaced(Some(0), false, false, true, None), None);
+        assert_eq!(replaced(Some(0), false, false, false, Some(20)), Some(0), "the same picture again");
+    }
+
+    #[test]
+    fn a_question_mark_doesnt_end_a_pause_that_can_be_heard() {
+        // The words may be there 0.3 s after it: then 0.4 s more would show an
+        // answer before the 0.9 s are over.
+        assert!(pause("你怎麼處理幻覺？", true) >= QUIET);
+        assert_eq!((pause("你怎麼處理幻覺？", false), pause("你怎麼處理幻覺", true)), (PAUSE_ASKED, PAUSE));
+    }
+
+    #[test]
     fn a_stand_in_is_on_this_mac_or_nothing() {
         assert!(local("http://127.0.0.1:80/".into()).is_ok());
         for bad in ["", "http://localhost:80/", "http://127.0.0.1.example.com/", "https://api.anthropic.com/"] {
             assert!(local(bad.into()).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn what_is_no_secret_goes_along_as_it_was_said() {
+        let said = ["年營收 35,000,000 元", "預算 12000000", "服務 1,200 萬用戶", "2023 到 2026 年", "統一發票 2 萬張", "我負責密碼重設流程的改善，把等待從 3 天降到 1 小時", "token 用量降了 30%"];
+        for who in ["求職者：", "面試官：", ""] {
+            let talk = said.map(|s| format!("{who}{s}")).join("\n");
+            assert_eq!(clean(&talk), talk);
+        }
+        assert_eq!(clean(""), "");
     }
 
     #[test]
@@ -2122,5 +2506,29 @@ pub(crate) mod tests {
         }
         std::fs::write(to.join("dropped.log"), log).unwrap();
         println!("{} answers in {}", all.len(), to.display());
+    }
+
+    /// Cards and the job are written by the person: nobody went over them.
+    #[test]
+    fn a_secret_on_a_card_or_in_the_job_is_in_no_call_and_all_begin_the_same() {
+        let own = [
+            Card { title: "公司 WiFi 密碼".into(), points: "maple9lake\n帶領 8 位正職".into(), ..Card::default() },
+            Card { title: "後台".into(), keywords: "登入, password: Sunny2024!".into(), points: "錯誤率由 12% 降到 3%\n身分證 A123456789\n專線 02-2765-4321".into(), missing: vec!["卡 4111 1111 1111 1111".into()], ..Card::default() },
+        ];
+        let job = "門市主管，月薪 48,000\nAPI_KEY=stg_key_Lm4Nq8Rv2Tx6Wz0Bd";
+        let asked = [request(Model::Sonnet, &own, job, "你帶過多大的團隊", None), request(Model::Sonnet, &own, job, "成本呢", None), warming(Model::Sonnet, &own, job)];
+        for b in &asked {
+            assert_eq!(b["system"], asked[0]["system"]);
+        }
+        let all = asked[0].to_string();
+        for s in ["maple9lake", "Sunny2024", "A123456789", "4111", "stg_key"] {
+            assert!(!all.contains(s), "{s}");
+        }
+        for s in ["公司 WiFi 密碼", "帶領 8 位正職", "錯誤率由 12% 降到 3%", "專線 02-2765-4321", "月薪 48,000"] {
+            assert!(all.contains(s), "{s}");
+        }
+        // A key at the end of a long job isn't cut in two.
+        let long = format!("{}\nAPI_KEY=stg_key_Lm4Nq8Rv2Tx6Wz0Bd", "字".repeat(super::super::cards::JOB_ROOM - 20));
+        assert!(!about(&[], &long).contains("stg"));
     }
 }
