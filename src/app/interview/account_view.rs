@@ -854,6 +854,16 @@ mod tests {
     }
 
     #[test]
+    fn deleting_says_what_the_law_keeps() {
+        for (english, kept, not) in [(false, "付款與發票紀錄依法保留", "所有資料"), (true, "Records of payments and invoices are kept", "everything")] {
+            let mut w = if english { Window::english(360.0, 900.0) } else { Window::new(360.0, 900.0) };
+            let mut s = Shown { deleting: Some(String::new()), ..of(me(5)) };
+            let text = all(&w.settled(|ui| body(ui, "account", |ui| _ = show(ui, &mut s))));
+            assert!(text.contains(kept) && !text.contains(not), "{text}");
+        }
+    }
+
+    #[test]
     fn going_on_is_a_button_that_says_what_it_takes() {
         let c = |offer| coach::Shown { ai: Ai::Stopped(Trouble::Conflict.text().into()), free: true, offer, ..coach::Shown::default() };
         for (offer, label, on) in [(coach::Offer::Open, "繼續建議（會再用 1 場）", true), (coach::Offer::Taken, "正在重新連線…", false)] {
