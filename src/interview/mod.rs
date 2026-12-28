@@ -9,6 +9,7 @@ pub mod budget;
 pub mod cards;
 pub mod claude;
 pub mod coach;
+pub mod ear;
 pub mod facts;
 pub mod import;
 pub mod listen;

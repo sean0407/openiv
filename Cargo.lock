@@ -1126,6 +1126,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "interview-audio"
+version = "0.1.0"
+source = "git+https://github.com/sean0407/interview-audio?rev=e91ec3388d17fc55e9f5df40c562576d96a3904c#e91ec3388d17fc55e9f5df40c562576d96a3904c"
+dependencies = [
+ "anyhow",
+ "block2 0.6.2",
+ "dispatch2",
+ "libc",
+ "objc2 0.6.5",
+ "objc2-av-foundation",
+ "objc2-core-audio-types",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-core-media",
+ "objc2-foundation 0.3.2",
+ "objc2-screen-capture-kit",
+ "windows",
+]
+
+[[package]]
 name = "is_terminal_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2092,6 +2112,7 @@ dependencies = [
  "egui",
  "egui-wgpu",
  "egui-winit",
+ "interview-audio",
  "libc",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
