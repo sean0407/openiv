@@ -1545,7 +1545,7 @@ impl App {
         if self.quitting {
             return;
         }
-        if crate::moving::must_quit() {
+        if self.st.arrival.holds() || crate::moving::must_quit() {
             return self.tick_shut();
         }
         // REC_SHOW_MENU: open the menu bar menu once, 3 s after launch
@@ -1596,9 +1596,12 @@ impl App {
         self.sync_live();
         let cmds: Vec<Cmd> = std::mem::take(&mut *QUEUE.lock().unwrap());
         let ui_cmds = std::mem::take(&mut self.st.cmds);
-        for c in cmds.into_iter().chain(ui_cmds) {
+        let mut cmds = cmds.into_iter().chain(ui_cmds);
+        while let Some(c) = cmds.next() {
             self.handle(el, c);
-            if crate::moving::must_quit() {
+            if self.st.arrival.holds() || crate::moving::must_quit() {
+                // One of them may be to quit.
+                self.st.cmds.extend(cmds);
                 return;
             }
         }
@@ -1936,6 +1939,9 @@ impl ApplicationHandler for App {
     }
 
     fn window_event(&mut self, el: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        if self.st.arrival.holds() && arrival::stopped(&event) {
+            return;
+        }
         let Some((which, win)) = self.win(id) else { return };
         let resp = win.egui.on_window_event(&win.window, &event);
         match event {
@@ -2004,7 +2010,8 @@ impl ApplicationHandler for App {
         }
         // Animate while capturing (preview, meters, timer); otherwise idle
         // with a slow tick for signals.
-        let live = self.st.recording.is_some() || self.st.preview.is_some() || self.st.finishing;
+        let holds = self.st.arrival.holds();
+        let live = self.st.recording.is_some() || self.st.preview.is_some() || self.st.finishing || holds;
         let now = Instant::now();
         let mut next = now + Duration::from_millis(if live { 100 } else { 250 });
         // The occlusion event only reports changes (not a window created

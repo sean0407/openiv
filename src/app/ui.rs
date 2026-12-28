@@ -87,10 +87,14 @@ fn pill(ui: &mut Ui, text: &str, fill: Color32, fg: Color32) {
 }
 
 pub fn main_window(ui: &mut Ui, st: &mut State) {
+    if let Some((what, quit)) = st.arrival.shows() {
+        moving::show_doing(ui, what, quit, crate::i18n::chinese());
+        return title_strip(ui);
+    }
     // What came from the previous version, until they have read it.
     if matches!(st.arrival.start, moving::Start::Say(_)) {
         if let Some(a) = moving::show(ui, &st.arrival.start, crate::i18n::chinese()) {
-            st.arrival.answer(a, &moving::Watch::real());
+            st.arrival.answer(a, moving::Watch::real);
         }
         return title_strip(ui);
     }
@@ -1177,6 +1181,10 @@ fn replay_controls(ui: &mut Ui, st: &mut State, s: &mut Settings) {
 }
 
 pub fn settings_window(ui: &mut Ui, st: &mut State) {
+    if let Some((what, quit)) = st.arrival.shows() {
+        moving::show_doing(ui, what, quit, crate::i18n::chinese());
+        return title_strip(ui);
+    }
     if let Some(trouble) = st.arrival.failed {
         match moving::show_later(ui, trouble, moving::must_quit(), crate::i18n::chinese()) {
             Some(moving::Answer::Again) => st.cmds.push(Cmd::BringOver),

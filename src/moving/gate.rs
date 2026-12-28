@@ -415,7 +415,7 @@ mod tests {
     #[test]
     fn it_promises_nothing_that_cannot_be() {
         use super::super::{later_words, trouble_words};
-        for t in [Trouble::Running, Trouble::Changing, Trouble::Full, Trouble::Denied, Trouble::Link, Trouble::Differs, Trouble::Disk(5), Trouble::Another] {
+        for t in [Trouble::Running, Trouble::Changing, Trouble::Full, Trouble::Denied, Trouble::Link, Trouble::Differs, Trouble::Disk(5), Trouble::Another, Trouble::Stopped, Trouble::Unsaved] {
             for quit in [true, false] {
                 let (zh, en) = (later_words(t, quit, true), later_words(t, quit, false));
                 assert!(!zh.contains("空的開始") && !en.contains("empty"), "{zh}\n{en}");

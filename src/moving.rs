@@ -154,7 +154,9 @@
 //! [`show_later`] wherever the app calls [`carry`].
 //!
 //! Copying takes as long as the disk needs. It asks for no window and no main
-//! thread.
+//! thread, and `app/arrival.rs` gives it one of its own. Until it is through, no
+//! window takes a click, nothing else of the app runs, and quitting waits;
+//! [`show_doing`] says so. If that thread dies it is [`Trouble::Stopped`].
 
 mod gate;
 mod say;
@@ -173,9 +175,11 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 pub use gate::{Ready, folder, must_quit, ready};
-pub use say::{key_words, offer, show, show_later};
+pub use say::{key_words, offer, show, show_doing, show_later};
 #[cfg(test)]
-use say::{later_words, trouble_words, words};
+pub use say::{doing_words, later_words};
+#[cfg(test)]
+use say::{trouble_words, words};
 
 /// The app's name, everywhere.
 pub const NAME: &str = "OpenWhy";
@@ -290,6 +294,10 @@ pub enum Trouble {
     Link,
     /// A copy isn't what the old file is.
     Differs,
+    /// It ended in the middle, by a mistake in the program. The next try goes on.
+    Stopped,
+    /// Something of the new app's own can't be saved, so nothing was begun.
+    Unsaved,
     /// Anything else, with macOS's number for it.
     Disk(i32),
 }
@@ -1189,6 +1197,17 @@ pub fn old_defaults() -> BTreeMap<String, serde_json::Value> {
     let Some(all) = NSUserDefaults::standardUserDefaults().persistentDomainForName(&NSString::from_str(OLD_BUNDLE_ID)) else { return BTreeMap::new() };
     let one = |k: &&str| Some((k.to_string(), all.objectForKey(&NSString::from_str(k))?.downcast::<NSNumber>().ok()?.as_bool().into()));
     CHOICES.iter().filter_map(one).collect()
+}
+
+/// What takes long, for [`show_doing`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Doing {
+    /// [`at_start`].
+    Start,
+    /// [`begin_empty`].
+    Empty,
+    /// [`carry`] from the settings window.
+    Later,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

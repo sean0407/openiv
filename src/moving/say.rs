@@ -3,7 +3,7 @@
 
 use egui::{Align, Button, FontFamily, FontId, Frame, Label, Layout, Margin, RichText, ScrollArea, Ui, vec2};
 
-use super::{Answer, Brought, Note, Places, Start, Trouble, is_aside, label};
+use super::{Answer, Brought, Doing, Note, Places, Start, Trouble, is_aside, label};
 
 /// What files are to the person, each once, in this order. Never a name of a file.
 fn kinds(files: &[String], zh: bool) -> String {
@@ -141,6 +141,14 @@ fn cause(trouble: Trouble, zh: bool) -> String {
             "複本和原本的不一樣\n核對時發現複本和 OpenIV 的資料不同，所以沒有採用。磁碟可能有問題，請再試一次。",
             "The Copy Isn't the Same\nThe copy differed from OpenIV's data, so it was not used. The disk may have a problem. Try again.",
         ),
+        Trouble::Stopped => (
+            "帶資料時中途停住了\nOpenWhy 發生錯誤，這次沒有做完。請再試一次，會從還沒完成的地方接著做。",
+            "It Stopped in the Middle\nSomething went wrong in OpenWhy, and it didn't finish. Try again: it goes on with what is left.",
+        ),
+        Trouble::Unsaved => (
+            "經歷卡或職缺說明還沒存好\n你在 OpenWhy 寫的經歷卡或職缺說明存不進去。為了不弄丟這些內容，還沒有開始帶資料。請確認磁碟還有空間、OpenWhy 的資料夾可以寫入，再試一次。",
+            "Your Cards or the Job Aren't Saved\nThe experience cards or the job description you wrote in OpenWhy can't be saved. So that they aren't lost, nothing was begun. Make sure that there is space left and that OpenWhy's folder can be written to, then try again.",
+        ),
         Trouble::Disk(_) | Trouble::NotYet => (
             "讀寫磁碟時出錯\nOpenIV 的資料這次帶不過來。請再試一次。",
             "The Disk Reported an Error\nOpenIV's data could not come along this time. Try again.",
@@ -178,6 +186,34 @@ pub fn show(ui: &mut Ui, start: &Start, zh: bool) -> Option<Answer> {
 /// The same when old data were to come later and didn't: [`later_words`].
 pub fn show_later(ui: &mut Ui, trouble: Trouble, quit: bool, zh: bool) -> Option<Answer> {
     page(ui, &later_words(trouble, quit, zh), &[Answer::Again, if quit { Answer::Quit } else { Answer::Seen }], zh)
+}
+
+/// What is going on, if it takes long. `quit`: the app quits when it is through.
+pub fn doing_words(what: Doing, quit: bool, zh: bool) -> String {
+    let (title, then) = match (what, zh) {
+        (Doing::Empty, true) => ("正在準備 OpenWhy 的資料夾", "做完會自動繼續。"),
+        (Doing::Empty, false) => ("Preparing OpenWhy's Folder", "It goes on by itself then."),
+        (Doing::Start, true) => ("正在把 OpenIV 的資料帶過來", "做完會自動繼續。"),
+        (Doing::Start, false) => ("Bringing Your OpenIV Data Over", "It goes on by itself then."),
+        (Doing::Later, true) => ("正在把 OpenIV 的資料帶過來", "做完後，OpenWhy 會自動重新打開。"),
+        (Doing::Later, false) => ("Bringing Your OpenIV Data Over", "OpenWhy opens again by itself then."),
+    };
+    match (quit, zh) {
+        (true, true) => format!("{title}\n做完就會結束 OpenWhy，請稍等。"),
+        (true, false) => format!("{title}\nOpenWhy quits as soon as this is done. One moment."),
+        (false, true) if what == Doing::Empty => format!("{title}\n請稍等。{then}"),
+        (false, false) if what == Doing::Empty => format!("{title}\nOne moment. {then}"),
+        (false, true) => format!("{title}\n資料多的時候要等一下，請不要關掉電腦。{then}"),
+        (false, false) => format!("{title}\nWith a lot of data this takes a while. Please don't shut down the Mac. {then}"),
+    }
+}
+
+/// [`doing_words`] with something that moves. There is nothing to answer.
+pub fn show_doing(ui: &mut Ui, what: Doing, quit: bool, zh: bool) {
+    egui::Panel::bottom("moving-doing").frame(Frame::NONE.inner_margin(Margin::symmetric(20, 14))).show(ui, |ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.add(egui::Spinner::new().size(30.0)));
+    });
+    told(ui, &doing_words(what, quit, zh));
 }
 
 /// The part of the settings for data that may still come, and why not now.
@@ -221,6 +257,12 @@ fn page(ui: &mut Ui, text: &str, answers: &[Answer], zh: bool) -> Option<Answer>
             }
         });
     });
+    told(ui, text);
+    answer
+}
+
+/// A title and what is below it, in what is left of the window.
+fn told(ui: &mut Ui, text: &str) {
     egui::CentralPanel::default().frame(Frame::NONE).show(ui, |ui| {
         ScrollArea::vertical().id_salt("moving").auto_shrink(false).show(ui, |ui| {
             // Lines no longer than what reads well, in the middle of a wide window.
@@ -243,7 +285,6 @@ fn page(ui: &mut Ui, text: &str, answers: &[Answer], zh: bool) -> Option<Answer>
             ui.add_space(16.0);
         });
     });
-    answer
 }
 
 /// The app's own bold font, where there is one.
