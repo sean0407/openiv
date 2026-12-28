@@ -202,6 +202,23 @@ fn whole(dir: &Path) -> BTreeMap<String, Entry> {
     all
 }
 
+/// [`whole`] once nothing touches it any more. Seen once on a Mac: a folder that
+/// was just made and marked got a new `status`, and nothing else, a millisecond
+/// after the last of [`Mac::now`], before `carry` had got to it. What is compared
+/// with this is compared as strictly as ever.
+fn still(dir: &Path) -> BTreeMap<String, Entry> {
+    let (begun, mut last) = (Instant::now(), whole(dir));
+    loop {
+        std::thread::sleep(Duration::from_millis(20));
+        let now = whole(dir);
+        if now == last {
+            return now;
+        }
+        assert!(begun.elapsed() < Duration::from_secs(20), "something keeps changing the made-up folder");
+        last = now;
+    }
+}
+
 /// A Mac's `Application Support`, made up.
 struct Mac {
     root: PathBuf,
@@ -373,7 +390,7 @@ fn everything_from_today_comes_along() {
     let m = Mac::now();
     let (old, new) = (m.at().old(), m.at().new());
     assert_eq!(state(&m.at()), State::First);
-    let before = whole(&old);
+    let before = still(&old);
     let came = Brought { files: names(&ALL), ..Brought::default() };
     assert_eq!(at_start(&m.at(), &Watch { running: &|| false, step: &|s| { m.is_safe(s); Ok(()) } }), Start::Say(came));
     assert_eq!(whole(&old), before, "the old folder is as it was");
@@ -405,7 +422,7 @@ fn the_settings_of_0_4_1_come_along() {
         let m = Mac::new();
         m.put(&format!("{folder}/settings.json"), SETTINGS);
         let old = m.support().join(folder);
-        let before = whole(&old);
+        let before = still(&old);
         assert_eq!(state(&m.at()), State::First, "{folder}");
         assert_eq!(at_start(&m.at(), &quiet()), Start::Say(Brought { files: names(&["settings.json"]), ..Brought::default() }), "{folder}");
         assert_eq!(whole(&old), before, "{folder}");
@@ -432,7 +449,7 @@ fn of_two_old_settings_the_later_ones_count() {
     m.put("OpenREC/settings.json", "{\"fps\": 24}");
     m.put("OpenREC/other.json", "{}");
     std::fs::remove_file(m.at().old().join("settings.json")).unwrap();
-    let before = (whole(&m.at().old()), whole(&m.at().oldest()));
+    let before = (still(&m.at().old()), still(&m.at().oldest()));
     assert_eq!(carry(&m.at(), &quiet()).unwrap().files, names(&ALL));
     assert_eq!(std::fs::read_to_string(m.at().new().join("settings.json")).unwrap(), "{\"fps\": 24}");
     assert!(!m.at().new().join("other.json").exists(), "only the settings");
@@ -450,7 +467,7 @@ fn a_new_mac_has_nothing_to_carry() {
             m.put("OpenIV/claude.lock", "");
             m.put("OpenIV/cards.json.new", "[");
         }
-        let before = whole(&m.support());
+        let before = still(&m.support());
         assert_eq!(state(&m.at()), State::Nothing, "{old}");
         assert_eq!(at_start(&m.at(), &quiet()), Start::Go, "{old}");
         assert_eq!(carry(&m.at(), &quiet()), Ok(Brought::default()), "{old}");
@@ -512,7 +529,7 @@ fn it_is_said_once_and_the_two_are_apart() {
     std::fs::remove_file(m.at().new().join("interviews/1766700000-1-0.json")).unwrap();
     m.put("OpenIV/job.json", "\"另一個\"");
     m.put("OpenIV/interviews/1767000000-1-0.json", "{}");
-    let before = (whole(&m.at().old()), whole(&m.at().new()));
+    let before = (still(&m.at().old()), still(&m.at().new()));
     assert_eq!(at_start(&m.at(), &quiet()), Start::Go);
     assert_eq!(carry(&m.at(), &quiet()), Ok(Brought::default()));
     begin_empty(&m.at()).unwrap();
@@ -547,7 +564,7 @@ fn new_data_are_never_replaced() {
     m.put("OpenWhy/interviews/1766700000-1-0.json", "{\"title\": \"新的\"}");
     m.put("OpenWhy/damaged.json", "{");
     m.put("OpenIV/damaged.json", "{}");
-    let before = whole(&m.support());
+    let before = still(&m.support());
     assert_eq!((state(&m.at()), at_start(&m.at(), &quiet()), to_say(&m.at())), (State::Later, Start::Go, None));
     assert_eq!(whole(&m.support()), before, "it isn't touched by itself");
     // They ask for it.
@@ -568,7 +585,7 @@ fn new_data_are_never_replaced() {
 #[test]
 fn whoever_begins_empty_can_have_them_later() {
     let m = Mac::now();
-    let before = whole(&m.at().old());
+    let before = still(&m.at().old());
     begin_empty(&m.at()).unwrap();
     assert_eq!((state(&m.at()), at_start(&m.at(), &quiet()), to_say(&m.at())), (State::Later, Start::Go, None), "not asked again");
     let new = m.at().new();
@@ -671,7 +688,7 @@ fn child() {
 fn without_power_it_is_all_or_nothing() {
     for stop in 0.. {
         let m = Mac::now();
-        let before = whole(&m.at().old());
+        let before = still(&m.at().old());
         let (code, out) = away(&m, "carry", stop);
         assert!(matches!(code, Some(0 | 9)), "{out}");
         let why = format!("stopped at {stop}");
@@ -697,7 +714,7 @@ fn without_power_new_data_stay() {
         let m = Mac::now();
         begin_empty(&m.at()).unwrap();
         cards::save(&m.at().new().join("cards.json"), &cards_of("新的")).unwrap();
-        let before = whole(&m.at().old());
+        let before = still(&m.at().old());
         let (code, out) = away(&m, "carry", stop);
         assert!(matches!(code, Some(0 | 9)), "{out}");
         let why = format!("stopped at {stop}");
@@ -737,7 +754,7 @@ fn a_disk_that_fails_leaves_nothing_behind() {
     for (code, trouble) in [(libc::ENOSPC, Trouble::Full), (libc::EDQUOT, Trouble::Full), (libc::EACCES, Trouble::Denied), (libc::EPERM, Trouble::Denied), (libc::EIO, Trouble::Disk(libc::EIO))] {
         for bad in 0..steps() {
             let m = Mac::now();
-            let before = whole(&m.at().old());
+            let before = still(&m.at().old());
             let n = Cell::new(0);
             let last = Cell::new(false);
             let step = |s: Step| {
@@ -815,7 +832,7 @@ fn an_open_old_version_has_to_be_closed() {
     assert!(!old_is_open(&[id("com.apple.finder"), id(BUNDLE_ID), id("io.github.sean0407.openiv.other")]) && !old_is_open(&[]));
 
     let m = Mac::now();
-    let before = whole(&m.support());
+    let before = still(&m.support());
     let open = Watch { running: &|| true, step: &|s| panic!("{s:?} though it is open") };
     assert_eq!(at_start(&m.at(), &open), Start::Stuck(Trouble::Running));
     assert_eq!(whole(&m.support()), before);
@@ -904,7 +921,7 @@ fn links_lead_nowhere() {
             _ => symlink(&out, m.at().new()),
         }
         .unwrap();
-        let before = whole(&m.root);
+        let before = still(&m.root);
         assert_eq!(carry(&m.at(), &quiet()), Err(Trouble::Link), "{which}");
         assert_eq!(at_start(&m.at(), &quiet()), Start::Stuck(Trouble::Link), "{which}");
         assert_eq!(whole(&m.root), before, "{which}");

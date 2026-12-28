@@ -20,6 +20,7 @@ use super::{Quick, Script};
 // ---- an engine that does as it is told
 
 type Does = Box<dyn FnMut(&mut Model, &[f32]) -> Result<()> + Send>;
+type Asked = Box<dyn FnMut() -> Vec<Heard> + Send>;
 
 /// One that a test holds the strings of.
 #[derive(Default)]
@@ -38,6 +39,10 @@ pub struct Model {
     pub crashes: bool,
     /// As an engine says it of itself.
     pub patience: Option<Duration>,
+    /// It said `Ready`: each that is open is, too.
+    ready: bool,
+    /// Which of them got sound: if one did, the words are of that one.
+    sounds: Vec<usize>,
 }
 
 #[derive(Clone, Default)]
@@ -45,9 +50,15 @@ pub struct Made {
     model: Arc<Mutex<Model>>,
     /// Asked whenever it gets sound.
     does: Arc<Mutex<Option<Does>>>,
+    /// Asked for words whenever it is; what it `says` comes first.
+    asked: Arc<Mutex<Option<Asked>>>,
 }
 
-struct Own(Made);
+struct Own {
+    made: Made,
+    id: usize,
+    ready: bool,
+}
 
 impl Made {
     pub fn engine(&self) -> Arc<dyn Engine> {
@@ -56,6 +67,11 @@ impl Made {
 
     pub fn with(self, does: impl FnMut(&mut Model, &[f32]) -> Result<()> + Send + 'static) -> Made {
         *self.does.lock().unwrap() = Some(Box::new(does));
+        self
+    }
+
+    fn when_asked(self, says: impl FnMut() -> Vec<Heard> + Send + 'static) -> Made {
+        *self.asked.lock().unwrap() = Some(Box::new(says));
         self
     }
 
@@ -72,11 +88,15 @@ impl Engine for Made {
     fn open(&self, lang: interview_audio::Lang) -> Result<Box<dyn Hearing>> {
         let opens = self.see(|m| m.opens);
         std::thread::sleep(opens);
-        self.set(|m| m.opened.push(lang));
+        let id = {
+            let mut m = self.model.lock().unwrap();
+            m.opened.push(lang);
+            m.opened.len()
+        };
         if let Some(why) = self.see(|m| m.refuses.clone()) {
             bail!("{why}");
         }
-        Ok(Box::new(Own(self.clone())))
+        Ok(Box::new(Own { made: self.clone(), id, ready: false }))
     }
 
     fn load_timeout(&self) -> Duration {
@@ -90,27 +110,42 @@ impl Engine for Made {
 
 impl Hearing for Own {
     fn push(&mut self, samples: &[f32]) -> Result<()> {
-        let mut m = self.0.model.lock().unwrap();
+        let mut m = self.made.model.lock().unwrap();
         m.got.extend(samples);
-        match &mut *self.0.does.lock().unwrap() {
+        if !m.sounds.contains(&self.id) {
+            m.sounds.push(self.id);
+        }
+        match &mut *self.made.does.lock().unwrap() {
             Some(does) => does(&mut m, samples),
             None => Ok(()),
         }
     }
 
     fn poll(&mut self) -> Vec<Heard> {
-        let mut m = self.0.model.lock().unwrap();
+        let mut m = self.made.model.lock().unwrap();
         if m.crashes {
             drop(m);
             panic!("a made-up crash");
         }
-        std::mem::take(&mut m.says)
+        if !m.sounds.is_empty() && !m.sounds.contains(&self.id) {
+            return if m.ready && !std::mem::replace(&mut self.ready, true) { vec![Heard::Ready] } else { vec![] };
+        }
+        let mut says = std::mem::take(&mut m.says);
+        m.ready |= says.contains(&Heard::Ready);
+        if m.ready && !std::mem::replace(&mut self.ready, true) && !says.contains(&Heard::Ready) {
+            says.insert(0, Heard::Ready);
+        }
+        drop(m);
+        if let Some(asked) = &mut *self.made.asked.lock().unwrap() {
+            says.extend(asked());
+        }
+        says
     }
 
     fn finish(self: Box<Self>) -> Vec<Heard> {
-        let wait = self.0.see(|m| m.finishes);
+        let wait = self.made.see(|m| m.finishes);
         std::thread::sleep(wait);
-        let mut m = self.0.model.lock().unwrap();
+        let mut m = self.made.model.lock().unwrap();
         let last = std::mem::take(&mut m.last);
         std::mem::take(&mut m.says).into_iter().chain(last).collect()
     }
@@ -119,7 +154,7 @@ impl Hearing for Own {
 impl Drop for Own {
     fn drop(&mut self) {
         // Not poisoned by the crash.
-        self.0.model.lock().unwrap_or_else(|e| e.into_inner()).dropped += 1;
+        self.made.model.lock().unwrap_or_else(|e| e.into_inner()).dropped += 1;
     }
 }
 
@@ -236,6 +271,8 @@ fn it_keeps_why_a_language_failed() {
     assert!(quick.open(theirs(Lang::English)).is_err());
     assert_eq!(quick.why(Lang::English).as_deref(), Some("interview-transcriber is missing"));
     made.set(|m| m.refuses = None);
+    // It still asks the same model, and would take the next one's words.
+    drop(h);
     let mut h = quick.open(theirs(Lang::Chinese)).unwrap();
     made.set(|m| m.says = vec![Heard::Failed(Why::NoModel)]);
     until("it fails", || h.poll().iter().any(|h| matches!(h, Heard::Failed(_))));
@@ -336,24 +373,87 @@ fn words_dont_wait() {
 /// the same end. If `coach` looks in between, it asks early about "有什麼看",
 /// takes that back for "有什麼看法", and asks 0.6 s later: seen in each round
 /// with this ear, though never in the three before it.
+///
+/// The engine itself keeps the time: a letter is there for whoever asks from 6 ms
+/// after the one before. So it doesn't matter how late this thread runs, or the
+/// one that asks: whoever asks 9 ms after a letter gets the next one.
 #[test]
 fn letters_of_one_result_come_together() {
-    let made = Made::default();
-    let mut ear = start(&made, Lang::Chinese);
-    let letters = ["你", "你對", "你對我"];
-    for (n, end) in [1.0, 2.0].into_iter().enumerate() {
-        for t in letters {
-            made.set(|m| m.says.push(Heard::Partial(t.into(), span(0.0, end))));
-            let until = Instant::now() + Duration::from_millis(5);
-            while Instant::now() < until {
-                ear.look();
-                std::thread::sleep(Duration::from_millis(1));
+    #[derive(Clone, Copy)]
+    enum Comes {
+        /// 6 ms after the one before.
+        Soon,
+        /// The same, but whoever asks for it is held up beyond the 9 ms.
+        SoonAskedLate,
+        /// When the one before can't be waiting any more.
+        Later,
+    }
+    use Comes::*;
+    let (soon, wait) = (Duration::from_millis(6), Duration::from_millis(9));
+    let plan = [("你", 1.0, Soon), ("你對", 1.0, Soon), ("你對我", 1.0, SoonAskedLate), ("你對我們", 1.0, Later), ("你", 2.0, Soon), ("你對", 2.0, SoonAskedLate), ("你對我", 2.0, Soon)];
+    let mut left = plan.into_iter();
+    let mut next = left.next();
+    // When the last letter was given, when it was asked for the first time after
+    // that, and how often since the last letter's 9 ms were over for sure.
+    let (mut given, mut again, mut over) = (None::<Instant>, None::<Instant>, 0);
+    let made = Made::default().when_asked(move || {
+        let Some((text, end, comes)) = next else { return vec![] };
+        let now = Instant::now();
+        if let Some(given) = given {
+            // By then the ear has noted the letter.
+            let noted = *again.get_or_insert(now);
+            over += (now >= noted + wait) as usize;
+            match comes {
+                Soon if now < given + soon => return vec![],
+                // In the first of these it sees that they are over, at the latest in
+                // the second it lets go of the letter.
+                Later if over < 3 => return vec![],
+                SoonAskedLate => std::thread::sleep((given + wait + Duration::from_millis(3)).saturating_duration_since(now)),
+                _ => {}
             }
         }
-        until("a line", || ear.all().len() > n);
+        (given, again, over) = (Some(Instant::now()), None, 0);
+        next = left.next();
+        vec![Heard::Partial(text.into(), span(0.0, end))]
+    });
+    let mut ear = start(&made, Lang::Chinese);
+    until("the last line", || ear.all().last().is_some_and(|h| said(h) == ("你對我", 0.0, 2.0)));
+    assert_eq!(ear.all(), [("你對我", 1.0), ("你對我們", 1.0), ("你對我", 2.0)].map(|(t, end)| Heard::Partial(t.into(), span(0.0, end))));
+}
+
+/// An engine that is held up while it says "nothing yet": the 9 ms are over when it
+/// has said so, but the next letter was there in time. So what counts is when it
+/// was asked, not when it answered.
+#[test]
+fn a_slow_answer_doesnt_make_the_letters_late() {
+    let begun = Instant::now();
+    loop {
+        let held = Arc::new(AtomicUsize::new(0));
+        let (told, mut given, mut over) = (held.clone(), None::<Instant>, false);
+        let made = Made::default().when_asked(move || {
+            let now = Instant::now();
+            let letters = match given {
+                _ if over => return vec![],
+                None => "你",
+                Some(given) if now < given + Duration::from_millis(6) && told.swap(1, SeqCst) == 0 => {
+                    std::thread::sleep((given + Duration::from_millis(12)).saturating_duration_since(now));
+                    return vec![];
+                }
+                Some(_) => "你對",
+            };
+            over = given.is_some();
+            given = Some(Instant::now());
+            vec![Heard::Partial(letters.into(), span(0.0, 1.0))]
+        });
+        let mut ear = start(&made, Lang::Chinese);
+        until("both letters", || ear.all().last().is_some_and(|h| said(h).0 == "你對"));
+        assert_eq!(ear.all(), [Heard::Partial("你對".into(), span(0.0, 1.0))]);
+        // On a busy machine it may be asked only when the next letter is there.
+        if held.load(SeqCst) == 1 {
+            return;
+        }
+        assert!(begun.elapsed() < Duration::from_secs(20), "never asked in time");
     }
-    std::thread::sleep(Duration::from_millis(40));
-    assert_eq!(ear.all(), [1.0, 2.0].map(|end| Heard::Partial("你對我".into(), span(0.0, end))));
 }
 
 /// Words that wait for more letters come before what ends them, and none is lost.
