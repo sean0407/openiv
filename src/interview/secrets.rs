@@ -131,7 +131,7 @@ pub fn talk(said: &[(Who, &str)]) -> Vec<String> {
     }
     // What a line says by itself is the same whoever's lines are around it.
     let mut own = Own::new();
-    let labels: Vec<bool> = lines.iter().map(|l| ends_in_label(l)).collect();
+    let labels: Vec<bool> = lines.iter().map(|l| ends_in_label(l) && about(&l.chars().collect::<Vec<_>>()).is_none()).collect();
     let bare: Vec<&str> = lines.iter().map(|l| bare_value(l)).collect();
     // Whole lines that go, and private places on the others.
     let mut gone = vec![false; lines.len()];
@@ -226,12 +226,14 @@ fn ends_in_label(line: &str) -> bool {
 }
 
 /// Hardly more than a value: digits, also in words, or one word that is
-/// written in no other letters. `s` is a `bare_value`, as in `spelled`.
+/// written in no other letters, or how a lock is turned ("左三右七"). `s` is a
+/// `bare_value`, as in `spelled`.
 fn is_told(s: &str) -> bool {
     let n = s.chars().filter(|c| c.is_alphanumeric()).count();
     let digits = n >= 2 && s.chars().all(|c| DIGITS.contains(c) || PAUSES.contains(c));
+    let turns = s.starts_with(['左', '右']) && s.contains(|c| DIGITS.contains(c)) && s.chars().all(|c| DIGITS.contains(c) || PAUSES.contains(c) || "左右轉到".contains(c));
     let word = s.is_ascii() && !s.contains(' ') && (n >= 6 || n >= 4 && s.contains(|c: char| c.is_ascii_digit()));
-    digits || word || is_value(&View::new(s).c, false)
+    digits || turns || word || is_value(&View::new(s).c, false)
 }
 
 /// Eight or more digits in a row, read out one by one. In figures they may as
@@ -314,8 +316,9 @@ pub fn lines(text: &str) -> Vec<Found> {
     on_lines(text, &found(text, usize::MAX, &mut Own::new()))
 }
 
-/// Whether a line is private by itself.
-type Own = HashMap<Vec<char>, bool>;
+/// Whether a line is private by itself, and whether it says nothing of the lines
+/// below it.
+type Own = HashMap<Vec<char>, (bool, bool)>;
 
 /// What `lines` goes by. No more than `most` lines below one that announces
 /// something go with it; then each of those is looked at by itself, too. `own`
@@ -333,14 +336,17 @@ fn found(text: &str, most: usize, own: &mut Own) -> Vec<Found> {
     // Private details that were taken out of the middle of a word: the rest of
     // it may be a part of a key.
     let cut = |c: &[char]| c.windows(4).any(|w| w[1] == HOLE && w[2] == HOLE && w[0].is_ascii_alphanumeric() && w[3].is_ascii_alphanumeric());
-    let mut hit: Vec<bool> = each.iter().map(|(a, b)| {
+    let (mut hit, quiet): (Vec<bool>, Vec<bool>) = each.iter().map(|(a, b)| {
         let line = &c[*a..*b];
-        !stopped() && own.get(line).copied().unwrap_or_else(|| {
-            let is = is_private(line, false) || cut(line);
+        if stopped() {
+            return (false, true);
+        }
+        own.get(line).copied().unwrap_or_else(|| {
+            let is = (is_private(line, false) || cut(line), hints(line).is_empty() && !person::heads(line) && !asks(line));
             own.insert(line.to_vec(), is);
             is
         })
-    }).collect();
+    }).unzip();
     for (a, b) in [random(c), commands(c), tables(c), labels(&v)].concat() {
         // Not what was taken out before.
         if !c[a..b].iter().any(|c| c.is_alphanumeric()) {
@@ -361,7 +367,11 @@ fn found(text: &str, most: usize, own: &mut Own) -> Vec<Found> {
         let bottom = each.len().min((n + 1).saturating_add(most));
         let paragraph = |from: usize| (from..bottom).find(|n| empty(*n)).unwrap_or(bottom);
         let next = |n: usize| (n + 1..each.len().min(n + 4)).find(|n| !empty(*n));
-        if person::heads(line(n)) {
+        // In a talk "你做過會員登入" is no heading.
+        let topic = if most == usize::MAX || quiet[n] { None } else { about(line(n)) };
+        if quiet[n] {
+            // Most lines are.
+        } else if person::heads(line(n)) {
             // All of the list below it, or what is after one empty line.
             let first = if n + 1 < each.len() && empty(n + 1) { n + 2 } else { n + 1 };
             let end = paragraph(first);
@@ -372,6 +382,15 @@ fn found(text: &str, most: usize, own: &mut Own) -> Vec<Found> {
             // The answer may be anything: it goes with what is below.
             last = if n + 1 < each.len() && empty(n + 1) { next(n).map_or(n, |n| paragraph(n) - 1) } else { paragraph(n) - 1 };
             hit[n] = true;
+        } else if let Some(alone) = topic {
+            // Only what looks like a value goes, each line by itself. One with a
+            // hint of its own was looked at above.
+            for m in (n + 1..bottom).filter(|m| hints(line(*m)).is_empty()) {
+                let said: String = line(m).iter().collect();
+                let bare = bare_value(&said);
+                // "Facebook" may answer a question.
+                hit[m] |= is_value(line(m), alone) || is_told(bare) && (alone || bare.contains(|c| DIGITS.contains(c)));
+            }
         } else if let Some(work) = announces(line(n)) {
             // One empty line in between doesn't count.
             let first = if n + 1 < each.len() && empty(n + 1) { n + 2 } else { n + 1 };
@@ -381,7 +400,7 @@ fn found(text: &str, most: usize, own: &mut Own) -> Vec<Found> {
             }
         }
         // Whatever the line says of it, what looks like values below it goes.
-        if last == n && let Some(plain) = names_one(line(n)) {
+        if last == n && !quiet[n] && topic.is_none() && let Some(plain) = names_one(line(n)) {
             // One with a hint of its own is a place of its own.
             while let Some(m) = next(last).filter(|m| *m < bottom && hints(line(*m)).is_empty() && is_value(line(*m), plain)) {
                 (hit[n], last) = (true, m);
@@ -415,6 +434,43 @@ fn names_one(c: &[char]) -> Option<bool> {
     let after = rest.iter().filter(|c| c.is_alphanumeric()).count();
     let aside = rest.iter().find(|c| !c.is_whitespace()).is_some_and(|c| "(（".contains(*c));
     Some(last.2 != Hint::Key && (after == 0 || aside) && !["重設", "重置", "忘記", "更換", "reset"].iter().any(|w| (0..last.0).any(|i| at_any(c, i, w))))
+}
+
+/// Hints that people also just talk about. All others are only used for what is
+/// secret or private.
+const TOPICS: &[&str] = &[
+    "登入", "登录", "帳號", "账号", "賬號", "帳戶", "账户", "戶頭", "使用者名稱",
+    "信用卡", "提款卡", "金融卡", "刷卡", "健保卡", "護照", "护照", "駕照", "身分證", "身份證", "身份证", "居留證", "車牌", "保單", "病歷", "病历", "序號",
+    "門禁", "解鎖", "開門", "後門", "大門", "鐵門", "側門", "門鎖", "電子鎖", "鑰匙盒", "鑰匙箱", "置物櫃", "儲物櫃", "行李箱", "保險箱", "保險櫃", "警報", "設防",
+    "驗證器", "兩步驟", "二步驟", "兩階段", "雙重驗證", "雙因素", "2FA",
+    "login", "logins", "signin", "account", "acct", "username", "userid", "card", "serial", "license", "licence", "passport", "wallet", "locker", "keypad",
+    "session", "sessionid", "cookie", "cookies", "token", "tokens", "key", "keys", "secret", "secrets", "webhook", "signature", "auth", "authorization", "recovery", "mfa", "authenticator",
+];
+/// Before "key", "token" or "secret": then nothing else is meant.
+const OF_A_SECRET: [&str; 12] = ["api", "access", "private", "secret", "ssh", "client", "auth", "refresh", "session", "encryption", "signing", "master"];
+
+/// Whether the line ends in one of `TOPICS` and has no other hint. Some(true): it
+/// is nothing else, but for a sign or a number ("1. 帳號").
+fn about(c: &[char]) -> Option<bool> {
+    // Most lines end in something else, and needn't be gone over.
+    static ENDS: LazyLock<Begins> = LazyLock::new(|| Begins::new(TOPICS.iter().map(|w| &w[w.char_indices().next_back().map_or(0, |l| l.0)..])));
+    let end = c.iter().rposition(|c| c.is_alphanumeric())? + 1;
+    if !ENDS.may(c[end - 1]) || c.contains(&HOLE) {
+        return None;
+    }
+    let hints = hints(c);
+    let topic = |(from, to, hint): &(usize, usize, Hint)| {
+        let name = text(&c[*from..*to]).to_lowercase();
+        let key = ["key", "keys", "token", "tokens", "secret", "secrets"].contains(&name.as_str());
+        // "setup key" is a hint of another kind than "key".
+        let secret = key && (*hint != Hint::Key || text(&c[..*from]).to_lowercase().split(|c: char| !c.is_ascii_alphanumeric()).rfind(|w| !w.is_empty()).is_some_and(|w| OF_A_SECRET.iter().any(|o| w.ends_with(o))));
+        !secret && TOPICS.iter().any(|w| w.eq_ignore_ascii_case(&name))
+    };
+    if hints.last()?.1 != end || !hints.iter().all(topic) {
+        return None;
+    }
+    let other = |i: usize| c[i].is_alphabetic() && !DIGITS.contains(c[i]) && !hints.iter().any(|h| (h.0..h.1).contains(&i));
+    Some(!(0..end).any(other))
 }
 
 /// A line that is hardly more than a value.
