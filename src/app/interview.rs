@@ -518,7 +518,7 @@ impl Importing {
     /// Pasted text wasn't looked through yet: whether it may go as it is, or
     /// something was taken out of it just now.
     fn clean(&mut self) -> bool {
-        let (text, masked) = import::mask(&self.text);
+        let (text, masked) = import::sift(&self.text);
         if masked == 0 {
             return true;
         }
@@ -542,7 +542,7 @@ impl Importing {
         } else if self.clean() {
             self.go();
         } else {
-            self.problem = Some("Private details were taken out just now. Look it over and send it again.".into());
+            self.problem = Some("Private details or a password were taken out just now. Look it over and send it again.".into());
         }
     }
 
@@ -695,7 +695,7 @@ struct Checking {
 
 impl Checking {
     fn new(resume: &str) -> Checking {
-        Checking { resume: import::mask(resume).0, ..Checking::default() }
+        Checking { resume: import::sift(resume).0, ..Checking::default() }
     }
 
     /// Something was typed that isn't on a card yet.
@@ -2258,7 +2258,7 @@ fn importing(ui: &mut Ui, st: &mut State) {
                     ui.add(TextEdit::multiline(&mut i.text).hint_text(t("Or paste it here")).char_limit(room).desired_rows(8).margin(vec2(8.0, 4.0)).desired_width(ui.available_width()));
                 });
                 if let Some(n) = i.masked.filter(|n| *n > 0) {
-                    w::hint(ui, &tf("Taken out: {} (e-mail, phone, birthday, ID number, address, LinkedIn link).", &[&n.to_string()]));
+                    w::hint(ui, &tf("Taken out: {} (e-mail, phone, birthday, ID number, address, LinkedIn link, password, key).", &[&n.to_string()]));
                 }
                 if i.cut || i.text.chars().count() > room {
                     problem(ui, &tf("Only the first {} letters are used.", &[&room.to_string()]));

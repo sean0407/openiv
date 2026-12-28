@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use super::budget::Model;
 use super::cards::Card;
 use super::coach::{Setup, holds, letters, plain};
-use super::{Wake, once};
+use super::{Wake, once, secrets};
 
 /// Letters that go to Claude at most.
 pub const ROOM: usize = 30_000;
@@ -30,7 +30,7 @@ const LITTLE: usize = 40;
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Page {
     pub text: String,
-    /// Phone numbers and the like that were taken out.
+    /// Phone numbers, passwords and the like that were taken out.
     pub masked: usize,
     /// It was longer than `ROOM`.
     pub cut: bool,
@@ -40,7 +40,7 @@ impl Page {
     fn new(text: &str) -> Result<Page> {
         let text = clean(text);
         ensure!(letters(&text) >= LITTLE, "There is hardly any text in it. If it is a scan or needs a login, paste the text instead.");
-        let (text, masked) = mask(&text);
+        let (text, masked) = sift(&text);
         let cut = text.chars().count() > ROOM;
         Ok(Page { text: text.chars().take(ROOM).collect(), masked, cut })
     }
@@ -252,6 +252,21 @@ pub fn mask(text: &str) -> (String, usize) {
         })
         .collect();
     (lines.join("\n"), n)
+}
+
+/// A resume as it may go to Claude: without private details, and without what is
+/// clearly a secret (`secrets::written`, with its known limits). Whatever reads,
+/// sends or checks one uses this, so that a quote is held against the words that
+/// went. Once more, it finds nothing.
+pub fn sift(text: &str) -> (String, usize) {
+    let (masked, n) = mask(text);
+    let out = secrets::written(&[&masked]).concat();
+    if out == masked {
+        return (masked, n);
+    }
+    // One may have gone together with a detail that was counted.
+    let more = secrets::marks(&out).saturating_sub(secrets::marks(&masked)).max(1);
+    (out, n + more)
 }
 
 /// Where the same is on each of these lines, when they are read in each of
@@ -531,6 +546,8 @@ impl Organizer {
         let o = Organizer { found: Arc::default(), stop: Arc::default() };
         let (found, stop) = (o.found.clone(), o.stop.clone());
         std::thread::spawn(move || {
+            // A memory was looked through line by line, and agreed to as it is.
+            let text = if memory { text } else { sift(&text).0 };
             let mut r = Reading::new(&text);
             let end = once::ask(setup, MODEL, &request(&text, memory), &stop, |t| {
                 r.add(t);
@@ -864,6 +881,89 @@ mod tests {
         assert!(matches!(f.state, State::Failed(_)) && spent == 0.0);
         let (f, spent) = run("limit", "http://127.0.0.1:1/".into(), 0.001);
         assert_eq!((f.state, spent), (State::Failed("the month's limit is in the way".into()), 0.0));
+    }
+
+    #[test]
+    fn a_secret_in_a_resume_doesnt_go_and_quotes_still_match() {
+        const WITH: &str = "2021/03 - 2025/11 範例科技 資深工程師\n後台帳號 admin，密碼：Sunny2024!，帶 8 人維運\n串接 {key} 做客服，每月 3 萬通\nWiFi 密碼\nmaple9lake\n護照號碼 312456789，去過 12 國\n刷卡測試用 4111 1111 1111 1111，成功率 99%\n電話 0912-345-678";
+        let key = ["sk-ant-", "api03-", &"a1B2c3D4e5F6g7H8".repeat(4)].concat();
+        let cv = WITH.replace("{key}", &key);
+        let gone = ["Sunny2024", "a1B2c3D4", "maple9lake", "312456789", "4111", "0912"];
+        // Read from a file, and what the person sees of it.
+        let page = Page::new(&cv).unwrap();
+        assert!(gone.iter().all(|g| !page.text.contains(g)) && page.masked == 6, "{} {}", page.masked, page.text);
+        assert_eq!(sift(&page.text), (page.text.clone(), 0), "once is enough");
+        // To make cards, first and again: what goes is what is quoted.
+        let ev = |v: Value| format!("data: {v}\n\n");
+        let answer = "T: 維運\n- 帶 8 人維運 || 密碼：［已移除］，帶 8 人維運\n- 每月 3 萬通 || 做客服，每月 3 萬通\n- 成功率 99% || 成功率 99%\n- 密碼 Sunny2024 || 密碼：Sunny2024!，帶 8 人維運\n";
+        let body = ev(json!({"type": "content_block_delta", "delta": {"type": "text_delta", "text": answer}})) + &ev(json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 9}})) + &ev(json!({"type": "message_stop"}));
+        let (url, asked) = hearing(format!("HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n{body}"));
+        let book = std::env::temp_dir().join(format!("openiv-import-{}-secret.json", std::process::id()));
+        super::super::budget::Book::update(&book, |b| b.limit = 200.0).unwrap();
+        for _ in 0..2 {
+            let o = Organizer::with(Setup { url: url.clone(), book: book.clone(), key: Box::new(|| Ok(Some("k".into()))) }, cv.clone(), false, Arc::new(|| {}));
+            let t = std::time::Instant::now();
+            while o.found().state == State::Working && t.elapsed().as_secs() < 10 {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let f = o.found();
+            assert_eq!((f.state, f.drafts.len(), f.dropped), (State::Done(true), 1, 1), "{:?}", f.drafts);
+            assert_eq!(f.drafts[0].card.points, "帶 8 人維運\n每月 3 萬通\n成功率 99%");
+        }
+        let asked = asked.lock().unwrap();
+        assert!(asked.len() == 2 && asked.iter().all(|a| a.contains("帶 8 人維運") && gone.iter().all(|g| !a.contains(g))), "{asked:?}");
+    }
+
+    /// Every made-up resume there is, alone and all in one.
+    #[test]
+    fn a_resume_without_a_secret_stays_as_it_is() {
+        let careers = secrets::samples::NORMAL.iter().chain(secrets::samples::CAREER);
+        let mut all: Vec<String> = ["cv.pdf", "cv.docx", "cv.txt"].map(|f| clean(&read_raw(&sample(f)))).into();
+        all.push(CV.into());
+        all.extend(careers.clone().map(|c| c.to_string()));
+        all.push(careers.copied().collect::<Vec<_>>().join("\n"));
+        for text in all {
+            // Only what always went: phone numbers and the like.
+            assert_eq!(sift(&text), mask(&text));
+        }
+        assert_eq!(sift(CV), (CV.into(), 0));
+    }
+
+    fn read_raw(path: &Path) -> String {
+        match path.extension().unwrap().to_str().unwrap() {
+            "pdf" => pdf(path).unwrap(),
+            "docx" => textutil(&["-convert", "txt", "-stdout"], Some(path), None).unwrap(),
+            _ => std::fs::read_to_string(path).unwrap(),
+        }
+    }
+
+    /// Like `server`, and keeps what it was asked.
+    fn hearing(reply: String) -> (String, Arc<Mutex<Vec<String>>>) {
+        use std::io::{Read, Write};
+        let s = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (url, asked) = (format!("http://{}/", s.local_addr().unwrap()), Arc::<Mutex<Vec<String>>>::default());
+        let keep = asked.clone();
+        std::thread::spawn(move || {
+            for c in s.incoming() {
+                let mut c = c.unwrap();
+                let (mut got, mut b) = (vec![], [0; 4096]);
+                loop {
+                    let n = c.read(&mut b).unwrap_or(0);
+                    got.extend(&b[..n]);
+                    let text = String::from_utf8_lossy(&got);
+                    let whole = text.split_once("\r\n\r\n").is_some_and(|(head, body)| {
+                        let long = head.lines().find_map(|l| l.to_lowercase().strip_prefix("content-length:").and_then(|n| n.trim().parse::<usize>().ok()));
+                        long.is_some_and(|n| body.len() >= n)
+                    });
+                    if n == 0 || whole {
+                        break;
+                    }
+                }
+                keep.lock().unwrap().push(String::from_utf8_lossy(&got).into_owned());
+                let _ = c.write_all(reply.as_bytes());
+            }
+        });
+        (url, asked)
     }
 
     #[test]
