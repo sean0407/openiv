@@ -1036,7 +1036,7 @@ mod tests {
                     let text = String::from_utf8_lossy(&got);
                     let whole = text.split_once("\r\n\r\n").is_some_and(|(head, body)| {
                         let long = head.lines().find_map(|l| l.to_lowercase().strip_prefix("content-length:").and_then(|n| n.trim().parse::<usize>().ok()));
-                        long.is_some_and(|n| body.len() >= n)
+                        long.is_none_or(|n| body.len() >= n)
                     });
                     if n == 0 || whole {
                         break;
