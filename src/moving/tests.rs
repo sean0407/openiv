@@ -994,17 +994,159 @@ fn of_the_updater_only_the_choices_come_along() {
     assert_eq!(choices(&BTreeMap::new()), []);
 }
 
+/// Updates are wholly on or wholly off, never with the old version's list or
+/// page. Which of the two it is, `SUFeedURL` in Info.plist says:
+///
+/// - On: it is an https address of OpenWhy's `appcast.xml`, and the page that
+///   opens without Sparkle and the script's downloads are in the same place.
+/// - Off, until there is such a place: no `SUFeedURL`, or an empty one, and
+///   nothing in Info.plist turns updates on. One function in `updater.rs`, of
+///   any name, reads `"SUFeedURL"` from the bundle (its body has the word); here
+///   it is `feed`. `load` gives up without it, before it looks for Sparkle
+///   (`!feed()`, `feed()?` or `feed().is_none()`). The line before
+///   `section(ui, "UPDATES")` is an `if` that asks it, and so is one of the four
+///   lines up to the menu's "Check for Updates…". Instead of `feed()` they may ask
+///   a field of `update`, if `status` sets it from `feed()`. There is no address
+///   in `updater.rs`, and the scripts make no `appcast.xml`, unless who runs them
+///   gives the address.
 #[test]
 fn updates_come_from_the_new_list_only() {
-    let plist = file("support/Info.plist");
-    let feed = after(&plist, "<key>SUFeedURL</key>");
-    let low = feed.to_lowercase();
-    assert!(low.starts_with("https://") && low.contains("openwhy") && low.ends_with("appcast.xml") && !old_name(&low), "{feed}");
-    // Where the updates are, and the page that opens without Sparkle.
-    for (path, line) in [("scripts/package-release.sh", "URL="), ("src/app/updater.rs", "const RELEASES")] {
-        let text = file(path);
-        let l = text.lines().find(|l| l.starts_with(line)).unwrap().to_lowercase();
-        assert!(l.contains("openwhy") && !old_name(&l), "{path}: {l}");
+    let wrong = updates_wrong(&repo().into_iter().collect());
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+const PACK: &str = "scripts/package-release.sh";
+const UPDATER: &str = "src/app/updater.rs";
+const SETTINGS_UI: &str = "src/app/ui.rs";
+const MENU: &str = "src/app/menubar.rs";
+
+/// What is neither on nor off in these files, by their path.
+fn updates_wrong(files: &BTreeMap<String, String>) -> Vec<String> {
+    let text = |path: &str| program(path, files.get(path).map_or("", |t| t));
+    let mut wrong = vec![];
+    let mut must = |ok: bool, says: &str| if !ok { wrong.push(says.to_string()) };
+    for (path, _) in files.iter().filter(|(p, _)| ["src/", "support/", "scripts/", ".github/"].iter().any(|d| p.starts_with(d)) && !p.starts_with("src/moving")) {
+        let low = text(path).to_lowercase();
+        must(!low.contains("sean0407/openiv") && !low.contains("sean0407/openrec"), &format!("{path} leads to the old version"));
+    }
+    let plist = &files["support/Info.plist"];
+    let value = |key: &str| plist.split_once(&format!("<key>{key}</key>")).map(|p| p.1.trim_start());
+    let feed = value("SUFeedURL").and_then(|v| v.strip_prefix("<string>")?.split_once("</string>")).map_or("", |v| v.0.trim());
+    let (updater, pack) = (text(UPDATER), text(PACK));
+    // `REC_DOWNLOAD_URL` may give another one.
+    let downloads = pack.lines().find(|l| l.starts_with("URL=")).unwrap_or("");
+    if !feed.is_empty() {
+        let low = feed.to_lowercase();
+        must(low.starts_with("https://") && low.contains("openwhy") && low.ends_with("/appcast.xml") && !old_name(&low), "the list isn't OpenWhy's");
+        let place = feed.split("/releases/").next().unwrap();
+        for (path, line) in [(PACK, downloads), (UPDATER, updater.lines().find(|l| l.starts_with("const RELEASES")).unwrap_or(""))] {
+            must(line.contains(&format!("{place}/releases")), &format!("{path} has another place than the list"));
+        }
+        return wrong;
+    }
+    for key in ["SUEnableAutomaticChecks", "SUAutomaticallyUpdate"] {
+        must(value(key).is_none_or(|v| v.starts_with("<false/>")), &format!("{key} without a list"));
+    }
+    must(!updater.contains("https://") && !updater.contains("http://"), "the updater has an address");
+    let release: String = files.keys().filter(|p| p.starts_with(".github/")).map(|p| text(p)).collect();
+    must(!(pack.contains("appcast.xml") || release.contains("appcast.xml")) || !downloads.is_empty() && !downloads.contains("http"), "a list is packed, with nowhere to be");
+    let functions = functions(&updater);
+    let Some((name, _)) = functions.iter().find(|(_, body)| body.contains("\"SUFeedURL\"")) else {
+        must(false, "nothing in the updater reads SUFeedURL");
+        return wrong;
+    };
+    let body = |name: &str| functions.iter().find(|f| f.0 == name).map_or("", |f| f.1.as_str());
+    let before = body("load").split("Sparkle.framework").next().unwrap();
+    must(["!NAME()", "NAME()?", "NAME().is_none()"].iter().any(|w| before.contains(&w.replace("NAME", name))), "the updater starts without a list");
+    let field = body("status").contains(&format!("{name}()"));
+    let asks = |l: &str| l.contains("if ") && (l.contains(&format!("{name}()")) || field && l.contains("update."));
+    let above = |path: &str, what: &str, lines: usize| {
+        let t = text(path);
+        let Some(at) = t.find(what) else { return true };
+        let all: Vec<&str> = t[..at + what.len()].lines().filter(|l| !l.trim().is_empty()).collect();
+        all.iter().rev().take(lines).any(|l| asks(l))
+    };
+    must(above(SETTINGS_UI, "section(ui, \"UPDATES\")", 2), "the settings show updates");
+    must(above(MENU, "\"Check for Updates…\"", 4), "the menu has updates");
+    wrong
+}
+
+/// The functions that aren't inside anything, with their bodies.
+fn functions(program: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = vec![];
+    let mut inside = false;
+    for l in program.lines() {
+        if !l.starts_with(char::is_whitespace) && let Some((_, rest)) = l.split_once("fn ") {
+            out.push((rest.split(['(', '<']).next().unwrap().into(), String::new()));
+            inside = true;
+        }
+        if inside {
+            out.last_mut().unwrap().1.push_str(&format!("{l}\n"));
+            inside = l != "}" && !(l.contains("fn ") && l.ends_with('}'));
+        }
+    }
+    out
+}
+
+/// The check above finds what is half on and half off.
+#[test]
+fn half_an_updater_is_found() {
+    let plist = |feed: &str| format!("<dict>{feed}<key>SUEnableAutomaticChecks</key>\n<false/>\n<key>SUAutomaticallyUpdate</key>\n<false/></dict>");
+    let key = |url: &str| format!("<key>SUFeedURL</key>\n<string>{url}</string>\n");
+    let new = "https://github.com/sean0407/openwhy/releases";
+    let old = "https://github.com/sean0407/openiv/releases";
+    let made = |files: [(&str, String); 5]| -> BTreeMap<String, String> { files.map(|(p, t)| (p.to_string(), t)).into() };
+    let off = made([
+        ("support/Info.plist", plist("")),
+        (UPDATER, "pub fn listed() -> bool {\n    info(\"SUFeedURL\").is_some_and(|u| !u.is_empty())\n}\n\nfn load() -> Option<Updater> {\n    if translocated() || !listed() {\n        return None;\n    }\n    open(\"Sparkle.framework\")\n}\n\npub fn status() -> Status {\n    Status::default()\n}\n".into()),
+        (SETTINGS_UI, "    if super::updater::listed() {\n        section(ui, \"UPDATES\");\n    }\n".into()),
+        (MENU, "    if super::updater::listed() {\n        items.push(item(\"Check for Updates…\"));\n    }\n".into()),
+        (PACK, "ditto dist/OpenWhy.app dist/OpenWhy.zip\n".into()),
+    ]);
+    let on = made([
+        ("support/Info.plist", plist(&key(&format!("{new}/latest/download/appcast.xml")))),
+        (UPDATER, format!("const RELEASES: &str = \"{new}/latest\";\n")),
+        (SETTINGS_UI, "    section(ui, \"UPDATES\");\n".into()),
+        (MENU, "    item(\"Check for Updates…\")\n".into()),
+        (PACK, format!("URL=\"${{REC_DOWNLOAD_URL:-{new}/download}}\"\npack dist/appcast.xml\n")),
+    ]);
+    let empty = [off.clone(), made([("support/Info.plist", plist(&key(""))), (UPDATER, off[UPDATER].clone()), (SETTINGS_UI, off[SETTINGS_UI].clone()), (MENU, off[MENU].clone()), (PACK, off[PACK].clone())])];
+    for good in empty.iter().chain([&on]) {
+        assert_eq!(updates_wrong(good), [""; 0]);
+    }
+    // Through what the window knows about updates.
+    let mut by_field = off.clone();
+    by_field.insert(SETTINGS_UI.into(), "    if st.update.listed {\n        section(ui, \"UPDATES\");\n    }\n".into());
+    assert_eq!(updates_wrong(&by_field), ["the settings show updates"], "nobody sets that field");
+    let set = by_field[UPDATER].replace("Status::default()", "Status { listed: listed(), ..Status::default() }");
+    by_field.insert(UPDATER.into(), set);
+    assert_eq!(updates_wrong(&by_field), [""; 0]);
+
+    let starts = "the updater starts without a list";
+    for (files, path, from, to, says) in [
+        (&off, UPDATER, " || !listed()", "", starts),
+        (&off, UPDATER, "    if translocated() || !listed() {\n        return None;\n    }\n    open(\"Sparkle.framework\")\n", "    open(\"Sparkle.framework\");\n    if !listed() {\n        return None;\n    }\n", starts),
+        (&off, UPDATER, "\"SUFeedURL\"", "\"other\"", "nothing in the updater reads SUFeedURL"),
+        (&off, UPDATER, "pub fn status", &format!("const RELEASES: &str = \"{new}\";\npub fn status"), "the updater has an address"),
+        (&off, UPDATER, "pub fn status", &format!("const RELEASES: &str = \"{old}\";\npub fn status"), "src/app/updater.rs leads to the old version"),
+        (&off, SETTINGS_UI, "if super::updater::listed() ", "", "the settings show updates"),
+        (&off, MENU, "if super::updater::listed() ", "", "the menu has updates"),
+        (&off, "support/Info.plist", "<false/>", "<true/>", "SUEnableAutomaticChecks without a list"),
+        (&off, PACK, "ditto", &format!("URL=\"${{REC_DOWNLOAD_URL:-{old}/download}}\"\nmake dist/appcast.xml\nditto"), "scripts/package-release.sh leads to the old version"),
+        (&off, PACK, "ditto", "make dist/appcast.xml\nditto", "a list is packed, with nowhere to be"),
+        (&on, "support/Info.plist", "openwhy", "openiv", "the list isn't OpenWhy's"),
+        (&on, "support/Info.plist", "https:", "http:", "the list isn't OpenWhy's"),
+        (&on, "support/Info.plist", "sean0407/openwhy", "sean0407/openwhy-other", "scripts/package-release.sh has another place than the list"),
+        (&on, UPDATER, "openwhy", "openiv", "src/app/updater.rs has another place than the list"),
+        (&on, PACK, "openwhy", "openiv", "scripts/package-release.sh leads to the old version"),
+        // The list taken away, and nothing else.
+        (&on, "support/Info.plist", &key(&format!("{new}/latest/download/appcast.xml")), "", "nothing in the updater reads SUFeedURL"),
+    ] {
+        let mut f = files.clone();
+        assert!(f[path].contains(from), "{path}: {from}");
+        f.insert(path.into(), f[path].replacen(from, to, 1));
+        let wrong = updates_wrong(&f);
+        assert!(wrong.iter().any(|w| w == says), "{path}, {from:?} to {to:?}: {wrong:?}");
     }
 }
 
