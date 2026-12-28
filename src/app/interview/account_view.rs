@@ -9,6 +9,8 @@
 //!   no dollars, nothing that tells them to save one. The choice of the model
 //!   stays. Without one there isn't a word of all this anywhere, and the page
 //!   is as it was.
+//! - Where the other pages say to save a key, they say to sign in: the last three texts
+//!   below, for the practice and the six questions, the import and the check.
 //! - `State::has_key` stands for "Claude can be asked": with a service, that somebody
 //!   is signed in. `State::refresh` looks, and asks who it is and how many are left, away
 //!   from the window; so does the end of an interview.
@@ -55,6 +57,12 @@
 //! 請輸入 {} 確認
 //! Delete for Good
 //! 永久刪除
+//! To start, sign in above.
+//! 請先在上方登入，才能開始。
+//! Sign in first, or add the cards by hand.
+//! 請先登入，或手動新增經歷卡。
+//! Sign in for the full check. What is below was found on this Mac.
+//! 登入後才能完整審查。下面是在這台 Mac 上先檢查到的。
 //! ```
 
 #![allow(dead_code)]
@@ -126,7 +134,7 @@ mod tests {
         let head = include_str!("account_view.rs").split("#![allow").next().unwrap();
         let block = head.split("//! ```text\n").nth(1).unwrap().split("//! ```").next().unwrap();
         let lines: Vec<&str> = block.lines().map(|l| l.trim_start_matches("//!").trim()).collect();
-        assert_eq!(lines.len(), 28);
+        assert_eq!(lines.len(), 34);
         lines.chunks(2).map(|c| (c[0], c[1])).collect()
     }
 
@@ -270,7 +278,13 @@ mod tests {
         let text = once(&mut w, &mut st, "用瀏覽器以 Google 帳號登入");
         assert!(text.contains("Sonnet 5.6") && !text.contains("US$"), "{text}");
         let whole = page(&mut w, &mut st, true);
-        assert!(!["金鑰", "Claude Console", "每月上限"].iter().any(|t| whole.contains(t)), "{whole}");
+        assert!(!["金鑰", "Claude Console", "每月上限"].iter().any(|t| whole.contains(t)) && whole.contains("請先在上方登入，才能開始。"), "{whole}");
+        st.import = Some(Importing { masked: Some(0), text: "虛構的履歷：在門市排班三年，也帶過新人。".into(), ..Importing::new(Into::Cards) });
+        let import = all(&w.settled(|ui| importing(ui, &mut st)));
+        assert!(import.contains("請先登入，或手動新增經歷卡。") && !import.contains("金鑰"), "{import}");
+        st.checking = Some(Checking::new("虛構的履歷：在門市排班三年，也帶過新人。"));
+        let check = all(&w.settled(|ui| checking(ui, &mut st)));
+        assert!(check.contains("登入後才能完整審查。") && !check.contains("金鑰"), "{check}");
         let mut st = window(Some(f.ready()));
         st.refresh();
         assert!(st.has_key, "Claude can be asked");

@@ -382,6 +382,9 @@ impl Shared {
                 got.extend(&b[..n]);
             };
             self.answer(&mut c, line, &head, &body)?;
+            if head.to_lowercase().contains("connection: close") {
+                return Ok(());
+            }
         }
     }
 

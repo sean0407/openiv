@@ -914,6 +914,22 @@ mod tests {
         end(iv);
     }
 
+    /// Only the service knows that the sign-in ran out: nobody sees any of it.
+    #[test]
+    fn a_question_goes_again_with_a_renewed_sign_in() {
+        let f = Fake::new();
+        let b = f.ready();
+        let iv = listen(&f, setup(&f, &b, Kind::Interview), true, &[(0.3, Q1), (5.0, Q2)]);
+        see(&iv, "the first answer", 5, answered);
+        f.service_later(Duration::from_secs(3600));
+        until("the second question, twice", 12, || f.asked("messages").len() == 3);
+        see(&iv, "both answers", 8, |l| l.lines.len() == 2 && l.coach.ai == Ai::Ready && answered(l));
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!((f.asked("messages").len(), f.asked("refresh").len(), f.left()), (3, 1, 4));
+        assert_eq!(ids(&f.asked("messages")).len(), 1);
+        end(iv);
+    }
+
     #[test]
     fn a_service_that_comes_back_is_asked_again() {
         let f = Fake::new();
