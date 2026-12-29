@@ -1889,7 +1889,9 @@ fn prepare(ui: &mut Ui, st: &mut State) {
             st.guess();
             heading(ui, "What should Claude read on the screen?");
             w::card(ui, |ui| {
-                ways(ui, st, ui.available_width());
+                if let Some(name) = ways(ui, st, ui.available_width()) {
+                    long_name(ui, &name);
+                }
                 w::hint(ui, "During the interview press Read Screen or ⌃⌥S. You can change this then, too.");
             });
         }
@@ -3239,8 +3241,8 @@ fn finding(ui: &mut Ui, cards: &mut Vec<Card>, locked: bool, c: &mut Checking, n
     done
 }
 
-/// Choose what Claude reads.
-fn ways(ui: &mut Ui, st: &mut State, width: f32) {
+/// Choose what Claude reads. Returns the name of it if the box is too narrow for that.
+fn ways(ui: &mut Ui, st: &mut State, width: f32) -> Option<String> {
     let displays = look::displays();
     let name = |id: u32| displays.iter().position(|d| d.0 == id).map_or(t("a lost screen").to_string(), |i| tf("Screen {}", &[&(i + 1).to_string()]));
     let current = match &st.way {
@@ -3274,6 +3276,21 @@ fn ways(ui: &mut Ui, st: &mut State, width: f32) {
     if st.way != was {
         changed(st);
     }
+    let s = ui.spacing();
+    let room = width - 2.0 * s.button_padding.x - s.icon_spacing - s.icon_width;
+    let long = ui.painter().layout_no_wrap(current.clone(), egui::TextStyle::Button.resolve(ui.style()), Color32::PLACEHOLDER).size().x > room;
+    long.then_some(current)
+}
+
+/// The name of what is read, below its box: in two lines, without its middle if that is
+/// still too long. Names of windows often differ at the end.
+fn long_name(ui: &mut Ui, name: &str) {
+    let color = theme::pal(ui).secondary;
+    let fits = |s: &str| ui.painter().layout(s.into(), egui::FontId::proportional(SECONDARY), color, ui.available_width()).rows.len() <= 2;
+    let all: Vec<char> = name.chars().collect();
+    let part = |n: usize| all[..n.div_ceil(2)].iter().chain(&['…']).chain(&all[all.len() - n / 2..]).collect::<String>();
+    let name = if fits(name) { name.into() } else { part((1..all.len()).collect::<Vec<_>>().partition_point(|n| fits(&part(*n)))) };
+    ui.add(Label::new(RichText::new(name).size(SECONDARY).color(color)).wrap());
 }
 
 /// What is watched is another thing now.
@@ -3288,7 +3305,7 @@ fn reader(ui: &mut Ui, st: &mut State, log: &Log) {
     let p = theme::pal(ui);
     egui::Panel::top("interview-screen").frame(egui::Frame::NONE.fill(p.window).inner_margin(Margin::symmetric(16, 8))).show(ui, |ui| {
         let ready = st.may_look();
-        ui.horizontal(|ui| {
+        let long = ui.horizontal(|ui| {
             let b = Button::new(t(if log.look.busy { "Reading…" } else { "Read Screen" }));
             if ui.add_enabled(ready && !log.look.busy, b).on_hover_text("⌃⌥S").clicked() {
                 st.look();
@@ -3304,9 +3321,12 @@ fn reader(ui: &mut Ui, st: &mut State, log: &Log) {
                 }
                 let auto = RichText::new(t("Auto")).size(SECONDARY + 1.0).color(if on { ORANGE } else { p.text });
                 ui.label(auto).on_hover_text(t("Reads it by itself when it changes, at most every 10 seconds. Off again after each interview."));
-                ways(ui, st, ui.available_width());
-            });
-        });
+                ways(ui, st, ui.available_width())
+            }).inner
+        }).inner;
+        if let Some(name) = long {
+            long_name(ui, &name);
+        }
         let say = |ui: &mut Ui, text: String, color: Color32| {
             ui.add_space(2.0);
             ui.add(Label::new(RichText::new(text).size(SECONDARY).color(color)).wrap());
