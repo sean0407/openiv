@@ -227,6 +227,13 @@ impl Page<'_> {
     fn fits(&self, st: &mut State) {
         none(self.faults(st));
     }
+
+    /// The texts of the page that end with "…", with all of it in sight.
+    fn cut(&self, st: &mut State) -> Vec<String> {
+        let size = |s: &egui::Vec2| vec2(s.x, 9_000.0 + s.y);
+        let tall: Vec<_> = self.sizes.iter().map(size).collect();
+        Page { sizes: &tall, ..*self }.faults(st).into_iter().filter(|f| f.contains(CUT)).collect()
+    }
 }
 
 /// Somebody with long cards, who has agreed. Nothing of it is written.
@@ -326,6 +333,23 @@ fn the_page_before_an_interview_with_everything_agreed_fits() {
     let mut st = all_agreed();
     let fields = in_fields();
     none(whole(Page { name: "all agreed", sizes: &LOW, fields: &of(&fields), must: &[] }.faults(&mut st)));
+}
+
+/// The voices of a practice by their names, and that for none of them.
+#[test]
+fn the_name_of_a_voice_isnt_cut_short() {
+    let mut faults = vec![];
+    for (name, quality) in [("Meijia", 3), ("Siri Voice 2 (Traditional Chinese)", 2)] {
+        for chosen in [false, true] {
+            let mut st = all_agreed();
+            st.voices = vec![voice(name, quality)];
+            if chosen {
+                *st.prefs.say.picked(st.lang) = Some(name.to_string());
+            }
+            faults.extend(Page { name, sizes: &LOW, fields: &[], must: &[] }.cut(&mut st));
+        }
+    }
+    none(faults);
 }
 
 fn all_agreed() -> State {
@@ -451,6 +475,15 @@ fn the_files_of_a_memory_fit() {
     none(whole(faults));
 }
 
+/// Their names, whose they are and of when.
+#[test]
+fn the_names_of_a_memorys_files_arent_cut_short() {
+    let (home, mut st) = files("cut");
+    let faults = files_page().cut(&mut st);
+    std::fs::remove_dir_all(home).unwrap();
+    none(faults);
+}
+
 fn files_page() -> Page<'static> {
     Page { name: "files", sizes: &LOW, fields: &[], must: &[] }
 }
@@ -484,6 +517,12 @@ fn the_drafts_fit() {
     none(whole(drafts(|p, st| p.faults(st))));
 }
 
+/// What was added and what was left out, by its title.
+#[test]
+fn the_titles_of_decided_drafts_arent_cut_short() {
+    none(drafts(|p, st| p.cut(st)));
+}
+
 fn drafts(look: impl Fn(&Page, &mut State) -> Vec<String>) -> Vec<String> {
     let mut faults = vec![];
     let draft = |title: &str| import::Draft { card: Card { from: String::new(), ..card(title) }, quotes: vec![format!("{ANSWER}{WORD}"), CORPORATION.into()] };
@@ -505,6 +544,12 @@ fn drafts(look: impl Fn(&Page, &mut State) -> Vec<String>) -> Vec<String> {
 #[test]
 fn the_check_of_the_material_fits() {
     none(whole(check().faults(&mut checked())));
+}
+
+/// What was said to a finding, with the words it is about.
+#[test]
+fn what_is_settled_isnt_cut_short() {
+    none(check().cut(&mut checked()));
 }
 
 fn check() -> Page<'static> {
@@ -631,6 +676,12 @@ fn room(page: &Page, st: &mut State) -> Vec<String> {
     faults
 }
 
+/// The reasons are there in full, not only for who points at them.
+#[test]
+fn why_nothing_is_heard_isnt_cut_short() {
+    none(both_sides(&UNHEARD, |p, st| p.cut(st)));
+}
+
 /// A name, why the language stays, and why the microphone isn't heard.
 type Said = (&'static str, Option<&'static str>, Option<&'static str>);
 const HEARD: [Said; 1] = [("microphone", None, None)];
@@ -657,6 +708,12 @@ fn both_sides(all: &[Said], look: impl Fn(&Page, &mut State) -> Vec<String>) -> 
 #[test]
 fn reading_the_screen_fits() {
     none(whole(reading(|p, st| p.faults(st))));
+}
+
+/// What is read, as it was chosen, or that nothing is.
+#[test]
+fn what_is_read_off_the_screen_isnt_cut_short() {
+    none(reading(|p, st| p.cut(st)));
 }
 
 fn reading(look: impl Fn(&Page, &mut State) -> Vec<String>) -> Vec<String> {
