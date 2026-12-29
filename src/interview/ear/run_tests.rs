@@ -1069,6 +1069,34 @@ fn their_words_from_the_loudspeakers_are_not_the_persons() {
 /// microphone beside it, that isn't opened here.
 #[test]
 fn a_practices_question_is_theirs_and_on_time() {
+    // While the machine stands still no sound is on time, and nothing is learnt of
+    // the App: then once more. If it went on, there is no second try.
+    for _ in 0..4 {
+        let (off, stood) = a_practices_question();
+        if off.abs() < 0.15 {
+            return;
+        }
+        assert!(stood > 0.1, "{off} s off, and the machine stood still for no more than {stood}");
+    }
+    panic!("the machine stood still each time");
+}
+
+/// How many seconds after its time the question is heard, and the longest that
+/// nothing ran meanwhile, as a thread sees it that has nothing to do with it.
+fn a_practices_question() -> (f64, f64) {
+    let over = Arc::new(AtomicBool::new(false));
+    let watch = std::thread::spawn({
+        let over = over.clone();
+        move || {
+            let (mut last, mut longest) = (Instant::now(), 0.0f64);
+            while !over.load(SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+                longest = longest.max(last.elapsed().as_secs_f64());
+                last = Instant::now();
+            }
+            longest
+        }
+    });
     let stage = Stage::default();
     let made = model().with(|m, _| {
         let loud = |s: &f32| s.abs() > 0.25;
@@ -1085,8 +1113,8 @@ fn a_practices_question_is_theirs_and_on_time() {
     assert_eq!(stage.began(), ["fed, Default"]);
     until("the question", || going.see(|l| !l.lines.is_empty()));
     let (asked, l) = going.see(|l| (l.practice.as_ref().unwrap().asked[0], l.lines[0].clone()));
-    // The second of quiet comes first.
-    assert!((l.start - asked - 1.0).abs() < 0.15, "said at {asked}, and heard from {}", l.start);
+    over.store(true, SeqCst);
+    let stood = watch.join().unwrap();
     // The loudspeakers in the microphone, and then the person.
     stage.say(settled(ME, "你怎麼排班", l.start + 0.1, l.end + 0.1));
     stage.say(settled(ME, "我提前兩週公布", l.end + 0.5, l.end + 1.0));
@@ -1097,6 +1125,8 @@ fn a_practices_question_is_theirs_and_on_time() {
     assert!(!stage.see(|p| p.looked.contains(&Device::SystemSound) || !p.asked.is_empty()));
     made.set(|m| m.last.clear());
     assert_eq!(going.stop(), Ok(()), "that nobody takes the sound any more is no failure");
+    // The second of quiet comes first.
+    (l.start - asked - 1.0, stood)
 }
 
 #[test]
@@ -1237,6 +1267,50 @@ fn the_question_before_the_change_is_heard_again() {
     assert_eq!(going.stop(), Ok(()));
 }
 
+/// A question they are still asking after 11 s: the new language has it whole, from
+/// its beginning, and not only its last 10 seconds.
+#[test]
+fn a_long_question_is_heard_again_from_its_beginning() {
+    let folder = Folder::new();
+    let wav = folder.0.join("a.wav");
+    write_wav(&wav, &sound(&[(0.0, 500), (0.2, 13000), (0.0, 6000)]).concat());
+    let heard = |got: &[f32]| {
+        let loud = |s: &f32| s.abs() > 0.1;
+        got.iter().position(loud).map(|from| (secs(from), secs(got.iter().rposition(loud).unwrap() + 1)))
+    };
+    // The old one writes along and never settles it, the new one once it has all of it.
+    let zh = model().with(move |m, _| {
+        if let Some((from, to)) = heard(&m.got) {
+            let text = if to - from > 11.0 { "hen chang de wen ti" } else { "hen chang" };
+            m.says.push(Heard::Partial(text.into(), span(from, to)));
+        }
+        Ok(())
+    });
+    let en = model().with(move |m, _| {
+        if let Some((from, to)) = heard(&m.got).filter(|_| m.last.is_empty()) {
+            let all = to - from > 12.9;
+            let text = if all { "A long question?" } else { "A long" };
+            m.says.push(if all { Heard::Final(text.into(), span(from, to)) } else { Heard::Partial(text.into(), span(from, to)) });
+            if all {
+                m.last.push(Heard::Final(text.into(), span(from, to)));
+            }
+        }
+        Ok(())
+    });
+    let going = begin(Muted(Stage::default()), Arc::new(ByLang(zh.clone(), en.clone())), Source::File(wav), None);
+    until("they are at it", || going.see(|l| l.partial == "hen chang de wen ti"));
+    going.see(|l| l.want = Lang::English);
+    until("the question in English", || going.see(|l| l.lines.len() == 2));
+    going.see(|l| {
+        assert_eq!(lines(l), [line(Who::Them, "hen chang de wen ti"), line(Who::Them, "A long question?")]);
+        assert!(l.lines.iter().all(|l| (l.start - 0.5).abs() < 0.05), "{:?}", l.lines);
+    });
+    for e in [&zh, &en] {
+        e.set(|m| m.last.clear());
+    }
+    assert_eq!(going.stop(), Ok(()));
+}
+
 // ---- the last seconds, heard again
 
 const EN: interview_audio::Lang = interview_audio::Lang::EnUs;
@@ -1262,7 +1336,7 @@ fn changed(old: &[Event], new: &[Event]) -> Vec<(Who, String)> {
     all
 }
 
-/// Today only the last line is heard again; the shared part hears 10 seconds.
+/// Today only the last line is heard again; the shared part hears 10 seconds or more.
 #[test]
 fn only_the_last_line_of_theirs_is_there_in_both_languages() {
     let a = settled(THEM, "請自我介紹", 1.0, 3.0);
