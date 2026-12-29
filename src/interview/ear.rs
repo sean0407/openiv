@@ -1040,6 +1040,10 @@ mod stand_in {
         child: Arc<Mutex<Child>>,
         sound: Option<Sender<Vec<f32>>>,
         heard: Arc<Mutex<Vec<Heard>>>,
+        /// Whether it got any sound. Before that it has no words, whatever the script
+        /// says, as no engine has: a session takes words of nothing for none, and
+        /// they are gone once the language changes.
+        fed: bool,
         gone: Receiver<()>,
     }
 
@@ -1086,12 +1090,13 @@ mod stand_in {
                 h.lock().unwrap().push(Heard::Failed(Why::Failed(format!("the transcriber stopped ({status})"))));
                 drop(working);
             });
-            Ok(Box::new(Program { child, sound: Some(sound), heard, gone }))
+            Ok(Box::new(Program { child, sound: Some(sound), heard, fed: false, gone }))
         }
     }
 
     impl Hearing for Program {
         fn push(&mut self, samples: &[f32]) -> Result<()> {
+            self.fed |= !samples.is_empty();
             if self.sound.as_ref().is_none_or(|s| s.send(samples.to_vec()).is_err()) {
                 // Why is among what it said, in a moment.
                 let _ = self.gone.recv_timeout(Duration::from_secs(1));
@@ -1104,7 +1109,10 @@ mod stand_in {
         }
 
         fn poll(&mut self) -> Vec<Heard> {
-            std::mem::take(&mut self.heard.lock().unwrap())
+            let mut heard = self.heard.lock().unwrap();
+            let words = heard.iter().position(|h| !self.fed && matches!(h, Heard::Partial(..) | Heard::Final(..)));
+            let some = words.unwrap_or(heard.len());
+            heard.drain(..some).collect()
         }
 
         fn finish(mut self: Box<Self>) -> Vec<Heard> {
