@@ -558,6 +558,18 @@ mod tests {
         }
     }
 
+    /// Until the signing out that was pressed is over: Sign In is there before that, and can't be
+    /// clicked yet.
+    fn signed_out(w: &mut Window, st: &mut State) {
+        let t0 = Instant::now();
+        while st.account.shown.busy {
+            assert!(t0.elapsed() < Duration::from_secs(5), "it never ends");
+            drawn(w, st);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        once(w, st, "登入");
+    }
+
     #[test]
     fn it_comes_before_everything_else_and_only_until_they_agree() {
         let a = alone();
@@ -620,6 +632,8 @@ mod tests {
         a.agree();
         let mut st = opens(Some(f.ready()));
         let mut w = Window::new(360.0, 9000.0);
+        // Who it is moves the buttons.
+        once(&mut w, &mut st, "還有 5 場");
         a.agree();
         std::fs::remove_file(notice::file()).unwrap();
         std::fs::create_dir_all(notice::file().join("in the way")).unwrap();
@@ -751,8 +765,11 @@ mod tests {
         let mut w = Window::new(360.0, 9000.0);
         press(&mut w, &mut st, "登入");
         once(&mut w, &mut st, "還有 5 場");
+        // Slow enough to be seen.
+        f.plan("logout", &[Plan::Late(Duration::from_millis(300))]);
         press(&mut w, &mut st, "登出");
-        once(&mut w, &mut st, "登入");
+        assert!(st.account.shown.busy && drawn(&mut w, &mut st).contains("登入"));
+        signed_out(&mut w, &mut st);
         let n = f.asked("start").len();
         press(&mut w, &mut st, "登入");
         let text = once(&mut w, &mut st, words()[0].1);
