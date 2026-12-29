@@ -105,7 +105,7 @@ ask() {
 # takes a run in which each Mac job itself passed: without an answer, or with an
 # odd one, it is decided as usual.
 tested() {
-  local tree parent parents id ids
+  local tree parent parents id ids passed
   read -r -a parents <<< "$(git rev-list --parents -n 1 HEAD)"
   [ "${#parents[@]}" -ge 3 ] || return 1
   tree=$(git rev-parse --verify --quiet 'HEAD^{tree}') || return 1
@@ -118,9 +118,10 @@ tested() {
     for id in $ids; do
       [[ $id =~ ^[0-9]+$ ]] || continue
       # shellcheck disable=SC2016 # $all and $name are of jq
-      [ "$(M="${MACS[*]}" gh api --method GET "repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs" -f filter=latest -f per_page=100 \
+      passed=$(M="${MACS[*]}" gh api --method GET "repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs" -f filter=latest -f per_page=100 \
         --jq '.jobs as $all | .total_count == ($all | length) and (env.M | split(" ") | length > 0 and all(.[]; . as $name
-          | [$all[] | select(.name == $name) | "\(.status) \(.conclusion)"] == ["completed success"]))')" = true ] || continue
+          | [$all[] | select(.name == $name) | "\(.status) \(.conclusion)"] == ["completed success"]))') || continue
+      [ "$passed" = true ] || continue
       printf 'No Macs needed: the same content as %s, which passed there in run %s\n' "$parent" "$id"
       return 0
     done
