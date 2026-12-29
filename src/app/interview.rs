@@ -1500,7 +1500,7 @@ fn voicing(ui: &mut Ui, st: &mut State) {
     let label = 76.0;
     w::field(ui, "Voice", label, |ui| {
         let shown = now.as_ref().map_or(auto.clone(), |v| voice_name(v, lang));
-        egui::ComboBox::from_id_salt("voice").width(ui.available_width()).truncate().icon(w::popup_chevrons).selected_text(shown).show_ui(ui, |ui| {
+        egui::ComboBox::from_id_salt("voice").width(ui.available_width()).wrap().icon(w::popup_chevrons).selected_text(shown).show_ui(ui, |ui| {
             ui.set_max_width(320.0);
             if ui.add(Button::selectable(now.is_none(), auto.as_str()).truncate()).clicked() {
                 *say.picked(lang) = None;
@@ -2711,12 +2711,12 @@ fn noted(ui: &mut Ui, m: &mut Memory) {
                         gone = Some(n);
                     }
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        ui.add(Label::new(RichText::new(&f.label).font(theme::semibold(SECONDARY + 1.0))).truncate());
+                        ui.add(Label::new(RichText::new(&f.label).font(theme::semibold(SECONDARY + 1.0))).wrap());
                     });
                 });
             });
             if !f.about.is_empty() {
-                ui.add(Label::new(RichText::new(tf("Project (stays on this Mac): {}", &[&f.about])).size(SECONDARY).color(p.secondary)).truncate());
+                ui.add(Label::new(RichText::new(tf("Project (stays on this Mac): {}", &[&f.about])).size(SECONDARY).color(p.secondary)).wrap());
             }
             ScrollArea::vertical().id_salt(("noted", &f.label)).max_height(180.0).show(ui, |ui| {
                 let id = field(f.id);
@@ -2761,11 +2761,13 @@ fn noted(ui: &mut Ui, m: &mut Memory) {
         if places.iter().any(|p| p.was.is_some()) && ui.button(t(if m.reveal { "Hide What It Was" } else { "Show What It Was" })).clicked() {
             m.reveal = !m.reveal;
         }
-        ScrollArea::vertical().id_salt("places").max_height(260.0).show(ui, |ui| {
+        // Where a name takes two lines, as many places show as elsewhere.
+        let room = if ui.available_width() < 380.0 { 300.0 } else { 260.0 };
+        ScrollArea::vertical().id_salt("places").max_height(room).show(ui, |ui| {
             for place in places.iter().take(m.listed) {
                 w::divider(ui);
                 let label = if place.label.is_empty() { t("an answer you pasted") } else { &place.label };
-                ui.add(Label::new(RichText::new(tf("{}, line {}", &[&label, &place.line.to_string()])).size(SECONDARY).color(p.secondary)).truncate());
+                ui.add(Label::new(RichText::new(tf("{}, line {}", &[&label, &place.line.to_string()])).size(SECONDARY).color(p.secondary)).wrap());
                 ui.add(Label::new(RichText::new(&place.around).size(SECONDARY + 1.0)).wrap());
                 let Some(was) = &place.was else {
                     ui.add(Label::new(RichText::new(t("A real key by its form, or an address with a password: it can't be put back.")).size(SECONDARY).color(p.secondary)).wrap());
@@ -2819,14 +2821,14 @@ fn remembered(ui: &mut Ui, m: &mut Memory) {
                         let mut changed = ui.add_enabled(ok, egui::Checkbox::without_text(&mut on)).changed();
                         let r = ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 1.0;
-                            ui.add(Label::new(RichText::new(&f.name).size(BODY)).selectable(false).truncate());
+                            ui.add(Label::new(RichText::new(&f.name).size(BODY)).selectable(false).wrap());
                             let kb = f.size.div_ceil(1000).to_string();
                             let size = tf(if f.too_big() { "{} KB, too big" } else { "{} KB" }, &[&kb]);
                             let mut about = [f.source().as_str(), &past::date(f.at), &size].join(" · ");
                             if read {
                                 about = [t("Read, see below"), &about].join(" · ");
                             }
-                            ui.add(Label::new(RichText::new(about).size(SECONDARY).color(p.secondary)).selectable(false).truncate());
+                            ui.add(Label::new(RichText::new(about).size(SECONDARY).color(p.secondary)).selectable(false).wrap());
                         });
                         // The words too, as anywhere on a Mac.
                         if ok && r.response.interact(Sense::click()).clicked() {
@@ -2891,7 +2893,7 @@ fn drafts(ui: &mut Ui, st: &mut State, i: &mut Importing, over: &mut bool) {
         if let Some(added) = i.done.get(&n) {
             let title = if d.card.title.is_empty() { t("No title") } else { &d.card.title };
             let text = if *added { tf("Added: {}", &[&title]) } else { tf("Left out: {}", &[&title]) };
-            ui.add(Label::new(RichText::new(text).size(SECONDARY + 1.0).color(p.secondary)).truncate());
+            ui.add(Label::new(RichText::new(text).size(SECONDARY + 1.0).color(p.secondary)).wrap());
             ui.add_space(6.0);
             continue;
         }
@@ -3103,7 +3105,7 @@ fn checking(ui: &mut Ui, st: &mut State) {
                         }
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                             let text = if f.done == Done::Added { tf("Added: {}", &[&f.quote]) } else { tf("Left as it is: {}", &[&f.quote]) };
-                            ui.add(Label::new(RichText::new(text).size(SECONDARY + 1.0).color(p.secondary)).truncate());
+                            ui.add(Label::new(RichText::new(text).size(SECONDARY + 1.0).color(p.secondary)).wrap());
                         });
                     });
                 }
@@ -3240,9 +3242,9 @@ fn finding(ui: &mut Ui, cards: &mut Vec<Card>, locked: bool, c: &mut Checking, n
 /// Choose what Claude reads.
 fn ways(ui: &mut Ui, st: &mut State, width: f32) {
     let displays = look::displays();
-    let name = |id: u32| displays.iter().position(|d| d.0 == id).map_or(t("a screen that is gone").to_string(), |i| tf("Screen {}", &[&(i + 1).to_string()]));
+    let name = |id: u32| displays.iter().position(|d| d.0 == id).map_or(t("a lost screen").to_string(), |i| tf("Screen {}", &[&(i + 1).to_string()]));
     let current = match &st.way {
-        None => t("Choose what to read…").to_string(),
+        None => t("Pick what to read…").to_string(),
         Some(Way::Window(_, label)) => label.clone(),
         Some(Way::Area(id, _)) => tf("Part of {}", &[&name(*id)]),
         Some(Way::Display(id)) => tf("All of {}", &[&name(*id)]),
