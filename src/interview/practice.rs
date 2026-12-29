@@ -134,8 +134,8 @@ pub(super) fn preparing(mut teller: voice::Teller, log: &Arc<Mutex<Log>>, stop: 
     ready
 }
 
-/// For a check that fails: the longest, in seconds, that `ask` worked, that it
-/// slept, and that the round took in which `run` passes the sound on.
+/// For a check that fails: the longest, in seconds, that `ask` worked or waited to
+/// send, that it slept, and that the round took in which `run` passes the sound on.
 #[cfg(test)]
 pub static LONGEST: Mutex<[f64; 3]> = Mutex::new([0.0; 3]);
 

@@ -1080,7 +1080,7 @@ fn a_practices_question_is_theirs_and_on_time() {
         let [worked, slept, passed_on] = *practice::LONGEST.lock().unwrap();
         assert!(
             stood > 0.1,
-            "{off} s off, and the machine stood still for no more than {stood}. The longest: {worked} at work on the sound, {slept} asleep, {passed_on} until it was passed on"
+            "{off} s off, and the machine stood still for no more than {stood}. The longest: {worked} at work on the sound or waiting to hand it over, {slept} asleep, {passed_on} until it was passed on"
         );
     }
     panic!("the machine stood still each time");
