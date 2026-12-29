@@ -4654,17 +4654,18 @@ mod tests {
     }
 
     /// The thread in the background holds the other end of the flag.
+    /// Without a sleep: a Mac makes one of 2 ms up to 27 ms long.
     fn ends(halt: Arc<AtomicBool>) -> Duration {
         let at = Instant::now();
         while Arc::strong_count(&halt) > 1 && at.elapsed() < Duration::from_secs(60) {
-            std::thread::sleep(Duration::from_millis(2));
+            std::thread::yield_now();
         }
         at.elapsed()
     }
 
     #[test]
     fn a_scan_can_be_cancelled_and_ends_with_the_window() {
-        let long = "我帶過 25 人的門市團隊，負責 a1 b2 c3 的盤點 key=。\n".repeat(3_000);
+        let long = "我帶過 25 人的門市團隊，負責 a1 b2 c3 的盤點 key=。\n".repeat(30_000);
         let start = |st: &mut State| {
             let i = st.import.as_mut().unwrap();
             i.send();
@@ -4678,7 +4679,7 @@ mod tests {
             (st.has_key, st.import) = (true, Some(i));
             st
         };
-        // How long it takes when nobody stops it.
+        // How long it takes when nobody stops it: a lot longer than to stop.
         let mut st = page(&long);
         let at = Instant::now();
         start(&mut st);
@@ -4689,7 +4690,7 @@ mod tests {
         let halt = start(&mut st);
         st.import.as_mut().unwrap().cancel();
         let took = ends(halt);
-        assert!(took * 3 < whole, "{took:?} of {whole:?}");
+        assert!(took * 10 < whole, "{took:?} of {whole:?}");
         let i = st.import.as_ref().unwrap();
         assert!(i.memory.as_ref().unwrap().scan.is_none() && i.memory.as_ref().unwrap().notes.pasted.text == long && i.problem.as_deref().is_some_and(|p| p.starts_with("Stopped")));
         // The window closes.
@@ -4697,7 +4698,7 @@ mod tests {
         st.closed();
         assert!(st.import.is_none());
         let took = ends(halt);
-        assert!(took * 3 < whole, "{took:?} of {whole:?}");
+        assert!(took * 10 < whole, "{took:?} of {whole:?}");
         // The button, on either page.
         let (mut st, _tx) = scanning(LONG);
         let shown = pressed(360.0, "取消", |ui| importing(ui, &mut st));
