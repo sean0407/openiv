@@ -162,6 +162,7 @@
 //! means that it didn't, a 401 for the renewal, too, that it did. Until then it is
 //! [`Trouble::Unsure`], `file` stays, and [`Backend::me`] finds out. Cards, saved interviews and all else on this Mac stay.
 
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
@@ -171,7 +172,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use serde_json::{Value, json};
 
-use super::account::{Account, Me, Secret, Store, nap};
+use super::account::{Account, Me, PATIENCE, Secret, Store, nap};
 use super::cards::Card;
 use super::claude::{self, Call, Key, Out, Reply};
 use super::coach::{self, Setup};
@@ -259,7 +260,6 @@ pub enum Trouble {
     /// What they agreed to can't be marked as used, so nobody is signed in: see `notice`.
     Unmarked,
     /// The service wants texts that this build doesn't have: see `notice`.
-    #[allow(dead_code, reason = "not built yet")]
     TooOld,
     /// It never went, as they haven't agreed: see `notice`.
     Notice(Stop),
@@ -313,15 +313,14 @@ impl Trouble {
     /// say all there is to say.
     pub fn says(text: &str) -> bool {
         use Trouble::*;
-        [SignedOut, NoneLeft, DailyLimit, SpendLimit, TooFast(Duration::ZERO), Conflict, TooLarge, AiFailed, Unavailable, NoConnection, Other, Keychain, Locked, Notice(Stop::Unagreed), Notice(Stop::Unfinished)].iter().any(|t| t.text() == text || t.elsewhere() == text)
+        [SignedOut, NoneLeft, DailyLimit, SpendLimit, TooFast(Duration::ZERO), Conflict, TooLarge, AiFailed, Unavailable, NoConnection, Other, Keychain, Locked, TooOld, Notice(Stop::Unagreed), Notice(Stop::Unfinished)].iter().any(|t| t.text() == text || t.elsewhere() == text)
     }
 
     /// What this reply, which is no good one, means.
     pub(super) fn said(r: &Reply) -> Trouble {
-        let v: Value = serde_json::from_slice(&r.body).unwrap_or_default();
         // Its own words may repeat what was sent.
         eprintln!("rec: interview: the service refused ({})", r.status);
-        match (r.status, v["error"]["code"].as_str().unwrap_or_default()) {
+        match (r.status, r.code().as_str()) {
             (401, _) => Trouble::SignedOut,
             (402, _) => Trouble::NoneLeft,
             (409, _) => Trouble::Conflict,
@@ -343,7 +342,7 @@ impl Trouble {
     fn as_said(&self, text: &str) -> claude::Trouble {
         let text = text.to_string();
         match self {
-            Trouble::SignedOut | Trouble::NoneLeft | Trouble::DailyLimit | Trouble::SpendLimit | Trouble::Conflict | Trouble::Notice(_) => claude::Trouble::Never(text),
+            Trouble::SignedOut | Trouble::NoneLeft | Trouble::DailyLimit | Trouble::SpendLimit | Trouble::Conflict | Trouble::TooOld | Trouble::Notice(_) => claude::Trouble::Never(text),
             Trouble::TooFast(wait) => claude::Trouble::Later(*wait, text),
             _ => claude::Trouble::Later(Duration::from_secs(1), text),
         }
@@ -363,6 +362,17 @@ impl Reply {
     /// It, if it is a good one.
     pub(super) fn done(self) -> Result<Reply, Trouble> {
         if (200..300).contains(&self.status) { Ok(self) } else { Err(Trouble::said(&self)) }
+    }
+
+    /// Which error it is, in the service's own word for it.
+    fn code(&self) -> String {
+        let v: Value = serde_json::from_slice(&self.body).unwrap_or_default();
+        v["error"]["code"].as_str().unwrap_or_default().into()
+    }
+
+    /// See `notice`.
+    fn wants_agreement(&self) -> bool {
+        self.status == 403 && self.code() == "agreement_required"
     }
 }
 
@@ -534,19 +544,21 @@ impl Backend {
         self.retire(kind);
         self.send_some_ends(stop);
         let (mut id, mut at, old) = self.claim(kind);
-        let mut r = self.open(&id, kind, stop);
-        if r == Err(Trouble::Conflict) && old {
+        // What a session says that was asked for again after telling is the end of it.
+        let told = Cell::new(false);
+        let mut r = self.open(&id, kind, &told, stop);
+        if r == Err(Trouble::Conflict) && old && !told.get() {
             self.give_back(&id, true);
             (id, at, _) = self.claim(kind);
-            r = self.open(&id, kind, stop);
+            r = self.open(&id, kind, &told, stop);
         }
-        if r == Err(Trouble::Conflict) && self.make_room(kind, &id) {
+        if r == Err(Trouble::Conflict) && !told.get() && self.make_room(kind, &id) {
             self.send_some_ends(stop);
-            r = self.open(&id, kind, stop);
+            r = self.open(&id, kind, &told, stop);
         }
         if let Err(t) = r {
             // Only then is it certain that it isn't open. Else it is this one next time.
-            let for_good = matches!(t, Trouble::NoneLeft | Trouble::DailyLimit | Trouble::SpendLimit | Trouble::Conflict | Trouble::TooLarge | Trouble::Other);
+            let for_good = matches!(t, Trouble::NoneLeft | Trouble::DailyLimit | Trouble::SpendLimit | Trouble::Conflict | Trouble::TooLarge | Trouble::TooOld | Trouble::Other);
             self.give_back(&id, for_good);
             return Err(t);
         }
@@ -621,15 +633,32 @@ impl Backend {
     }
 
     /// Asks for it until it is there: three times, or only once if that didn't help
-    /// before.
-    fn open(&self, id: &str, kind: Kind, stop: &dyn Fn() -> bool) -> Result<(), Trouble> {
+    /// before. `told`: it had to be told what they agreed to, and there was no other try
+    /// but one.
+    fn open(&self, id: &str, kind: Kind, told: &Cell<bool>, stop: &dyn Fn() -> bool) -> Result<(), Trouble> {
         let mut left = if self.it.tried.lock().unwrap().contains(id) { 0 } else { 2 };
+        let (began, whose) = (Instant::now(), self.account().whose());
+        let put = |stop: &dyn Fn() -> bool| self.account().ask_of(whose, "PUT", &format!("/v1/interviews/{id}"), Some(&json!({"kind": kind})), stop);
         loop {
-            let r = self.account().ask("PUT", &format!("/v1/interviews/{id}"), Some(&json!({"kind": kind})), stop).and_then(Reply::done);
-            match r {
+            let mut r = put(stop);
+            if r.as_ref().is_ok_and(Reply::wants_agreement) {
+                told.set(true);
+                left = 0;
+                let gone = || self.account().whose() != whose;
+                let over = || stop() || gone() || began.elapsed() >= LONGEST;
+                r = self.tell(whose, &over).and_then(|()| put(&over)).map_err(|t| match t {
+                    _ if gone() => Trouble::SignedOut,
+                    Trouble::Cancelled if !stop() => Trouble::NoConnection,
+                    t => t,
+                });
+                if r.as_ref().is_ok_and(Reply::wants_agreement) {
+                    r = Err(Trouble::TooOld);
+                }
+            }
+            match r.and_then(Reply::done) {
                 Err(Trouble::Unavailable | Trouble::NoConnection | Trouble::AiFailed) if left > 0 => {
                     left -= 1;
-                    nap(Duration::from_millis(700), stop)?;
+                    nap(PAUSE, stop)?;
                 }
                 Err(t) => {
                     if matches!(t, Trouble::Unavailable | Trouble::NoConnection | Trouble::AiFailed) {
@@ -644,8 +673,26 @@ impl Backend {
 
     /// Tells the service what they agreed to, by the way: nobody waits for it or hears of it.
     /// See `notice`.
-    #[allow(dead_code, reason = "not built yet")]
-    pub fn tell_agreed(&self) {}
+    pub fn tell_agreed(&self) {
+        // First whose it is: if they leave from here on, nothing goes.
+        let (account, whose) = (self.account().clone(), self.account().whose());
+        let Some(both) = agreed() else { return };
+        std::thread::spawn(move || {
+            let _ = account.ask_once(whose, "POST", AGREEMENTS, &both);
+        });
+    }
+
+    /// The same for a session that was refused without it.
+    fn tell(&self, whose: u64, stop: &dyn Fn() -> bool) -> Result<(), Trouble> {
+        let both = agreed().ok_or(Trouble::Notice(Stop::Unagreed))?;
+        let r = self.account().ask_of(whose, "POST", AGREEMENTS, Some(&both), stop)?;
+        match r.status {
+            204 => Ok(()),
+            400 => Err(Trouble::TooOld),
+            404 => Err(Trouble::Unavailable),
+            _ => Err(Trouble::said(&r)),
+        }
+    }
 
     /// An interview or a practice is on.
     pub fn running(&self) -> bool {
@@ -849,6 +896,18 @@ impl Backend {
 
 /// The service is done with a request after 8 seconds, whatever comes of it.
 const AT_IT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 9 });
+
+/// Between two tries for a session.
+const PAUSE: Duration = Duration::from_millis(700);
+/// What a session may take: three tries that nobody answers.
+const LONGEST: Duration = Duration::from_millis(3 * PATIENCE.as_millis() as u64 + 2 * PAUSE.as_millis() as u64);
+
+const AGREEMENTS: &str = "/v1/agreements";
+
+/// What the service is told: the versions they agreed to, and never just those of this build.
+fn agreed() -> Option<Value> {
+    notice::real().agreement().map(|a| json!({"privacy": a.privacy, "terms": a.terms}))
+}
 
 fn end_of(id: &str) -> String {
     format!("/v1/interviews/{id}/end")

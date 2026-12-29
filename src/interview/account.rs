@@ -71,7 +71,7 @@ use super::service::{Service, Trouble};
 use crate::notice;
 
 /// The service answers within 8 seconds, or not at all.
-const PATIENCE: Duration = Duration::from_secs(10);
+pub(super) const PATIENCE: Duration = Duration::from_secs(10);
 /// The first credentials are renewed when they have this much left, in
 /// milliseconds.
 const LEFT: u64 = 60_000;
@@ -186,6 +186,8 @@ struct In {
     renewals: AtomicU64,
     /// The service itself said that the last ones are out.
     out: AtomicBool,
+    /// Goes up whenever somebody signs in or leaves, before anybody gets other credentials.
+    whose: AtomicU64,
 }
 
 /// The one of this Mac. A clone is the same one.
@@ -202,7 +204,7 @@ impl Account {
     pub fn new(service: Service, store: Arc<dyn Store>, now: Now) -> Account {
         // Its patience is for the longest call there is: each has its own.
         let client = Client::new(service.url(), String::new(), Duration::from_secs(300)).expect("an address");
-        Account(Arc::new(In { service, store, now, client: Arc::new(client), state: Mutex::default(), renewals: AtomicU64::new(0), out: AtomicBool::new(false) }))
+        Account(Arc::new(In { service, store, now, client: Arc::new(client), state: Mutex::default(), renewals: AtomicU64::new(0), out: AtomicBool::new(false), whose: AtomicU64::new(0) }))
     }
 
     pub(super) fn client(&self) -> &Arc<Client> {
@@ -243,6 +245,7 @@ impl Account {
                     let mut state = self.state();
                     // The code is used up: it goes in, whoever else is at it.
                     let turn = self.turn(TURN).unwrap_or(Turn(None));
+                    self.0.whose.fetch_add(1, SeqCst);
                     return self.keep(&mut state, kept, &turn).map(|_| ());
                 }
                 400 => return Err(Trouble::Refused),
@@ -273,6 +276,7 @@ impl Account {
     /// Nobody is signed in here any more. Returns what there was, for [`Account::log_out`].
     pub(super) fn leave(&self) -> Result<Option<Kept>, Trouble> {
         let mut state = self.state();
+        self.0.whose.fetch_add(1, SeqCst);
         let turn = self.turn(SHORT).unwrap_or(Turn(None));
         let kept = self.look(&mut state);
         self.empty(&mut state, &turn);
@@ -303,6 +307,7 @@ impl Account {
     /// Nothing is left of it here.
     pub(super) fn forget(&self) {
         let mut state = self.state();
+        self.0.whose.fetch_add(1, SeqCst);
         let turn = self.turn(TURN).unwrap_or(Turn(None));
         self.give_up(&mut state, &turn);
     }
@@ -315,14 +320,47 @@ impl Account {
 
     /// The same, and with the trouble whether it may have been done all the same.
     pub(super) fn ask_for(&self, method: &str, path: &str, body: Option<&Value>, stop: &dyn Fn() -> bool) -> Result<Reply, (Trouble, bool)> {
-        let mut access = self.access().map_err(|t| (t, false))?;
+        self.ask_with(&|not| self.renewed(not), method, path, body, stop)
+    }
+
+    /// Which sign-in this is, for [`Account::ask_of`].
+    pub(super) fn whose(&self) -> u64 {
+        self.0.whose.load(SeqCst)
+    }
+
+    /// The same as [`Account::ask`], but only for that sign-in: never with the credentials of
+    /// whoever comes next.
+    pub(super) fn ask_of(&self, whose: u64, method: &str, path: &str, body: Option<&Value>, stop: &dyn Fn() -> bool) -> Result<Reply, Trouble> {
+        self.ask_with(&|not| self.renewed_of(whose, not, stop), method, path, body, stop).map_err(|(t, _)| t)
+    }
+
+    /// Asks once, for that sign-in, and leaves it at whatever comes of it.
+    pub(super) fn ask_once(&self, whose: u64, method: &str, path: &str, body: &Value) -> Result<Reply, Trouble> {
+        let stop = || self.whose() != whose;
+        let access = self.renewed_of(whose, None, &stop)?;
+        self.fetch(method, path, Some(&access), Some(body), &stop)
+    }
+
+    fn renewed_of(&self, whose: u64, not: Option<&Secret>, stop: &dyn Fn() -> bool) -> Result<Secret, Trouble> {
+        let access = self.renewed(not)?;
+        // After it: these are theirs only if nobody has left by now.
+        if self.whose() != whose {
+            return Err(Trouble::SignedOut);
+        }
+        // Renewing may have taken a while, and isn't given up half-way.
+        if stop() { Err(Trouble::Cancelled) } else { Ok(access) }
+    }
+
+    /// `get` has the credentials, others than the ones it is given.
+    fn ask_with(&self, get: &dyn Fn(Option<&Secret>) -> Result<Secret, Trouble>, method: &str, path: &str, body: Option<&Value>, stop: &dyn Fn() -> bool) -> Result<Reply, (Trouble, bool)> {
+        let mut access = get(None).map_err(|t| (t, false))?;
         for last in [false, true] {
             let r = self.0.client.fetch(method, path, Some(&access), body, PATIENCE, stop).map_err(|l| (why(l), matches!(l, Lost::Maybe | Lost::Stopped)))?;
             if r.status != 401 {
                 return Ok(r);
             }
             if !last {
-                access = self.renewed(Some(&access)).map_err(|t| (t, false))?;
+                access = get(Some(&access)).map_err(|t| (t, false))?;
             }
         }
         self.refused(&access);

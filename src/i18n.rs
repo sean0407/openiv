@@ -973,6 +973,7 @@ const ZH: &[(&str, &str)] = &[
     ("Nothing was sent. This version's privacy notice and terms aren't finished, so it can't use the cloud.", "沒有送出任何資料。這個版本的隱私權告知與服務條款還沒完成，不能使用雲端功能。"),
     ("Nothing was sent. After this interview, read the privacy notice and the terms in this window, and agree to them.", "沒有送出任何資料。這場面試結束後，請在這個視窗閱讀並同意隱私權告知與服務條款。"),
     ("What you agreed to can't be updated on this Mac, so you aren't signed in. Check that the disk isn't full, and try again.", "無法更新這台 Mac 上的同意紀錄，所以沒有登入。請確認磁碟還有空間，再試一次。"),
+    ("This version of the App is too old: the privacy notice and the terms have changed. Update the App and try again.", "這個版本的 App 太舊，隱私權告知與服務條款已經更新。請更新 App 再試。"),
     ("What you agreed to is still on this Mac and can't be updated, so whoever signs in next may not be asked. Check that the disk isn't full.", "你的同意紀錄還留在這台 Mac 上，無法更新，下一位登入的人可能不會被詢問。請確認磁碟還有空間。"),
     ("Before Anything Goes to the Cloud", "使用雲端功能之前"),
     ("Nothing leaves this Mac until you agree. Recording, your cards and saved interviews work without it.", "在你同意之前，任何資料都不會離開這台 Mac。不同意也能錄影、使用經歷卡和查看面試紀錄。"),
