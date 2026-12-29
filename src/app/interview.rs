@@ -4653,32 +4653,18 @@ mod tests {
         assert!(!shown.contains("已移除所有"), "never promised");
     }
 
-    fn said(s: &str) {
-        use std::io::Write;
-        let mut f = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/probe.txt").unwrap();
-        writeln!(f, "{s}").unwrap();
-    }
-
     /// The thread in the background holds the other end of the flag.
     fn ends(halt: Arc<AtomicBool>) -> Duration {
         let at = Instant::now();
-        let mut polls = vec![];
         while Arc::strong_count(&halt) > 1 && at.elapsed() < Duration::from_secs(60) {
             std::thread::sleep(Duration::from_millis(2));
-            polls.push(at.elapsed().as_micros());
         }
-        let took = at.elapsed();
-        polls.truncate(12);
-        said(&format!("  ended {took:?} polls(us) {polls:?}"));
-        took
+        at.elapsed()
     }
 
     #[test]
     fn a_scan_can_be_cancelled_and_ends_with_the_window() {
-        let naps: Vec<u128> = (0..6).map(|_| { let a = Instant::now(); std::thread::sleep(Duration::from_millis(2)); a.elapsed().as_micros() }).collect();
-        said(&format!("naps of 2 ms (us): {naps:?}"));
-        for lines in [3_000, 3_000, 30_000] {
-        let long = "我帶過 25 人的門市團隊，負責 a1 b2 c3 的盤點 key=。\n".repeat(lines);
+        let long = "我帶過 25 人的門市團隊，負責 a1 b2 c3 的盤點 key=。\n".repeat(30_000);
         let start = |st: &mut State| {
             let i = st.import.as_mut().unwrap();
             i.send();
@@ -4699,13 +4685,12 @@ mod tests {
         start(&mut st);
         st.import.as_mut().unwrap().settle();
         let whole = at.elapsed();
-        said(&format!("lines {lines} whole {whole:?}"));
         // Cancelled: said, and the text is as it was.
         let mut st = page(&long);
         let halt = start(&mut st);
         st.import.as_mut().unwrap().cancel();
         let took = ends(halt);
-        let _ = (took, whole);
+        assert!(took * 10 < whole, "{took:?} of {whole:?}");
         let i = st.import.as_ref().unwrap();
         assert!(i.memory.as_ref().unwrap().scan.is_none() && i.memory.as_ref().unwrap().notes.pasted.text == long && i.problem.as_deref().is_some_and(|p| p.starts_with("Stopped")));
         // The window closes.
@@ -4713,9 +4698,7 @@ mod tests {
         st.closed();
         assert!(st.import.is_none());
         let took = ends(halt);
-        let _ = (took, whole);
-        }
-        said("END");
+        assert!(took * 10 < whole, "{took:?} of {whole:?}");
         // The button, on either page.
         let (mut st, _tx) = scanning(LONG);
         let shown = pressed(360.0, "取消", |ui| importing(ui, &mut st));

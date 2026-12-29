@@ -1,25 +1,102 @@
-# For one measurement only; the next commit puts the tests back.
+# Tests every change, on every branch, in parallel. No secrets here: pull requests from anyone run this.
 name: Test
 on:
   push:
     branches: ["**"]
+  pull_request:
+    branches: ["**"]
 permissions:
   contents: read
 concurrency:
+  # On main each push is a group of its own: none ends another, not even one that waits.
   group: test-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}
   cancel-in-progress: true
 jobs:
-  probe:
+  # Whether the Macs are needed: not for documents only, nor again
+  # for the same content after a merge. Running all jobs again
+  # always runs them, which is how to have a full run before a merge.
+  decide:
+    # A branch of this repo has its own run already.
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read # to see where this branch goes
+      actions: read # and what was tested before a merge
+    outputs:
+      mac: ${{ steps.mac.outputs.mac }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # all branches, and all that this one changed
+      - run: python3 .github/test-needs-mac.py
+      - id: mac
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          GH_TOKEN: ${{ github.token }}
+        run: .github/needs-mac.sh
+  # In one go on one Mac: GitHub has few of them, and jobs that wait for a
+  # second one took longer than this. Branches run at the same time, and so does
+  # the same for a build for a service, below.
+  mac:
+    needs: decide
+    if: needs.decide.outputs.mac == 'true'
     runs-on: macos-26
-    timeout-minutes: 20
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup toolchain install 1.101.0 --profile minimal --no-self-update && rustup default 1.101.0
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
             target
           key: rust-1.101.0-${{ hashFiles('Cargo.lock') }}
+      # The tests look into the videos they make with ffmpeg.
       - run: brew install --quiet ffmpeg
-      - run: scripts/probe.sh
+      # One at a time, but for those that only wait: they encode video in real time, on few cores.
+      - run: scripts/test.sh --release --locked
+      - run: scripts/build-app.sh
+      - run: scripts/make-dmg.sh
+  # The other build, for a service instead of one's own key (src/interview/service.rs).
+  # There is no such address, and no test connects to it. Checks of only one of the
+  # two builds are left out of the other, and say so.
+  service:
+    needs: decide
+    if: needs.decide.outputs.mac == 'true'
+    runs-on: macos-26
+    timeout-minutes: 40
+    env:
+      OPENWHY_API: https://api.example.com
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install 1.101.0 --profile minimal --no-self-update && rustup default 1.101.0
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: service-rust-1.101.0-${{ hashFiles('Cargo.lock') }}
+      # The tests look into the videos they make with ffmpeg.
+      - run: brew install --quiet ffmpeg
+      # One at a time, but for those that only wait: they encode video in real time, on few cores.
+      - run: scripts/test.sh --release --locked
+  # The one to look at: everything above passed, or the Macs weren't needed. One
+  # that failed, was cancelled or got no machine isn't fine.
+  all:
+    if: always() && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository)
+    needs: [decide, mac, service]
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          DECIDED: ${{ needs.decide.result }}
+          NEEDED: ${{ needs.decide.outputs.mac }}
+          MAC: ${{ needs.mac.result }}
+          SERVICE: ${{ needs.service.result }}
+        run: |
+          case "$DECIDED $NEEDED $MAC $SERVICE" in
+            "success true success success" | "success false skipped skipped") ;;
+            *) echo "Not all of it passed: $DECIDED $NEEDED $MAC $SERVICE"; exit 1 ;;
+          esac
