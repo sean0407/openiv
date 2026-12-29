@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Does this change need the Macs? Writes mac=true or mac=false to $GITHUB_OUTPUT.
 # Only a change of nothing but the files listed here doesn't; when in doubt it does.
+# Nor does a merge that is just what was tested before it.
 # It is about everything between this branch and where it goes, not the last push.
 # A pull request opened after the push, or given another base, isn't decided
 # again: use "Re-run all jobs" before merging.
@@ -12,6 +13,9 @@ UNRELATED=('docs/*.md' 'docs/*.txt' 'docs/*.png' 'docs/*.jpg' 'release-notes/*.t
 # src/moving/tests.rs looks for these in every text file. With one of them, now
 # or before, the Mac runs. Written so that it isn't found here.
 WORDS='open(iv|rec)|io\.github\.sean0407'
+
+# All jobs of test.yml that run on a Mac.
+MACS=(mac service)
 
 set -uo pipefail
 export LC_ALL=C
@@ -97,6 +101,33 @@ ask() {
   { [[ $count =~ ^[0-9]{1,2}$ ]] && [ "$count" = "${#pulls[@]}" ]; } || runs "an odd answer about pull requests"
 }
 
+# A merge of nothing but what the Macs already passed needn't have it again. That
+# takes a run in which each Mac job itself passed: without an answer, or with an
+# odd one, it is decided as usual.
+tested() {
+  local tree parent parents id ids
+  read -r -a parents <<< "$(git rev-list --parents -n 1 HEAD)"
+  [ "${#parents[@]}" -ge 3 ] || return 1
+  tree=$(git rev-parse --verify --quiet 'HEAD^{tree}') || return 1
+  for parent in "${parents[@]:1}"; do
+    [ "$(git rev-parse --verify --quiet "$parent^{tree}")" = "$tree" ] || continue
+    ids=$(P=$parent gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/test.yml/runs" \
+      -f "head_sha=$parent" -f event=push -f status=success -f per_page=100 \
+      --jq '.workflow_runs[] | select(.head_sha == env.P and .event == "push" and .status == "completed" and .conclusion == "success"
+        and .path == ".github/workflows/test.yml" and .head_repository.full_name == env.GITHUB_REPOSITORY) | .id') || continue
+    for id in $ids; do
+      [[ $id =~ ^[0-9]+$ ]] || continue
+      # shellcheck disable=SC2016 # $all and $name are of jq
+      [ "$(M="${MACS[*]}" gh api --method GET "repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs" -f filter=latest -f per_page=100 \
+        --jq '.jobs as $all | .total_count == ($all | length) and (env.M | split(" ") | length > 0 and all(.[]; . as $name
+          | [$all[] | select(.name == $name) | "\(.status) \(.conclusion)"] == ["completed success"]))')" = true ] || continue
+      printf 'No Macs needed: the same content as %s, which passed there in run %s\n' "$parent" "$id"
+      return 0
+    done
+  done
+  return 1
+}
+
 [ "${GITHUB_RUN_ATTEMPT:-}" = 1 ] || runs "run again by hand"
 [ -n "${DEFAULT_BRANCH:-}" ] || runs "no default branch given"
 [ "$(git rev-parse --is-shallow-repository)" = false ] || runs "not the whole history"
@@ -112,6 +143,7 @@ case ${GITHUB_EVENT_NAME:-} in
     [[ ${GITHUB_REF:-} == refs/heads/?* ]] || runs "not a branch"
     branch=${GITHUB_REF#refs/heads/}
     [ "$branch" != "$DEFAULT_BRANCH" ] || runs "the default branch always does"
+    if tested; then answer=false; exit; fi
     # The pull request often comes some seconds after the push: ask for a minute.
     # Not even a branch that has nothing for the Mac against the default one goes
     # without: it may go to another, and undo or bring Mac changes there.
