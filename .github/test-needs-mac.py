@@ -30,7 +30,12 @@ FINE = []
 FOLDER = {"build.rs": 1, "src/interview/service.rs": 1, "src/moving/gate.rs": 1, "src/moving/tests.rs": 2, "src/notice/tests.rs": 4}
 MAC_JOBS = {"mac", "service"}
 
+# Each line of ANSWER is for one time it is asked, the last for all after that.
 GH = """#!/usr/bin/env bash
+echo asked >> "$HOME/calls"
+n=$(grep -c asked "$HOME/calls")
+mapfile -t all <<< "${ANSWER:-}"
+ANSWER=${all[n > ${#all[@]} ? ${#all[@]} - 1 : n - 1]}
 [ "${ANSWER:-}" != fails ] || { echo '{"message":"no"}'; exit 1; }
 [[ " $* " == *" repos/o/r/pulls "* && " $* " == *" state=open "* && " $* " == *" head=o:$BRANCH "* && " $* " == *" per_page=100 "* ]] || exit 1
 while [ "$1" != --jq ]; do shift; done
@@ -53,6 +58,9 @@ class Decides(unittest.TestCase):
         (top / "bin").mkdir()
         (top / "bin/gh").write_text(GH)
         (top / "bin/gh").chmod(0o755)
+        # Nobody really waits.
+        (top / "bin/sleep").write_text('#!/bin/sh\necho "slept $*" >> "$HOME/calls"\n')
+        (top / "bin/sleep").chmod(0o755)
         self.top, self.dir = top, top / "repo"
         self.env = {"PATH": f"{top}/bin:{os.environ['PATH']}", "HOME": str(top), "GIT_CONFIG_NOSYSTEM": "1",
                     "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com"}
@@ -88,11 +96,13 @@ class Decides(unittest.TestCase):
     def answer(self, script=SCRIPT, **more):
         out = self.top / "out"
         out.write_text("")
+        (self.top / "calls").write_text("")
         env = {**self.env, "GITHUB_OUTPUT": str(out), "GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/work", "GITHUB_REPOSITORY": "o/r",
                "GITHUB_RUN_ATTEMPT": "1", "GITHUB_SHA": self.git("rev-parse", "HEAD"), "DEFAULT_BRANCH": "main", "ANSWER": "[]", "BRANCH": "work", **more}
         r = subprocess.run([str(script)], cwd=self.dir, env={k: v for k, v in env.items() if v is not None}, capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.said = r.stdout + r.stderr
+        self.calls = (self.top / "calls").read_text().splitlines()
         self.assertIn(out.read_text(), ("mac=true\n", "mac=false\n"), self.said)
         return out.read_text() == "mac=true\n"
 
@@ -147,6 +157,52 @@ class Decides(unittest.TestCase):
         # Every pull request has to agree.
         self.runs(ANSWER=pulls("next", "main"))
         self.runs(ANSWER=pulls("main", "next"))
+
+    def test_a_pull_request_that_comes_later(self):
+        self.change(MAC)
+        self.target("next")
+        self.change(LISTED)
+        again = ["slept 10", "asked"]
+        self.skips(ANSWER="[]\n[]\n" + pulls("next"))
+        self.assertEqual(self.calls, ["asked"] + again * 2)
+        # At once: nothing to wait for.
+        self.skips(ANSWER=pulls("next"))
+        self.assertEqual(self.calls, ["asked"])
+        # Never: the default branch, after a minute.
+        self.runs()
+        self.assertEqual(self.calls, ["asked"] + again * 6)
+        self.target("main", "origin/next")
+        self.skips()
+        self.assertEqual(self.calls, ["asked"] + again * 6)
+        for bad in ("fails", "cut", "{}"):
+            self.runs(ANSWER=f"[]\n{bad}\n[]")
+            self.assertEqual(self.calls, ["asked"] + again, bad)
+
+    def test_nothing_against_the_default_branch_but_against_the_target(self):
+        """Why it waits even then."""
+        old = self.git("rev-parse", "HEAD")
+        self.change(MAC)
+        self.target("next")
+        # It undoes what the target has.
+        self.git("checkout", "-q", "origin/main", "--", MAC)
+        self.change(LISTED)
+        self.skips()
+        self.runs(ANSWER="[]\n" + pulls("next"))
+        # It brings what the default branch has and the target doesn't.
+        self.target("next", old)
+        self.git("checkout", "-q", "--detach", old)
+        self.change(MAC)
+        self.target("main")
+        self.change(LISTED)
+        self.skips()
+        self.runs(ANSWER="[]\n" + pulls("next"))
+
+    def test_no_waiting_where_it_cant_matter(self):
+        self.change(LISTED)
+        self.runs(GITHUB_REF="refs/heads/main", BRANCH="main")
+        self.assertEqual(self.calls, [])
+        self.runs(GITHUB_RUN_ATTEMPT="2")
+        self.assertEqual(self.calls, [])
 
     def test_the_target_went_on(self):
         self.change(LISTED)

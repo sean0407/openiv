@@ -87,6 +87,16 @@ compare() {
   [ -n "$some" ] || runs "no changes" "$base"
 }
 
+# The open pull requests of this branch, into `count` and `pulls`.
+ask() {
+  # The number first, so that an answer cut short is noticed.
+  gh api --method GET "repos/$GITHUB_REPOSITORY/pulls" -f state=open -f "head=${GITHUB_REPOSITORY%%/*}:$branch" -f per_page=100 \
+    --jq 'if type == "array" then length, (.[] | "\(.head.repo.full_name) \(.head.ref) \(.base.ref)") else error("no list") end' \
+    > "$work/pulls" || runs "no answer about pull requests"
+  { IFS= read -r count && mapfile -t pulls; } < "$work/pulls" || runs "an odd answer about pull requests"
+  { [[ $count =~ ^[0-9]{1,2}$ ]] && [ "$count" = "${#pulls[@]}" ]; } || runs "an odd answer about pull requests"
+}
+
 [ "${GITHUB_RUN_ATTEMPT:-}" = 1 ] || runs "run again by hand"
 [ -n "${DEFAULT_BRANCH:-}" ] || runs "no default branch given"
 [ "$(git rev-parse --is-shallow-repository)" = false ] || runs "not the whole history"
@@ -102,12 +112,15 @@ case ${GITHUB_EVENT_NAME:-} in
     [[ ${GITHUB_REF:-} == refs/heads/?* ]] || runs "not a branch"
     branch=${GITHUB_REF#refs/heads/}
     [ "$branch" != "$DEFAULT_BRANCH" ] || runs "the default branch always does"
-    # The number first, so that an answer cut short is noticed.
-    gh api --method GET "repos/$GITHUB_REPOSITORY/pulls" -f state=open -f "head=${GITHUB_REPOSITORY%%/*}:$branch" -f per_page=100 \
-      --jq 'if type == "array" then length, (.[] | "\(.head.repo.full_name) \(.head.ref) \(.base.ref)") else error("no list") end' \
-      > "$work/pulls" || runs "no answer about pull requests"
-    { IFS= read -r count && mapfile -t pulls; } < "$work/pulls" || runs "an odd answer about pull requests"
-    { [[ $count =~ ^[0-9]{1,2}$ ]] && [ "$count" = "${#pulls[@]}" ]; } || runs "an odd answer about pull requests"
+    # The pull request often comes some seconds after the push: ask for a minute.
+    # Not even a branch that has nothing for the Mac against the default one goes
+    # without: it may go to another, and undo or bring Mac changes there.
+    for ((left = 6; ; left--)); do
+      ask
+      if [ "$count" != 0 ] || [ "$left" = 0 ]; then break; fi
+      echo "No pull request yet: asking again in 10 seconds"
+      sleep 10
+    done
     for pull in "${pulls[@]}"; do
       read -r repo head base rest <<< "$pull"
       { [ "$repo" = "$GITHUB_REPOSITORY" ] && [ "$head" = "$branch" ] && [ -n "$base" ] && [ -z "$rest" ]; } || runs "an odd pull request"
