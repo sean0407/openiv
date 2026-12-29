@@ -3937,6 +3937,8 @@ mod tests {
     use crate::interview::yours::stand::{Stand, until};
     use crate::interview::yours::{Ask, Pick};
 
+    mod fits;
+
     #[test]
     fn an_address_is_told_from_a_description() {
         assert_eq!(address("https://example.com/job/1"), Some("https://example.com/job/1"));
