@@ -8,15 +8,39 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: test-${{ github.ref }}
+  # On main each push is a group of its own: none ends another, not even one that waits.
+  group: test-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}
   cancel-in-progress: true
 jobs:
+  # Whether the Macs are needed: not for documents only. Running all jobs again
+  # always runs them, which is how to have a full run before a merge.
+  decide:
+    # A branch of this repo has its own run already.
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read # to see where this branch goes
+    outputs:
+      mac: ${{ steps.mac.outputs.mac }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # all branches, and all that this one changed
+      - run: python3 .github/test-needs-mac.py
+      - id: mac
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          GH_TOKEN: ${{ github.token }}
+        run: .github/needs-mac.sh
   # In one go on one Mac: GitHub has few of them, and jobs that wait for a
   # second one took longer than this. Branches run at the same time, and so does
   # the same for a build for a service, below.
-  all:
-    # A branch of this repo has its own run already.
-    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
+  mac:
+    needs: decide
+    if: needs.decide.outputs.mac == 'true'
     runs-on: macos-26
     timeout-minutes: 40
     steps:
@@ -38,7 +62,8 @@ jobs:
   # There is no such address, and no test connects to it. Checks of only one of the
   # two builds are left out of the other, and say so.
   service:
-    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
+    needs: decide
+    if: needs.decide.outputs.mac == 'true'
     runs-on: macos-26
     timeout-minutes: 40
     env:
@@ -56,3 +81,20 @@ jobs:
       - run: brew install --quiet ffmpeg
       # One at a time: they encode video in real time, on few cores.
       - run: cargo test --release --locked -- --test-threads=1
+  # The one to look at: everything above passed, or the Macs weren't needed. One
+  # that failed, was cancelled or got no machine isn't fine.
+  all:
+    if: always() && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository)
+    needs: [decide, mac, service]
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          DECIDED: ${{ needs.decide.result }}
+          NEEDED: ${{ needs.decide.outputs.mac }}
+          MAC: ${{ needs.mac.result }}
+          SERVICE: ${{ needs.service.result }}
+        run: |
+          case "$DECIDED $NEEDED $MAC $SERVICE" in
+            "success true success success" | "success false skipped skipped") ;;
+            *) echo "Not all of it passed: $DECIDED $NEEDED $MAC $SERVICE"; exit 1 ;;
+          esac
