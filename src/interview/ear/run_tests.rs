@@ -1237,6 +1237,50 @@ fn the_question_before_the_change_is_heard_again() {
     assert_eq!(going.stop(), Ok(()));
 }
 
+/// A question they are still asking after 11 s: the new language has it whole, from
+/// its beginning, and not only its last 10 seconds.
+#[test]
+fn a_long_question_is_heard_again_from_its_beginning() {
+    let folder = Folder::new();
+    let wav = folder.0.join("a.wav");
+    write_wav(&wav, &sound(&[(0.0, 500), (0.2, 13000), (0.0, 6000)]).concat());
+    let heard = |got: &[f32]| {
+        let loud = |s: &f32| s.abs() > 0.1;
+        got.iter().position(loud).map(|from| (secs(from), secs(got.iter().rposition(loud).unwrap() + 1)))
+    };
+    // The old one writes along and never settles it, the new one once it has all of it.
+    let zh = model().with(move |m, _| {
+        if let Some((from, to)) = heard(&m.got) {
+            let text = if to - from > 11.0 { "hen chang de wen ti" } else { "hen chang" };
+            m.says.push(Heard::Partial(text.into(), span(from, to)));
+        }
+        Ok(())
+    });
+    let en = model().with(move |m, _| {
+        if let Some((from, to)) = heard(&m.got).filter(|_| m.last.is_empty()) {
+            let all = to - from > 12.9;
+            let text = if all { "A long question?" } else { "A long" };
+            m.says.push(if all { Heard::Final(text.into(), span(from, to)) } else { Heard::Partial(text.into(), span(from, to)) });
+            if all {
+                m.last.push(Heard::Final(text.into(), span(from, to)));
+            }
+        }
+        Ok(())
+    });
+    let going = begin(Muted(Stage::default()), Arc::new(ByLang(zh.clone(), en.clone())), Source::File(wav), None);
+    until("they are at it", || going.see(|l| l.partial == "hen chang de wen ti"));
+    going.see(|l| l.want = Lang::English);
+    until("the question in English", || going.see(|l| l.lines.len() == 2));
+    going.see(|l| {
+        assert_eq!(lines(l), [line(Who::Them, "hen chang de wen ti"), line(Who::Them, "A long question?")]);
+        assert!(l.lines.iter().all(|l| (l.start - 0.5).abs() < 0.05), "{:?}", l.lines);
+    });
+    for e in [&zh, &en] {
+        e.set(|m| m.last.clear());
+    }
+    assert_eq!(going.stop(), Ok(()));
+}
+
 // ---- the last seconds, heard again
 
 const EN: interview_audio::Lang = interview_audio::Lang::EnUs;
@@ -1262,7 +1306,7 @@ fn changed(old: &[Event], new: &[Event]) -> Vec<(Who, String)> {
     all
 }
 
-/// Today only the last line is heard again; the shared part hears 10 seconds.
+/// Today only the last line is heard again; the shared part hears 10 seconds or more.
 #[test]
 fn only_the_last_line_of_theirs_is_there_in_both_languages() {
     let a = settled(THEM, "請自我介紹", 1.0, 3.0);
