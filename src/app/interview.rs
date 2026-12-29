@@ -1309,16 +1309,22 @@ fn noticed(ui: &mut Ui, st: &mut State) -> bool {
     let now = if now == Now::Agreed { Now::Ask { again: false } } else { now };
     let real = notice::real();
     match notice_view::page(ui, shown, now, &real.texts()) {
-        Some(notice_view::Click::Agree) => match real.agree(shown.ticked, st.backend.as_ref().is_some_and(|b| b.account().signed_in())) {
-            Ok(()) => {
-                st.notice = None;
-                st.refresh();
+        Some(notice_view::Click::Agree) => {
+            let signed_in = st.backend.as_ref().filter(|b| b.account().signed_in());
+            match real.agree(shown.ticked, signed_in.is_some()) {
+                Ok(()) => {
+                    if let Some(b) = signed_in {
+                        b.tell_agreed();
+                    }
+                    st.notice = None;
+                    st.refresh();
+                }
+                Err(e) => {
+                    eprintln!("rec: agreement.json can't be written: {e:#}");
+                    shown.unsaved = true;
+                }
             }
-            Err(e) => {
-                eprintln!("rec: agreement.json can't be written: {e:#}");
-                shown.unsaved = true;
-            }
-        },
+        }
         Some(notice_view::Click::NotNow) => st.notice = None,
         None => {}
     }

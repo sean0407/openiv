@@ -375,8 +375,14 @@ impl Desk {
                 let (stop, open) = (self.stop.clone(), self.open.clone());
                 self.shown = Shown { who: Who::SigningIn, ..Shown::default() };
                 let browse = move |url: &str| browse(b.account().service(), url, &*open);
-                let account = backend.account().clone();
-                self.doing = Some(Desk::off(move || Came::In(account.sign_in(&browse, PATIENCE, &stop))));
+                let backend = backend.clone();
+                self.doing = Some(Desk::off(move || {
+                    let r = backend.account().sign_in(&browse, PATIENCE, &stop);
+                    if r.is_ok() {
+                        backend.tell_agreed();
+                    }
+                    Came::In(r)
+                }));
             }
             // It says when it has.
             Click::Cancel if self.shown.who == Who::SigningIn => self.stop.store(true, SeqCst),
