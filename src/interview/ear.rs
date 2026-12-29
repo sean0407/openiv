@@ -102,9 +102,10 @@
 //! languages, and none before it. The microphone's hears the new language from
 //! then on, while the old one still writes its last words. The shared part has
 //! two ways:
-//! - `set_lang`: the last 10 s are heard again, on both sides, and the lines
-//!   since then are "void". That is more than today: every line of those 10 s
-//!   would be there twice, on the screen, in the saved text and for Claude.
+//! - `set_lang`: the last 10 s are heard again, on both sides, and a sentence
+//!   that isn't settled yet from its beginning, up to 30 s. The lines since then
+//!   are "void". That is more than today: every line of those 10 s would be
+//!   there twice, on the screen, in the saved text and for Claude.
 //! - `set_lang_from_now`: all lines stay, nothing is heard again, and the words
 //!   may stop for 4.5 s. The question that made the person change the language
 //!   would get no answer.
@@ -141,8 +142,9 @@
 //! that `run` hands over keeps the reason ([`Quick::why`]).
 //!
 //! One thing is worse, and only the shared part could change it: today a last
-//! line of up to 30 s is heard again. It hears no more than 10 s, and none of a
-//! sentence that began before that: that one is there in the old language only.
+//! line of up to 30 s is heard again. So is one that they are still saying, but
+//! one that is settled only if it began in the last 10 s: else it is there in the
+//! old language only.
 //!
 //! **A transcriber that crashes.** Today theirs ends the interview and says why,
 //! the person's own only that side. The same then. Neither starts it again.
