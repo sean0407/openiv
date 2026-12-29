@@ -4654,10 +4654,11 @@ mod tests {
     }
 
     /// The thread in the background holds the other end of the flag.
+    /// Without a sleep: a Mac makes one of 2 ms up to 27 ms long.
     fn ends(halt: Arc<AtomicBool>) -> Duration {
         let at = Instant::now();
         while Arc::strong_count(&halt) > 1 && at.elapsed() < Duration::from_secs(60) {
-            std::thread::sleep(Duration::from_millis(2));
+            std::thread::yield_now();
         }
         at.elapsed()
     }
@@ -4678,8 +4679,7 @@ mod tests {
             (st.has_key, st.import) = (true, Some(i));
             st
         };
-        // How long it takes when nobody stops it: long enough that a Mac which
-        // stands still for a moment doesn't look like a scan that goes on.
+        // How long it takes when nobody stops it: a lot longer than to stop.
         let mut st = page(&long);
         let at = Instant::now();
         start(&mut st);
