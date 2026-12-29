@@ -1069,6 +1069,34 @@ fn their_words_from_the_loudspeakers_are_not_the_persons() {
 /// microphone beside it, that isn't opened here.
 #[test]
 fn a_practices_question_is_theirs_and_on_time() {
+    // While the machine stands still no sound is on time, and nothing is learnt of
+    // the App: then once more. If it went on, there is no second try.
+    for _ in 0..4 {
+        let (off, stood) = a_practices_question();
+        if off.abs() < 0.15 {
+            return;
+        }
+        assert!(stood > 0.1, "{off} s off, and the machine stood still for no more than {stood}");
+    }
+    panic!("the machine stood still each time");
+}
+
+/// How many seconds after its time the question is heard, and the longest that
+/// nothing ran meanwhile, as a thread sees it that has nothing to do with it.
+fn a_practices_question() -> (f64, f64) {
+    let over = Arc::new(AtomicBool::new(false));
+    let watch = std::thread::spawn({
+        let over = over.clone();
+        move || {
+            let (mut last, mut longest) = (Instant::now(), 0.0f64);
+            while !over.load(SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+                longest = longest.max(last.elapsed().as_secs_f64());
+                last = Instant::now();
+            }
+            longest
+        }
+    });
     let stage = Stage::default();
     let made = model().with(|m, _| {
         let loud = |s: &f32| s.abs() > 0.25;
@@ -1084,15 +1112,9 @@ fn a_practices_question_is_theirs_and_on_time() {
     going.listens();
     assert_eq!(stage.began(), ["fed, Default"]);
     until("the question", || going.see(|l| !l.lines.is_empty()));
-    let (asked, late, l) = going.see(|l| {
-        let p = l.practice.as_ref().unwrap();
-        (p.asked[0], p.late, l.lines[0].clone())
-    });
-    // The second of quiet comes first. Sound that the machine held up is heard when
-    // it comes: only then may it be later, and by no more than that.
-    let held = if late > 0.1 { late } else { 0.0 };
-    let after = l.start - asked - 1.0;
-    assert!(after > -0.15 && after < 0.15 + held, "said at {asked}, {late} late, and heard from {}", l.start);
+    let (asked, l) = going.see(|l| (l.practice.as_ref().unwrap().asked[0], l.lines[0].clone()));
+    over.store(true, SeqCst);
+    let stood = watch.join().unwrap();
     // The loudspeakers in the microphone, and then the person.
     stage.say(settled(ME, "你怎麼排班", l.start + 0.1, l.end + 0.1));
     stage.say(settled(ME, "我提前兩週公布", l.end + 0.5, l.end + 1.0));
@@ -1103,6 +1125,8 @@ fn a_practices_question_is_theirs_and_on_time() {
     assert!(!stage.see(|p| p.looked.contains(&Device::SystemSound) || !p.asked.is_empty()));
     made.set(|m| m.last.clear());
     assert_eq!(going.stop(), Ok(()), "that nobody takes the sound any more is no failure");
+    // The second of quiet comes first.
+    (l.start - asked - 1.0, stood)
 }
 
 #[test]
