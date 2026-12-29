@@ -5,18 +5,17 @@
 # together need the processor for seconds only. All others, also new ones, run one
 # after the other: they encode video in real time or measure how late something is.
 set -euo pipefail
-export LC_ALL=C
 here=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
 cargo test "$@" -- --list > "$work/list"
-sed -n 's/: test$//p' "$work/list" | sort > "$work/all"
+sed -n 's/: test$//p' "$work/list" | LC_ALL=C sort > "$work/all"
 grep -v '^#' "$here/waiting-tests.txt" > "$work/waiting"
-sort "$work/waiting" > "$work/sorted"
-missing=$(comm -13 "$work/all" "$work/sorted")
+LC_ALL=C sort "$work/waiting" > "$work/sorted"
+missing=$(LC_ALL=C comm -13 "$work/all" "$work/sorted")
 [ -z "$missing" ] || { echo "In waiting-tests.txt, but no test (or twice): $missing"; exit 1; }
-comm -23 "$work/all" "$work/sorted" > "$work/others"
+LC_ALL=C comm -23 "$work/all" "$work/sorted" > "$work/others"
 [ -s "$work/others" ] || { echo "Without a name all tests would run."; exit 1; }
 
 failed=0
@@ -50,7 +49,7 @@ echo "== ${#names[@]} others, one after the other"
 cargo test "$@" -- --exact --test-threads=1 "${names[@]}" 2>&1 | tee "$work/others.out" || failed=1
 
 # Every test was there, once.
-waited=$(cat "$work"/out.*.ran 2>/dev/null | sort -u | wc -l)
+waited=$({ cat "$work"/out.*.ran 2>/dev/null || true; } | LC_ALL=C sort -u | wc -l)
 rest=$(sed -nE 's/^test result: .* ([0-9]+) passed; ([0-9]+) failed; ([0-9]+) ignored;.*/\1 \2 \3/p' "$work/others.out" | awk '{n += $1 + $2 + $3} END {print n + 0}')
 all=$(wc -l < "$work/all")
 [ $((waited + rest)) -eq $((all)) ] || { echo "$((waited + rest)) tests of $((all)) ran to their end."; failed=1; }
