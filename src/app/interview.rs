@@ -144,6 +144,8 @@ pub struct State {
     way: Option<Way>,
     /// An area is being marked.
     marking: Option<Marking>,
+    /// In a low panel: why something isn't heard, in place of the words.
+    why: bool,
 }
 
 /// A display's picture, to mark an area on.
@@ -792,6 +794,7 @@ impl State {
             past_problem: None,
             way: None,
             marking: None,
+            why: false,
         }
     }
 
@@ -1041,7 +1044,7 @@ impl State {
         self.score = score::Auto::default();
         self.facts.again();
         (self.marking, self.asking, self.review, self.trial) = (None, None, None, None);
-        (self.review_saved, self.looking, self.deleting, self.past_problem) = (false, None, false, None);
+        (self.review_saved, self.looking, self.deleting, self.past_problem, self.why) = (false, None, false, None, false);
         self.key.clear();
         self.refresh();
         self.consent = Consent::default();
@@ -3470,23 +3473,24 @@ fn running(ui: &mut Ui, st: &mut State, log: &Log) {
         .exact_size(height)
         .frame(egui::Frame::NONE.fill(p.window).inner_margin(Margin::symmetric(16, 10)))
         .show(ui, |ui| {
-            let why: Vec<String> = [
-                log.lang_problem.as_ref().map(|e| tf("The language stays as it was: {}", &[&t(e)])),
-                log.mine.problem.as_ref().map(|e| tf("Your microphone isn't heard: {}", &[&t(e)])),
+            let why: Vec<(&str, String)> = [
+                log.mine.problem.as_ref().map(|e| ("Your microphone isn't heard", tf("Your microphone isn't heard: {}", &[&t(e)]))),
+                log.lang_problem.as_ref().map(|e| ("The language didn't change", tf("The language stays as it was: {}", &[&t(e)]))),
             ].into_iter().flatten().collect();
+            st.why &= !why.is_empty();
             // It scrolls if it is longer than its room, and shows that it does.
             let say_why = |ui: &mut Ui, room: f32| {
                 ui.spacing_mut().scroll.dormant_handle_opacity = 0.6;
                 ScrollArea::vertical().id_salt("why").auto_shrink([false, true]).max_height(room).min_scrolled_height(0.0).show(ui, |ui| {
                     // Beside its bar, not under it.
                     ui.set_max_width(ui.available_width() - 8.0);
-                    for e in &why {
-                        ui.add(Label::new(RichText::new(e).size(SECONDARY).color(ORANGE)).wrap()).on_hover_text(e);
+                    for (_, e) in &why {
+                        ui.add(Label::new(RichText::new(e).size(SECONDARY).color(ORANGE)).wrap());
                     }
                 });
             };
-            // In a low panel it takes the place of the title, not of the words.
-            let instead = height < 140.0 && log.want == log.lang && !why.is_empty();
+            // A low panel only names them, in place of its title.
+            let named = height < 140.0 && !why.is_empty();
             ui.allocate_ui_with_layout(vec2(ui.available_width(), 28.0), Layout::right_to_left(Align::Center), |ui| {
                 if log.phase == Phase::Listening {
                     ui.allocate_ui_with_layout(vec2(132.0, 28.0), Layout::left_to_right(Align::Center), |ui| {
@@ -3498,22 +3502,40 @@ fn running(ui: &mut Ui, st: &mut State, log: &Log) {
                         }
                     });
                 }
-                if instead {
-                    ui.with_layout(Layout::top_down(Align::Min), |ui| say_why(ui, 28.0));
+                let changes = log.want != log.lang;
+                let text = match changes {
+                    true if log.fetching => "Downloading the language…",
+                    true => "Changing the language…",
+                    false if log.mine.on => "The conversation",
+                    false => "What they say",
+                };
+                if named {
+                    // As narrow as leaves the longest of these whole in the smallest window.
+                    (ui.spacing_mut().button_padding.x, ui.spacing_mut().item_spacing.x) = (4.0, 3.0);
+                    if ui.button(RichText::new(t(if st.why { "Hide" } else { "Why?" })).size(SECONDARY)).clicked() {
+                        st.why = !st.why;
+                    }
+                    ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        let lines: Vec<_> = why.iter().map(|(short, _)| (*short, ORANGE)).chain(changes.then_some((text, p.secondary))).collect();
+                        // One or two, in the middle.
+                        ui.add_space(14.0 - 7.0 * lines.len() as f32);
+                        for (line, color) in lines {
+                            ui.add(Label::new(RichText::new(t(line)).size(SECONDARY).color(color)).truncate());
+                        }
+                    });
                     return;
                 }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    let text = match log.want != log.lang {
-                        true if log.fetching => "Downloading the language…",
-                        true => "Changing the language…",
-                        false if log.mine.on => "The conversation",
-                        false => "What they say",
-                    };
                     ui.add(Label::new(RichText::new(t(text)).font(theme::semibold(SECONDARY)).color(p.secondary)).truncate());
                 });
             });
             ui.add_space(4.0);
-            if height >= 140.0 && !why.is_empty() {
+            if named && st.why {
+                let room = ui.available_height();
+                return say_why(ui, room);
+            }
+            if !named && !why.is_empty() {
                 // Two lines of the words stay below it.
                 let room = ui.available_height() - 40.0;
                 ui.scope(|ui| say_why(ui, room));
