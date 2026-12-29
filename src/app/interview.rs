@@ -1194,64 +1194,67 @@ pub fn window(ui: &mut Ui, st: &mut State) {
             toolbar(ui, |ui| {
                 ui.label(RichText::new(t("Interview")).font(theme::semibold(BODY)));
                 ui.add_space(6.0);
-                if let Some(log) = &log {
-                    status(ui, log);
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| match log.as_ref().map(|l| &l.phase) {
-                    None if st.checking.is_some() => {
-                        // Leaving stops it, but it was paid for.
-                        let busy = st.checking.as_ref().is_some_and(|c| c.running.is_some());
-                        let ask = busy || st.checking.as_ref().is_some_and(|c| c.typing(&st.cards));
-                        let sure = st.leaving && ask;
-                        let b = ui.button(if sure { RichText::new(t(if busy { "Stop the check?" } else { "Leave without your answers?" })).color(ORANGE) } else { t("Back").into() });
-                        if b.clicked() && (sure || !ask) {
-                            (st.checking, st.leaving) = (None, false);
-                            st.refresh();
-                        } else if b.clicked() {
-                            st.leaving = true;
-                        } else if b.clicked_elsewhere() {
-                            st.leaving = false;
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    match log.as_ref().map(|l| &l.phase) {
+                        None if st.checking.is_some() => {
+                            // Leaving stops it, but it was paid for.
+                            let busy = st.checking.as_ref().is_some_and(|c| c.running.is_some());
+                            let ask = busy || st.checking.as_ref().is_some_and(|c| c.typing(&st.cards));
+                            let sure = st.leaving && ask;
+                            let b = ui.button(if sure { RichText::new(t(if busy { "Stop the check?" } else { "Leave without your answers?" })).color(ORANGE) } else { t("Back").into() });
+                            if b.clicked() && (sure || !ask) {
+                                (st.checking, st.leaving) = (None, false);
+                                st.refresh();
+                            } else if b.clicked() {
+                                st.leaving = true;
+                            } else if b.clicked_elsewhere() {
+                                st.leaving = false;
+                            }
+                        }
+                        None if st.import.is_some() => {
+                            let left = st.import.as_ref().is_some_and(Importing::undecided);
+                            let sure = st.leaving && left;
+                            let b = ui.button(if sure { RichText::new(t("Discard the drafts?")).color(ORANGE) } else { t("Back").into() });
+                            if b.clicked() && (sure || !left) {
+                                (st.import, st.leaving) = (None, false);
+                                st.refresh();
+                            } else if b.clicked() {
+                                st.leaving = true;
+                            } else if b.clicked_elsewhere() {
+                                st.leaving = false;
+                            }
+                        }
+                        None if st.looking.is_some() => {
+                            if ui.button(t("Back")).clicked() {
+                                st.looking = st.looking.flatten().map(|_| None);
+                                (st.deleting, st.past_problem) = (false, None);
+                            }
+                        }
+                        None if st.facts.open => {
+                            if ui.button(t("Back")).clicked() {
+                                st.facts.close();
+                            }
+                        }
+                        None => {}
+                        Some(Phase::Ended(_)) => {
+                            if ui.button(t("New Interview")).on_hover_text(t("Clears this one's text. The next one needs its own consent.")).clicked() {
+                                st.again();
+                            }
+                        }
+                        Some(Phase::Stopping) => {
+                            ui.add_enabled(false, Button::new(t("End")));
+                        }
+                        Some(_) => {
+                            if ui.button(t("End")).clicked()
+                                && let Some(l) = &st.live
+                            {
+                                l.stop();
+                            }
                         }
                     }
-                    None if st.import.is_some() => {
-                        let left = st.import.as_ref().is_some_and(Importing::undecided);
-                        let sure = st.leaving && left;
-                        let b = ui.button(if sure { RichText::new(t("Discard the drafts?")).color(ORANGE) } else { t("Back").into() });
-                        if b.clicked() && (sure || !left) {
-                            (st.import, st.leaving) = (None, false);
-                            st.refresh();
-                        } else if b.clicked() {
-                            st.leaving = true;
-                        } else if b.clicked_elsewhere() {
-                            st.leaving = false;
-                        }
-                    }
-                    None if st.looking.is_some() => {
-                        if ui.button(t("Back")).clicked() {
-                            st.looking = st.looking.flatten().map(|_| None);
-                            (st.deleting, st.past_problem) = (false, None);
-                        }
-                    }
-                    None if st.facts.open => {
-                        if ui.button(t("Back")).clicked() {
-                            st.facts.close();
-                        }
-                    }
-                    None => {}
-                    Some(Phase::Ended(_)) => {
-                        if ui.button(t("New Interview")).on_hover_text(t("Clears this one's text. The next one needs its own consent.")).clicked() {
-                            st.again();
-                        }
-                    }
-                    Some(Phase::Stopping) => {
-                        ui.add_enabled(false, Button::new(t("End")));
-                    }
-                    Some(_) => {
-                        if ui.button(t("End")).clicked()
-                            && let Some(l) = &st.live
-                        {
-                            l.stop();
-                        }
+                    // What the button leaves, in two lines if one is too short.
+                    if let Some(log) = &log {
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| status(ui, log));
                     }
                 });
             });
@@ -1333,7 +1336,7 @@ fn status(ui: &mut Ui, log: &Log) {
         Phase::Ended(None) => (t("Ended").to_string(), gray),
         Phase::Ended(Some(_)) => (t("Stopped by a problem").to_string(), ORANGE),
     };
-    ui.label(RichText::new(text).font(theme::semibold(SECONDARY + 1.0)).color(color));
+    ui.add(Label::new(RichText::new(text).font(theme::semibold(SECONDARY + 1.0)).color(color)).wrap());
 }
 
 /// For whatever the window asks Claude itself.
