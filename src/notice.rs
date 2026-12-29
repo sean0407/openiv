@@ -102,28 +102,49 @@
 //!
 //! - Two of the App's processes at once (the window and a command, or two copies): each goes by
 //!   what it read when it opened. So one may still sign somebody in with an agreement that
-//!   the other has used, or go on with what the other has replaced.
+//!   the other has used, or go on with what the other has replaced, or tell the service what
+//!   was agreed to here once somebody else has signed in there.
 //! - The file belongs to the person, who can write or change it by hand. It is no proof
-//!   against them; that takes the service (below), which isn't built.
+//!   against them; that takes the service (below).
 //! - What a file from this Mac names elsewhere: see `interview/import.rs`.
 //!
 //! The screen is in `app/interview/notice_view.rs`.
 //!
-//! Not built yet: the service's own proof
+//! Telling the service
 //!
-//! The file here can be changed by its owner, so it proves little. The smallest thing
-//! that would, by the service's rules for all other requests:
+//! The file here can be changed by its owner, so it proves little. So a build for a service
+//! tells it: `POST /v1/agreements` with the credentials and `{"privacy": version, "terms": version}`,
+//! nothing else, answers 204. The service keeps the account, both versions and its own time.
+//! With one's own key there is no such request.
 //!
-//! - `POST /v1/agreements` with the credentials and `{"privacy": version, "terms": version}`
-//!   answers 204. It keeps account, both versions and its own time, and never
-//!   changes one. The same again is 204 and adds nothing. A version that it doesn't
-//!   know is `400 bad_request`.
-//! - Until the account has the versions that the service has in force, `PUT /v1/interviews/<id>`
-//!   and `…/messages` answer `403 agreement_required`. `me`, refresh, logout, `…/end` and
-//!   deleting the account don't. A session that is open already goes on.
-//! - The App sends it right after a sign-in, and again after that 403, but only what
-//!   is in `agreement.json`; if the service has others in force, the App is too old and says so.
-//! - Deleting the account deletes them, unless the law says otherwise.
+//! - What goes is exactly what [`Notice::agreement`] has: never the versions of this build's texts by
+//!   themselves. Without an agreement that is good for these texts, or without somebody who
+//!   is signed in, nothing goes. It is no way out, so the gate is as shut for it as for
+//!   any other. `agreement.json` is neither written nor touched for it.
+//! - By the way ([`Backend::tell_agreed`](crate::interview::service::Backend::tell_agreed)): the
+//!   window has it done right after a sign-in, and when somebody who is signed in agrees. Not when
+//!   the App opens. It goes once, and nobody waits for it, not even signing out. Whatever comes of it
+//!   is neither shown nor said, and signs nobody out: a 401 for it is left at that.
+//! - When a session is refused: `PUT /v1/interviews/<id>` says `403 agreement_required` until the account
+//!   has told it the versions that are in force there. Then what is held goes, and after a 204 the same
+//!   PUT, with the same id, once more. Whatever that says is the end of it, also a 5xx, until there is
+//!   another question. Only a 409 is what it is without agreements: a new id for one that is
+//!   used up, and room made by ending what nobody uses (`interview/service.rs`), or the interview
+//!   would lose its suggestions for having been told.
+//! - It is told once at most for each session that is opened, whatever comes in between: after that
+//!   `agreement_required` isn't told again.
+//! - All of that, the 409s too, is within what a session may take anyway, which is three tries that nobody
+//!   answers, a little over 31 seconds. What isn't there by then is `NoConnection`. Pressing stop ends it at once.
+//! - Without the 204 the PUT doesn't go again, and it is what the trouble is elsewhere: `SignedOut` for 401,
+//!   renewed once before that; `TooFast` for 429; `Unavailable` for the 5xx, and for 404, as a service
+//!   without the path is one that isn't ready; `NoConnection`. All of these keep the id for the next try.
+//! - A 400 for the versions, or another `agreement_required` after the 204, is `service::Trouble::TooOld`: the service wants
+//!   texts that this build doesn't have. It is for good, for this interview, and the id is given up.
+//! - If nothing is held, as in a self-test that is `=agreed`, nothing goes and it is
+//!   `service::Trouble::Notice` with [`Stop::Unagreed`]. Any other 403 is `Other`, as ever.
+//! - It is all for the sign-in that it began with. If they sign out or delete the account
+//!   meanwhile, nothing more goes, also if somebody else has signed in by then: `SignedOut`.
+//! - A session that is open goes on whatever is in force: only a PUT is asked for this.
 //!
 //! Its words, a key for `i18n` and the Chinese below it:
 //!
@@ -138,6 +159,8 @@
 //! 無法更新這台 Mac 上的同意紀錄，所以沒有登入。請確認磁碟還有空間，再試一次。
 //! What you agreed to is still on this Mac and can't be updated, so whoever signs in next may not be asked. Check that the disk isn't full.
 //! 你的同意紀錄還留在這台 Mac 上，無法更新，下一位登入的人可能不會被詢問。請確認磁碟還有空間。
+//! This version of the App is too old: the privacy notice and the terms have changed. Update the App and try again.
+//! 這個版本的 App 太舊，隱私權告知與服務條款已經更新。請更新 App 再試。
 //! ```
 //!
 //! The third takes the place of the first while an interview is on the screen, as there is no
@@ -157,6 +180,8 @@ pub mod texts;
 pub mod for_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod told_tests;
 
 /// One of the two, in both languages. Paragraphs are apart by an empty line.
 #[derive(Clone, Copy, Debug, PartialEq)]

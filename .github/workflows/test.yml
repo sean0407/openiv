@@ -12,7 +12,8 @@ concurrency:
   group: test-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}
   cancel-in-progress: true
 jobs:
-  # Whether the Macs are needed: not for documents only. Running all jobs again
+  # Whether the Macs are needed: not for documents only, nor again
+  # for the same content after a merge. Running all jobs again
   # always runs them, which is how to have a full run before a merge.
   decide:
     # A branch of this repo has its own run already.
@@ -22,6 +23,7 @@ jobs:
     permissions:
       contents: read
       pull-requests: read # to see where this branch goes
+      actions: read # and what was tested before a merge
     outputs:
       mac: ${{ steps.mac.outputs.mac }}
     steps:

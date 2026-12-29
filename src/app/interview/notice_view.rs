@@ -558,6 +558,18 @@ mod tests {
         }
     }
 
+    /// Until the signing out that was pressed is over: Sign In is there before that, and can't be
+    /// clicked yet.
+    fn signed_out(w: &mut Window, st: &mut State) {
+        let t0 = Instant::now();
+        while st.account.shown.busy {
+            assert!(t0.elapsed() < Duration::from_secs(5), "it never ends");
+            drawn(w, st);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        once(w, st, "登入");
+    }
+
     #[test]
     fn it_comes_before_everything_else_and_only_until_they_agree() {
         let a = alone();
@@ -620,6 +632,8 @@ mod tests {
         a.agree();
         let mut st = opens(Some(f.ready()));
         let mut w = Window::new(360.0, 9000.0);
+        // Who it is moves the buttons.
+        once(&mut w, &mut st, "還有 5 場");
         a.agree();
         std::fs::remove_file(notice::file()).unwrap();
         std::fs::create_dir_all(notice::file().join("in the way")).unwrap();
@@ -751,8 +765,11 @@ mod tests {
         let mut w = Window::new(360.0, 9000.0);
         press(&mut w, &mut st, "登入");
         once(&mut w, &mut st, "還有 5 場");
+        // Slow enough to be seen.
+        f.plan("logout", &[Plan::Late(Duration::from_millis(300))]);
         press(&mut w, &mut st, "登出");
-        once(&mut w, &mut st, "登入");
+        assert!(st.account.shown.busy && drawn(&mut w, &mut st).contains("登入"));
+        signed_out(&mut w, &mut st);
         let n = f.asked("start").len();
         press(&mut w, &mut st, "登入");
         let text = once(&mut w, &mut st, words()[0].1);
@@ -764,5 +781,99 @@ mod tests {
         press(&mut w, &mut st, "登入");
         once(&mut w, &mut st, "還有 5 場");
         assert_eq!(f.asked("start").len(), n + 1);
+    }
+
+    // ---- Telling the service, by the way: see `notice`
+
+    /// The window of somebody who agreed and presses Sign In, at a service that wants to be told.
+    fn signs_in(a: &Alone, w: &mut Window, plan: Plan) -> (Arc<Fake>, State, String) {
+        let f = Arc::new(Fake::new());
+        f.wants(&[MADE_UP]);
+        f.always("agree", plan);
+        a.agree();
+        let mut st = opens(Some(f.backend()));
+        let browser = f.clone();
+        st.account.open_with(move |url| _ = browser.browse(url));
+        press(w, &mut st, "登入");
+        let text = once(w, &mut st, "還有 5 場");
+        (f, st, text)
+    }
+
+    /// Goes on drawing until the service was told, or asked at least.
+    fn hears(w: &mut Window, st: &mut State, f: &Fake) {
+        let t0 = Instant::now();
+        while f.asked("agree").is_empty() {
+            assert!(t0.elapsed() < Duration::from_secs(5), "the service was never told");
+            drawn(w, st);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+
+    fn body_of(t: &Texts) -> serde_json::Value {
+        serde_json::json!({"privacy": t.privacy.version(), "terms": t.terms.version()})
+    }
+
+    #[test]
+    fn whoever_signs_in_has_the_service_told_and_never_hears_of_it() {
+        let a = alone();
+        let mut w = Window::new(360.0, 9000.0);
+        let (f, mut st, _) = signs_in(&a, &mut w, Plan::Pass);
+        hears(&mut w, &mut st, &f);
+        let good = drawn(&mut w, &mut st);
+        let sent = f.asked("agree");
+        assert_eq!((sent.len(), &sent[0].body), (1, &body_of(&MADE_UP)));
+        // The window opens again, and so does the App: that is no reason.
+        st.refresh();
+        let mut again = opens(Some(f.backend()));
+        once(&mut w, &mut again, "還有 5 場");
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(f.asked("agree").len(), 1);
+        // Whatever comes of it, and also if nothing does: the same window, and both ways out.
+        for plan in [Plan::Never, Plan::Drop, Plan::Say(400, "bad_request", None), Plan::Say(401, "signed_out", None), Plan::Say(404, "not_found", None), Plan::Say(503, "unavailable", None)] {
+            let (f, mut st, _) = signs_in(&a, &mut w, plan.clone());
+            hears(&mut w, &mut st, &f);
+            assert_eq!(drawn(&mut w, &mut st), good, "{plan:?}");
+            assert!(st.has_key && f.kept().is_some(), "{plan:?}");
+            press(&mut w, &mut st, "登出");
+            let t0 = Instant::now();
+            while f.asked("logout").is_empty() {
+                assert!(t0.elapsed() < Duration::from_secs(2), "{plan:?}: signing out waits for it");
+                drawn(&mut w, &mut st);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+
+    #[test]
+    fn agreeing_tells_the_service_only_if_somebody_is_signed_in_there() {
+        let a = alone();
+        let mut w = Window::new(360.0, 9000.0);
+        let agrees = |w: &mut Window, st: &mut State| [BOXES[0], BOXES[1], AGREE].map(|label| press(w, st, label));
+        // Newer texts, and they have signed in with the older ones.
+        let f = Fake::new();
+        f.wants(&[MADE_UP, NEWER]);
+        a.agree();
+        let b = f.ready();
+        a.opens_with(NEWER);
+        let mut st = opens(Some(b));
+        drawn(&mut w, &mut st);
+        assert!(f.asked("agree").is_empty(), "not before they agree");
+        agrees(&mut w, &mut st);
+        hears(&mut w, &mut st, &f);
+        let sent = f.asked("agree");
+        assert_eq!((sent.len(), &sent[0].body), (1, &body_of(&NEWER)));
+        // Nobody is signed in; and with one's own key there is nobody to tell.
+        for service in [true, false] {
+            let f = Fake::new();
+            f.wants(&[NEWER]);
+            std::fs::remove_file(notice::file()).unwrap();
+            a.opens_with(NEWER);
+            let mut st = opens(service.then(|| f.backend()));
+            agrees(&mut w, &mut st);
+            assert!(drawn(&mut w, &mut st).contains(START) && notice::file().is_file());
+            std::thread::sleep(Duration::from_millis(500));
+            assert!(f.all().is_empty(), "with a service: {service}");
+        }
     }
 }
