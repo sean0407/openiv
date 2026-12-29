@@ -2,6 +2,8 @@
 # Does this change need the Macs? Writes mac=true or mac=false to $GITHUB_OUTPUT.
 # Only a change of nothing but the files listed here doesn't; when in doubt it does.
 # It is about everything between this branch and where it goes, not the last push.
+# A pull request opened after the push, or given another base, isn't decided
+# again: use "Re-run all jobs" before merging.
 # .github/test-needs-mac.py checks this script and the list.
 
 # Nothing of the Mac build may read these, and its tests only for WORDS. Not
@@ -70,6 +72,7 @@ compare() {
   git rev-parse --verify --quiet "refs/remotes/origin/$base^{commit}" > /dev/null || runs "no such branch" "$base"
   common=$(git merge-base --all "refs/remotes/origin/$base" HEAD) || runs "nothing in common" "$base"
   [[ $common =~ ^[0-9a-f]+$ ]] || runs "not one point in common" "$base"
+  printf 'Compared with %q: %s..%s\n' "$base" "$common" "$GITHUB_SHA"
   git diff-tree -r -z --raw --full-index --no-renames "$common" HEAD > "$work/changes" || runs "no list of changes"
   while IFS= read -r -d '' meta; do
     IFS= read -r -d '' path || runs "an odd list of changes"
@@ -117,4 +120,4 @@ esac
 
 for base in "${bases[@]}"; do compare "$base"; done
 answer=false
-printf 'No Macs needed: only unrelated files against %q\n' "${bases[@]}"
+printf 'No Macs needed: only unrelated files\n'
