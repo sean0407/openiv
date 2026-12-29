@@ -242,6 +242,9 @@ fn person() -> State {
     let mut st = State::new();
     st.for_test(vec![card(COMPANY), card(&format!("{WORD} {CORPORATION}"))]);
     (st.locked, st.unsaved, st.problem, st.job_unsaved) = (false, false, None, false);
+    // With a key of their own, also in a build for the service: the pages with an account
+    // ask for one.
+    st.backend = None;
     (st.prefs, st.lang, st.past, st.voices, st.finding) = (Prefs::default(), Lang::Chinese, Default::default(), vec![], None);
     (st.book, st.vet, st.job, st.has_key) = (Some(Book::default()), Vet::default(), String::new(), false);
     st.cards_file = std::env::temp_dir().join(format!("openwhy-fits-{}-{}", std::process::id(), memory::fresh())).join("cards.json");
