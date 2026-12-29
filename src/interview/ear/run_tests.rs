@@ -1084,9 +1084,15 @@ fn a_practices_question_is_theirs_and_on_time() {
     going.listens();
     assert_eq!(stage.began(), ["fed, Default"]);
     until("the question", || going.see(|l| !l.lines.is_empty()));
-    let (asked, l) = going.see(|l| (l.practice.as_ref().unwrap().asked[0], l.lines[0].clone()));
-    // The second of quiet comes first.
-    assert!((l.start - asked - 1.0).abs() < 0.15, "said at {asked}, and heard from {}", l.start);
+    let (asked, late, l) = going.see(|l| {
+        let p = l.practice.as_ref().unwrap();
+        (p.asked[0], p.late, l.lines[0].clone())
+    });
+    // The second of quiet comes first. Sound that the machine held up is heard when
+    // it comes: only then may it be later, and by no more than that.
+    let held = if late > 0.1 { late } else { 0.0 };
+    let after = l.start - asked - 1.0;
+    assert!(after > -0.15 && after < 0.15 + held, "said at {asked}, {late} late, and heard from {}", l.start);
     // The loudspeakers in the microphone, and then the person.
     stage.say(settled(ME, "你怎麼排班", l.start + 0.1, l.end + 0.1));
     stage.say(settled(ME, "我提前兩週公布", l.end + 0.5, l.end + 1.0));

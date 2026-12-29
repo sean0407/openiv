@@ -32,6 +32,9 @@ pub struct Shown {
     /// anew when it is said again. The first one's is when it is said: what
     /// comes before it is no answer.
     pub asked: Vec<f64>,
+    /// The most seconds that its sound was handed over late, as the machine stood still.
+    #[cfg(test)]
+    pub late: f64,
     pub speaking: bool,
     /// Not in tests.
     pub aloud: bool,

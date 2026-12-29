@@ -889,9 +889,14 @@ impl Listening<'_> {
             log.own_ready(0, 0.0);
         }
         (self.wake)();
+        #[cfg(test)]
+        let mut handed = 0;
         let asked = play.practice.take().map(|(feeder, ready)| {
             // What comes now is heard now, and not where the sound would begin.
-            let _ = feeder.push(&vec![0.0; (talk.now().max(0.0) * RATE) as usize]);
+            let quiet = (talk.now().max(0.0) * RATE) as usize;
+            let _ = feeder.push(&vec![0.0; quiet]);
+            #[cfg(test)]
+            (handed = quiet);
             (feeder, asking(ready, self.log, stop))
         });
         let mut steady = pace::Level::default();
@@ -904,7 +909,14 @@ impl Listening<'_> {
                 for s in said.try_iter() {
                     match s {
                         // That nobody takes it any more is no failure.
-                        Sound::Samples(s) => drop(feeder.push(&s)),
+                        Sound::Samples(s) => {
+                            #[cfg(test)]
+                            if let Some(p) = &mut self.log.lock().unwrap().practice {
+                                p.late = p.late.max(talk.now() - handed as f64 / RATE);
+                                handed += s.len();
+                            }
+                            drop(feeder.push(&s));
+                        }
                         Sound::Stopped(why) => bail!(why),
                     }
                 }
