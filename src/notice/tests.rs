@@ -1014,6 +1014,24 @@ fn a_release_stops_before_anything_is_published() {
     assert!(!flow.contains("continue-on-error") && flow.matches("\n    runs-on:").count() == 1, "one job, which stops");
 }
 
+/// The build without a service asks everybody for a key of their own.
+#[test]
+fn a_release_is_for_a_service() {
+    let flow = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(".github/workflows/release.yml")).unwrap();
+    let (before, steps) = flow.split_once("\njobs:\n").unwrap();
+    // For all steps, so that what is tested is what is built.
+    assert!(before.contains("\n  OPENWHY_API: ${{ vars.OPENWHY_API }}") && !steps.contains("OPENWHY_API:"));
+    let (earlier, step) = steps.split_once("      - name: It is known which service it is for\n        run: |\n").unwrap();
+    assert!(!earlier.contains("cargo "));
+    let step = step.split_once("\n      - ").unwrap().0;
+    assert!(!step.contains("if:"));
+    let goes_on = |api: &str| std::process::Command::new("/bin/bash").args(["-ec", step]).env("OPENWHY_API", api).output().unwrap().status.success();
+    assert!(goes_on("https://api.example.com"));
+    for none in ["", " ", "https://", "http://api.example.com"] {
+        assert!(!goes_on(none), "{none:?}");
+    }
+}
+
 /// By itself, as it builds the App once more, in a folder of its own:
 /// `cargo test --release a_released_app_has_no_made_up_texts -- --ignored`
 #[test]
