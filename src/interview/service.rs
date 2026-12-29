@@ -399,6 +399,16 @@ impl Note {
     }
 }
 
+/// A session that is being opened, with whatever a 409 makes of it.
+struct Opening<'a> {
+    /// The sign-in that it is for.
+    whose: u64,
+    began: Instant,
+    /// The service was told what they agreed to: see `notice`.
+    told: Cell<bool>,
+    stop: &'a dyn Fn() -> bool,
+}
+
 struct In {
     account: Account,
     file: PathBuf,
@@ -544,17 +554,16 @@ impl Backend {
         self.retire(kind);
         self.send_some_ends(stop);
         let (mut id, mut at, old) = self.claim(kind);
-        // What a session says that was asked for again after telling is the end of it.
-        let told = Cell::new(false);
-        let mut r = self.open(&id, kind, &told, stop);
-        if r == Err(Trouble::Conflict) && old && !told.get() {
+        let opening = Opening { whose: self.account().whose(), began: Instant::now(), told: Cell::new(false), stop };
+        let mut r = self.open(&id, kind, &opening);
+        if r == Err(Trouble::Conflict) && old {
             self.give_back(&id, true);
             (id, at, _) = self.claim(kind);
-            r = self.open(&id, kind, &told, stop);
+            r = self.open(&id, kind, &opening);
         }
-        if r == Err(Trouble::Conflict) && !told.get() && self.make_room(kind, &id) {
-            self.send_some_ends(stop);
-            r = self.open(&id, kind, &told, stop);
+        if r == Err(Trouble::Conflict) && self.make_room(kind, &id) {
+            self.send_some_ends(&|| self.over(&opening));
+            r = self.open(&id, kind, &opening);
         }
         if let Err(t) = r {
             // Only then is it certain that it isn't open. Else it is this one next time.
@@ -633,32 +642,30 @@ impl Backend {
     }
 
     /// Asks for it until it is there: three times, or only once if that didn't help
-    /// before. `told`: it had to be told what they agreed to, and there was no other try
-    /// but one.
-    fn open(&self, id: &str, kind: Kind, told: &Cell<bool>, stop: &dyn Fn() -> bool) -> Result<(), Trouble> {
+    /// before. The service is told what they agreed to if it wants that, once for all of an
+    /// opening.
+    fn open(&self, id: &str, kind: Kind, opening: &Opening) -> Result<(), Trouble> {
         let mut left = if self.it.tried.lock().unwrap().contains(id) { 0 } else { 2 };
-        let (began, whose) = (Instant::now(), self.account().whose());
-        let put = |stop: &dyn Fn() -> bool| self.account().ask_of(whose, "PUT", &format!("/v1/interviews/{id}"), Some(&json!({"kind": kind})), stop);
+        let over = || self.over(opening);
+        let put = || self.account().ask_of(opening.whose, "PUT", &format!("/v1/interviews/{id}"), Some(&json!({"kind": kind})), &over);
+        let why = |t: Trouble| match t {
+            _ if opening.told.get() && self.account().whose() != opening.whose => Trouble::SignedOut,
+            Trouble::Cancelled if !(opening.stop)() => Trouble::NoConnection,
+            t => t,
+        };
         loop {
-            let mut r = put(stop);
-            if r.as_ref().is_ok_and(Reply::wants_agreement) {
-                told.set(true);
+            let mut r = put();
+            if r.as_ref().is_ok_and(Reply::wants_agreement) && !opening.told.replace(true) {
                 left = 0;
-                let gone = || self.account().whose() != whose;
-                let over = || stop() || gone() || began.elapsed() >= LONGEST;
-                r = self.tell(whose, &over).and_then(|()| put(&over)).map_err(|t| match t {
-                    _ if gone() => Trouble::SignedOut,
-                    Trouble::Cancelled if !stop() => Trouble::NoConnection,
-                    t => t,
-                });
-                if r.as_ref().is_ok_and(Reply::wants_agreement) {
-                    r = Err(Trouble::TooOld);
-                }
+                r = self.tell(opening.whose, &over).and_then(|()| put());
             }
-            match r.and_then(Reply::done) {
+            if r.as_ref().is_ok_and(Reply::wants_agreement) {
+                r = Err(Trouble::TooOld);
+            }
+            match r.map_err(why).and_then(Reply::done) {
                 Err(Trouble::Unavailable | Trouble::NoConnection | Trouble::AiFailed) if left > 0 => {
                     left -= 1;
-                    nap(PAUSE, stop)?;
+                    nap(PAUSE, &over).map_err(why)?;
                 }
                 Err(t) => {
                     if matches!(t, Trouble::Unavailable | Trouble::NoConnection | Trouble::AiFailed) {
@@ -669,6 +676,12 @@ impl Backend {
                 Ok(_) => return Ok(()),
             }
         }
+    }
+
+    /// Whether to give it up. Once it was told, all of it has the time that a session may take, and
+    /// is for whoever it began with.
+    fn over(&self, o: &Opening) -> bool {
+        (o.stop)() || o.told.get() && (o.began.elapsed() >= LONGEST || self.account().whose() != o.whose)
     }
 
     /// Tells the service what they agreed to, by the way: nobody waits for it or hears of it.
