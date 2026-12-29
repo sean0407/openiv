@@ -859,3 +859,350 @@ fn an_open_menu_stays_in_the_window() {
     crate::i18n::CHINESE_HERE.set(before);
     none(faults.into_iter().collect());
 }
+
+/// What the low panel says, in English and in Chinese: the microphone, the language, and
+/// the two sides of the button beside them.
+const NO_EAR: [&str; 2] = ["Your microphone isn't heard", "聽不到你的麥克風"];
+const NO_LANGUAGE: [&str; 2] = ["The language didn't change", "語言沒有切換"];
+const WHY: [&str; 2] = ["Why?", "原因"];
+const HIDE: [&str; 2] = ["Hide", "收起"];
+
+/// An interview with the conversation below, and what is wrong with it.
+struct Talk {
+    ctx: egui::Context,
+    size: egui::Vec2,
+    zh: usize,
+    st: State,
+    seen: Vec<OnScreen>,
+}
+
+/// Why something isn't so, as the App has it.
+fn reasons() -> [&'static str; 2] {
+    [UNHEARD[0].2.unwrap(), UNHEARD[1].1.unwrap()]
+}
+
+/// The microphone isn't heard, and the language didn't change.
+const BOTH: [bool; 2] = [true, true];
+const PROBLEMS: [[bool; 2]; 3] = [[true, false], [false, true], BOTH];
+
+impl Talk {
+    fn new(size: egui::Vec2, zh: usize, problems: [bool; 2]) -> Talk {
+        let (ctx, mut st) = (window(false), person());
+        crate::i18n::CHINESE_HERE.set(zh == 1);
+        st.consent = Consent { told: true, transcript: true, suggestions: true, cloud: true, screen: true, keep: true };
+        with(&mut st, log!(Log::default(); phase: Phase::Listening, since: soon(), lines: lines(), cloud: true));
+        let mut talk = Talk { ctx, size, zh, st, seen: vec![] };
+        talk.change(|l| (l.mine.on, l.mine.partial) = (true, WORD.into()));
+        talk.wrong(problems);
+        talk
+    }
+
+    fn change(&mut self, by: impl FnOnce(&mut Log)) {
+        by(&mut self.st.live.as_ref().unwrap().log());
+        self.look(vec![vec![], vec![]]);
+    }
+
+    fn wrong(&mut self, [mic, lang]: [bool; 2]) {
+        let [no_mic, no_lang] = reasons();
+        self.change(|l| (l.mine.problem, l.lang_problem) = (mic.then(|| no_mic.into()), lang.then(|| no_lang.into())));
+    }
+
+    fn look(&mut self, events: Vec<Vec<egui::Event>>) {
+        self.seen = screen_in(&self.ctx, self.size, false, events, |ui| super::super::window(ui, &mut self.st));
+    }
+
+    /// Where the conversation begins: the line that can be dragged is there.
+    fn top(&self) -> f32 {
+        let wide = |w: &&egui::WidgetRect| w.sense.senses_drag() && w.rect.height() == 14.0 && w.rect.width() >= self.size.x - 1.0;
+        self.ctx.viewport(|v| v.prev_pass.widgets.layers().flat_map(|(_, all)| all.iter()).find(wide).map(|w| w.rect.top() + 5.0)).expect("the divider")
+    }
+
+    /// The height of the conversation, as if dragged there.
+    fn high(&mut self, height: f32) {
+        self.st.prefs.talk = Some(0.5);
+        self.look(vec![vec![], vec![]]);
+        let tall = (self.size.y - self.top()) * 2.0;
+        self.st.prefs.talk = Some(height / tall);
+        self.look(vec![vec![], vec![]]);
+        assert!((self.size.y - self.top() - height).abs() < 0.1, "{} high instead of {height}", self.size.y - self.top());
+    }
+
+    /// The rows of a text that are there as a whole, of how many.
+    fn rows(&self, s: &OnScreen) -> Vec<bool> {
+        let room = s.clip.intersect(egui::Rect::from_min_size(egui::Pos2::ZERO, self.size)).expand(0.5);
+        let at = s.rect.min - s.text.mesh_bounds.min;
+        s.text.rows.iter().map(|r| r.visuals.mesh_bounds.translate(r.pos.to_vec2() + at)).filter(|ink| ink.is_positive()).map(|ink| room.contains_rect(ink)).collect()
+    }
+
+    /// Where it says just this, whole.
+    fn says(&self, what: &str) -> Option<egui::Rect> {
+        self.seen.iter().find(|s| s.text.text() == what && !s.text.elided && self.rows(s).iter().all(|r| *r)).map(|s| s.rect)
+    }
+
+    /// Something of a text with this is in sight.
+    fn shows(&self, what: &str) -> bool {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, self.size);
+        self.seen.iter().any(|s| s.text.text().contains(what) && s.rect.intersect(s.clip).intersect(screen).is_positive())
+    }
+
+    /// The last line of the last words is there as a whole.
+    fn last_words(&self) -> bool {
+        self.seen.iter().any(|s| s.text.text().ends_with(WORD) && self.rows(s).last() == Some(&true))
+    }
+
+    /// Whether what says this can be clicked on, all of it; then it is.
+    fn click(&mut self, what: &str) -> bool {
+        let Some(at) = self.says(what).map(|r| r.center()) else { return false };
+        let hit = |w: &egui::WidgetRect| w.enabled && w.sense.senses_click() && w.interact_rect.contains(at) && w.interact_rect.expand(0.5).contains_rect(w.rect);
+        if !self.ctx.viewport(|v| v.prev_pass.widgets.layers().any(|(_, all)| all.iter().any(hit))) {
+            return false;
+        }
+        let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        self.look(vec![vec![egui::Event::PointerMoved(at)], vec![button(true)], vec![button(false)], vec![egui::Event::PointerGone], vec![]]);
+        true
+    }
+
+    /// Everything wrong with the panel while each part of it is scrolled to its ends;
+    /// all of `must` can be read.
+    fn read(&mut self, must: &[&str]) -> BTreeSet<String> {
+        let mut found = Found::default();
+        found.look(&self.ctx, self.size, &self.seen, &[]);
+        let mut y = self.top() + 14.0;
+        while y < self.size.y - 4.0 {
+            for by in [6.0, -6.0] {
+                let mut same = 0;
+                for _ in 0..200 {
+                    let before: Vec<_> = self.seen.iter().map(|s| s.rect).collect();
+                    self.look(wheel(60.0, y, by));
+                    found.look(&self.ctx, self.size, &self.seen, &[]);
+                    same = if self.seen.iter().map(|s| s.rect).eq(before) { same + 1 } else { 0 };
+                    if same == 2 {
+                        break;
+                    }
+                }
+            }
+            y += 12.0;
+        }
+        found.over(must)
+    }
+
+    fn name(&self) -> String {
+        let l = self.st.live.as_ref().unwrap().log();
+        let changes = if l.fetching { ", downloading" } else if l.want != l.lang { ", changing" } else { "" };
+        format!("{}x{} {}, microphone {}, language {}{changes}", self.size.x, self.size.y, ["en", "zh"][self.zh], l.mine.problem.is_none(), l.lang_problem.is_none())
+    }
+}
+
+/// Every window, language and set of problems; and the first of them while the language
+/// changes or is on its way. (A change takes away what was wrong with the one before.)
+fn talks(sizes: &[egui::Vec2], mut check: impl FnMut(&mut Talk) -> Vec<String>) {
+    let before = crate::i18n::CHINESE_HERE.get();
+    let mut faults = vec![];
+    for (size, zh) in sizes.iter().flat_map(|s| [(*s, 0), (*s, 1)]) {
+        for (problems, changes) in PROBLEMS.iter().map(|p| (*p, None)).chain([([true, false], Some(false)), ([true, false], Some(true))]) {
+            let mut talk = Talk::new(size, zh, problems);
+            if let Some(fetching) = changes {
+                talk.change(|l| (l.want, l.fetching) = (if l.lang == Lang::Chinese { Lang::English } else { Lang::Chinese }, fetching));
+            }
+            let name = talk.name();
+            faults.extend(check(&mut talk).into_iter().map(|f| format!("{name}: {f}")));
+        }
+    }
+    crate::i18n::CHINESE_HERE.set(before);
+    none(faults);
+}
+
+/// What is wrong now: the short lines for it, and why, the microphone first.
+fn wrong_now(talk: &Talk) -> Vec<(&'static str, String)> {
+    let l = talk.st.live.as_ref().unwrap().log();
+    let why = [&l.mine.problem, &l.lang_problem];
+    [NO_EAR, NO_LANGUAGE].iter().zip(why).filter_map(|(s, w)| Some((s[talk.zh], t(w.as_ref()?).to_string()))).collect()
+}
+
+/// While the language changes something says so, in whatever words.
+fn tells_the_change(talk: &Talk) -> Vec<String> {
+    let l = talk.st.live.as_ref().unwrap().log();
+    let of = if l.want == l.lang { return vec![] } else if l.fetching { ["ownloading", "下載"] } else { ["hanging", "切換"] }[talk.zh];
+    let there = talk.seen.iter().any(|s| s.text.text().contains(of) && s.text.text() != NO_LANGUAGE[talk.zh] && talk.says(s.text.text()).is_some());
+    if there { vec![] } else { vec![format!("nothing says \"{of}\" as a whole")] }
+}
+
+/// In a low panel each problem has a short line, whole, without scrolling or pointing at
+/// it: the microphone's first.
+#[test]
+fn a_low_panel_names_each_problem() {
+    talks(&LOW, |talk| {
+        let mut faults = tells_the_change(talk);
+        let mut last = egui::Pos2::ZERO;
+        for (line, _) in wrong_now(talk) {
+            match talk.says(line) {
+                None => faults.push(format!("\"{line}\" isn't there as a whole")),
+                Some(r) if r.top() < last.y - 3.0 || r.top() < last.y + 3.0 && r.left() < last.x => faults.push(format!("\"{line}\" comes first")),
+                Some(r) => last = r.min,
+            }
+        }
+        faults
+    });
+}
+
+/// "Why?" puts the reasons in the place of the words, "Hide" the words back; and so does
+/// the end of the problems.
+#[test]
+fn a_low_panel_says_why_in_the_place_of_the_words() {
+    talks(&LOW, |talk| {
+        let ([open, shut], mut faults) = ([WHY[talk.zh], HIDE[talk.zh]], vec![]);
+        let why: Vec<String> = wrong_now(talk).into_iter().map(|w| w.1).collect();
+        if !talk.click(open) {
+            return vec![format!("no \"{open}\" to click on")];
+        }
+        faults.extend(tells_the_change(talk));
+        if talk.shows(WORD) {
+            faults.push("the words are still there".into());
+        }
+        faults.extend(talk.read(&of(&why)));
+        if !talk.click(shut) {
+            faults.push(format!("no \"{shut}\" to click on"));
+            return faults;
+        }
+        if !talk.last_words() || talk.says(open).is_none() {
+            faults.push(format!("after \"{shut}\" it isn't as before"));
+        }
+        talk.click(open);
+        talk.wrong([false, false]);
+        if !talk.last_words() || talk.says(open).is_some() || talk.says(shut).is_some() {
+            faults.push("the problem is gone, and the words aren't back".into());
+        }
+        faults
+    });
+}
+
+/// Beside all of that a line of the last words stays, and the switch of the language.
+#[test]
+fn a_low_panel_keeps_the_last_words_and_the_switch() {
+    talks(&LOW, |talk| {
+        let mut faults = vec![];
+        if !talk.last_words() {
+            faults.push("no whole line of the last words".to_string());
+        }
+        faults.extend(talk.read(&[QUESTION, ANSWER, CORPORATION, WORD, ADDRESS]));
+        for (lang, name) in [(Lang::English, ["English", "英文"]), (Lang::Chinese, ["Chinese", "中文"])] {
+            let clicked = talk.click(name[talk.zh]);
+            if !clicked || talk.st.live.as_ref().unwrap().log().want != lang {
+                faults.push(format!("\"{}\" can't be chosen", name[talk.zh]));
+            }
+        }
+        faults
+    });
+}
+
+/// The answer stays where it is, whatever happens below it.
+#[test]
+fn problems_dont_move_the_answer() {
+    let before = crate::i18n::CHINESE_HERE.get();
+    let mut faults = vec![];
+    for (size, zh) in LOW.iter().flat_map(|s| [(*s, 0), (*s, 1)]) {
+        let mut talk = Talk::new(size, zh, [false, false]);
+        talk.change(|l| l.coach = answered());
+        let above = |talk: &Talk| -> Vec<(String, [i32; 4], [i32; 4])> {
+            let of = |r: egui::Rect| [r.left(), r.top(), r.right(), r.bottom()].map(|v| (v * 2.0).round() as i32);
+            talk.seen.iter().filter(|s| s.clip.bottom() <= talk.top() + 1.0).map(|s| (s.text.text().to_string(), of(s.rect), of(s.clip))).collect()
+        };
+        let (was, top) = (above(&talk), talk.top());
+        assert!(was.iter().any(|(text, ..)| text == "你怎麼處理庫存誤差？"), "{was:?}");
+        for problems in PROBLEMS {
+            talk.wrong(problems);
+            for open in [false, true] {
+                let name = format!("{}, {}", talk.name(), if open { "open" } else { "closed" });
+                if open && !talk.click(WHY[zh]) {
+                    faults.push(format!("{name}: no \"{}\" to click on", WHY[zh]));
+                } else if above(&talk) != was || talk.top() != top {
+                    faults.push(format!("{name}: the answer isn't where it was; it ended at {top}, now at {}", talk.top()));
+                }
+            }
+            talk.click(HIDE[zh]);
+        }
+    }
+    crate::i18n::CHINESE_HERE.set(before);
+    none(faults);
+}
+
+/// From 140 on there is room for the reasons themselves, above the words.
+#[test]
+fn a_taller_panel_gives_the_reasons_at_once() {
+    // None: as high as it is by itself.
+    reasons_or_lines(&[(LOW[0], Some(141.0)), (LOW[1], Some(141.0)), (ALL[2], None), (ALL[3], None)]);
+}
+
+/// Just below that there are the short lines.
+#[test]
+fn a_panel_of_139_is_still_a_low_one() {
+    reasons_or_lines(&LOW.map(|size| (size, Some(139.0))));
+}
+
+fn reasons_or_lines(panels: &[(egui::Vec2, Option<f32>)]) {
+    for &(size, height) in panels {
+        talks(&[size], |talk| {
+            if let Some(h) = height {
+                talk.high(h);
+            }
+            let (now, mut faults) = (wrong_now(talk), tells_the_change(talk));
+            let high = talk.size.y - talk.top();
+            if !talk.last_words() {
+                faults.push("no whole line of the last words".into());
+            }
+            if high < 140.0 {
+                for (line, why) in now {
+                    if talk.says(line).is_none() || talk.shows(&why) {
+                        faults.push(format!("instead of the short line \"{line}\" there is the reason, or neither"));
+                    }
+                }
+            } else {
+                // In one text or in two.
+                let all = talk.seen.iter().map(|s| s.text.text()).collect::<Vec<_>>().join("\n");
+                let at: Vec<Option<usize>> = now.iter().map(|(_, why)| all.find(why.as_str())).collect();
+                if at.contains(&None) || !at.is_sorted() {
+                    faults.push("a reason is missing, or the microphone's isn't the first".into());
+                }
+                if talk.says(WHY[talk.zh]).is_some() {
+                    faults.push("a button for what is there".into());
+                }
+                let must: Vec<&str> = now.iter().map(|(_, why)| why.as_str()).chain([QUESTION, ANSWER, CORPORATION, WORD, ADDRESS]).collect();
+                faults.extend(talk.read(&must));
+            }
+            faults.into_iter().map(|f| format!("{high:.0} high: {f}")).collect()
+        });
+    }
+}
+
+/// Two windows of one app whose titles differ at the end: which one is read can be seen
+/// without pointing at it, and the answer keeps its room.
+#[test]
+fn a_long_window_title_can_be_told_from_another() {
+    let before = crate::i18n::CHINESE_HERE.get();
+    let mut faults = vec![];
+    for (size, zh) in LOW.iter().flat_map(|s| [(*s, 0), (*s, 1)]) {
+        let label = |end: &str| format!("Meeting — {COMPANY} {end}");
+        let mut looks = vec![];
+        let mut room = vec![];
+        for title in ["Meeting — A".to_string(), label("一"), label("二")] {
+            let mut talk = Talk::new(size, zh, [false, false]);
+            talk.st.way = Some(Way::Window(7, title));
+            talk.change(|l| (l.look.on, l.coach) = (true, answered()));
+            // What is painted, not what the text would be.
+            let painted = |s: &OnScreen| s.text.rows.iter().map(|r| r.glyphs.iter().map(|g| g.chr).collect::<String>()).collect::<String>();
+            looks.push(talk.seen.iter().filter(|s| talk.rows(s).iter().all(|r| *r)).map(painted).collect::<Vec<_>>());
+            let q = talk.seen.iter().find(|s| s.text.text() == "你怎麼處理庫存誤差？").expect("the question");
+            room.push(q.clip.height());
+        }
+        let name = format!("{}x{} {}", size.x, size.y, ["en", "zh"][zh]);
+        if looks[1] == looks[2] {
+            faults.push(format!("{name}: they look the same"));
+        }
+        // Two lines more at most.
+        if room[1] < room[0] - 32.0 {
+            faults.push(format!("{name}: the answer has {:.0} instead of {:.0}", room[1], room[0]));
+        }
+    }
+    crate::i18n::CHINESE_HERE.set(before);
+    none(faults);
+}
