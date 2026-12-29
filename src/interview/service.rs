@@ -1181,6 +1181,46 @@ mod tests {
         assert_eq!(out.fetch("POST", "/v1/agreements", None, Some(&of(REAL)), Duration::from_secs(5), &|| false).unwrap().status, 401);
     }
 
+    /// Somebody leaves and the next one signs in, in the pause before another try and while it is
+    /// told what they agreed to. `stop` is asked all the while, so that is where it happens.
+    #[test]
+    fn a_session_is_only_opened_for_who_asked_for_it() {
+        use crate::notice::{for_tests::alone, texts::MADE_UP};
+        let a = alone();
+        for (what, in_between) in [("open", "a pause"), ("agree", "telling")] {
+            for signs_out in [true, false] {
+                let how = format!("{in_between}, signs out: {signs_out}");
+                let f = Fake::new();
+                a.agree();
+                let b = f.ready();
+                f.wants(&[MADE_UP]);
+                let told = Arc::new(AtomicBool::new(false));
+                f.plan(what, &[if what == "open" { Plan::Say(503, "unavailable", None) } else { Plan::Held(told.clone()) }]);
+                let next = std::cell::RefCell::new(None);
+                let r = b.seat_until(Kind::Interview, &|| {
+                    if next.borrow().is_none() && f.asked(what).len() == 1 {
+                        if signs_out {
+                            b.sign_out().unwrap();
+                        } else {
+                            // The service says that they are out.
+                            f.plan("me", &[Plan::Say(401, "signed_out", None)]);
+                            f.plan("refresh", &[Plan::Say(401, "signed_out", None)]);
+                            assert_eq!(b.me(), Err(Trouble::SignedOut));
+                        }
+                        assert!(f.kept().is_none());
+                        a.agree();
+                        b.account().sign_in(&|url| f.browse(url), Duration::from_secs(5), &go()).unwrap();
+                        *next.borrow_mut() = Some(f.kept());
+                        told.store(true, SeqCst);
+                    }
+                    false
+                });
+                assert_eq!(next.into_inner(), Some(f.kept()), "{how}: the next one is signed in, and stays so");
+                assert_eq!((r.map(|_| ()), f.asked("open").len(), f.asked("agree").len()), (Err(Trouble::SignedOut), 1, (what == "agree") as usize), "{how}");
+            }
+        }
+    }
+
     /// See `notice`: another question changes nothing about it.
     #[test]
     fn an_app_that_is_too_old_is_so_for_good() {

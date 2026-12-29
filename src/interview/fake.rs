@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -33,6 +33,8 @@ pub enum Plan {
     Never,
     /// The usual, this much later.
     Late(Duration),
+    /// The usual, once the test says so.
+    Held(Arc<AtomicBool>),
 }
 
 /// A request as it came.
@@ -453,6 +455,11 @@ impl Shared {
                 anyhow::bail!("never");
             }
             Plan::Late(d) => std::thread::sleep(d),
+            Plan::Held(ref go) => {
+                while !go.load(SeqCst) {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
             Plan::Pass | Plan::Lose => {}
         }
         let lose = matches!(plan, Plan::Lose);

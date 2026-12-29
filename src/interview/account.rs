@@ -1055,6 +1055,33 @@ mod tests {
         assert_eq!(a.me(), Err(Trouble::SignedOut));
     }
 
+    /// See `notice`: what began for one person never goes with the credentials of the next.
+    #[test]
+    fn what_was_begun_for_somebody_who_is_gone_isnt_sent_for_the_next() {
+        for signs_out in [true, false] {
+            let f = Fake::new();
+            let a = f.signed_in();
+            let whose = a.whose();
+            if signs_out {
+                a.sign_out().unwrap();
+            } else {
+                // The service says that they are out.
+                f.plan("me", &[Plan::Say(401, "signed_out", None)]);
+                f.plan("refresh", &[Plan::Say(401, "signed_out", None)]);
+                assert_eq!(a.me(), Err(Trouble::SignedOut));
+            }
+            assert!(!a.signed_in());
+            a.sign_in(&|url| f.browse(url), SOON, &go()).unwrap();
+            let (kept, n, body) = (f.kept(), f.all().len(), json!({}));
+            let went = |r: Result<Reply, Trouble>| (r.map(|r| r.status), f.all().len() - n);
+            assert_eq!(went(a.ask_of(whose, "PUT", "/v1/interviews/x", Some(&body), &|| false)), (Err(Trouble::SignedOut), 0), "signs out: {signs_out}");
+            assert_eq!(went(a.ask_once(whose, "POST", "/v1/agreements", &body)), (Err(Trouble::SignedOut), 0), "signs out: {signs_out}");
+            assert_eq!(f.kept(), kept);
+            // It is theirs that goes.
+            assert_eq!(went(a.ask_of(a.whose(), "PUT", "/v1/interviews/x", Some(&body), &|| false)), (Ok(400), 1));
+        }
+    }
+
     /// The keychain as two programs have it: with the file beside the settings.
     struct Shared(Arc<dyn Store>, PathBuf);
 

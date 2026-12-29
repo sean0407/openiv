@@ -164,6 +164,117 @@ fn the_second_try_is_the_last_whatever_it_says() {
     assert!(f.asked("open").iter().all(|p| p.id == s.id()));
 }
 
+// ---- A 409 after it
+
+const ASKS: Plan = Plan::Say(403, "agreement_required", None);
+const CONFLICT: Plan = Plan::Say(409, "conflict", None);
+
+/// They are signed in, at a service that asks for nothing yet.
+fn before_that(a: &Alone, f: &Fake) -> Backend {
+    a.agree();
+    f.ready()
+}
+
+/// A session that the file still has after the App crashed, and the App that opens after it.
+fn left_over(f: &Fake, b: &Backend, kind: Kind) -> (Backend, String) {
+    let s = seat(b, kind).unwrap();
+    let id = s.id().to_string();
+    std::mem::forget(s);
+    (f.backend(), id)
+}
+
+/// Which sessions were asked for from here on.
+fn opened(f: &Fake, from: usize) -> Vec<String> {
+    f.asked("open").into_iter().skip(from).map(|a| a.id).collect()
+}
+
+#[test]
+fn a_practice_that_is_left_over_makes_room_after_it_was_told() {
+    let a = alone();
+    let f = Fake::new();
+    let (b, practice) = left_over(&f, &before_that(&a, &f), Kind::Practice);
+    let on = seat(&b, Kind::Interview).unwrap();
+    f.wants(&[MADE_UP]);
+    let n = f.all().len();
+    let s = seat(&b, Kind::Interview).unwrap_or_else(|t| panic!("{t:?}, after {:?}", trail(&f)));
+    let went: Vec<_> = f.all()[n..].iter().map(|a| a.what).collect();
+    assert_eq!(went, ["open", "agree", "open", "end", "open"]);
+    assert_eq!(opened(&f, 2), [s.id(); 3], "the same id");
+    assert_eq!(f.asked("end")[0].id, practice);
+    assert!(!f.files().contains(&practice) && f.files().contains(on.id()), "what is on stays");
+}
+
+/// By the contract a session that the service knows is refused by its 409 first, and by the 403 only
+/// then. The App doesn't go by that.
+#[test]
+fn an_id_that_is_used_up_is_changed_after_it_was_told() {
+    let a = alone();
+    let f = Fake::new();
+    let (b, old) = left_over(&f, &before_that(&a, &f), Kind::Interview);
+    f.wants(&[MADE_UP]);
+    f.plan("open", &[ASKS, CONFLICT]);
+    let s = seat(&b, Kind::Interview).unwrap_or_else(|t| panic!("{t:?}, after {:?}", trail(&f)));
+    assert_eq!(trail(&f), ["open", "open", "agree", "open", "open"]);
+    assert_eq!(opened(&f, 1), [&old, &old, s.id()]);
+    assert!(s.id() != old && !f.files().contains(&old));
+}
+
+#[test]
+fn an_id_that_is_used_up_is_changed_before_it_is_told() {
+    let a = alone();
+    let f = Fake::new();
+    let (b, old) = left_over(&f, &before_that(&a, &f), Kind::Interview);
+    f.wants(&[MADE_UP]);
+    f.plan("open", &[CONFLICT]);
+    let s = seat(&b, Kind::Interview).unwrap();
+    assert_eq!(trail(&f), ["open", "open", "open", "agree", "open"]);
+    assert_eq!(opened(&f, 1), [&old, s.id(), s.id()]);
+}
+
+/// An id that never got there, and no room for it: one after the other, as the contract has it.
+#[test]
+fn both_kinds_of_409_are_dealt_with_after_it_was_told() {
+    let a = alone();
+    let f = Fake::new();
+    let (b, practice) = left_over(&f, &before_that(&a, &f), Kind::Practice);
+    let _on = seat(&b, Kind::Interview).unwrap();
+    f.plan("open", &[say(503, "unavailable"), say(503, "unavailable"), say(503, "unavailable")]);
+    assert_eq!(seat(&b, Kind::Interview).unwrap_err(), Trouble::Unavailable);
+    let (old, n) = (f.asked("open")[2].id.clone(), f.all().len());
+    f.wants(&[MADE_UP]);
+    let s = seat(&b, Kind::Interview).unwrap_or_else(|t| panic!("{t:?}, after {:?}", trail(&f)));
+    let went: Vec<_> = f.all()[n..].iter().map(|a| a.what).collect();
+    assert_eq!(went, ["open", "agree", "open", "open", "end", "open"]);
+    assert_eq!(opened(&f, 5), [&old, &old, s.id(), s.id()]);
+    assert_eq!(f.asked("end")[0].id, practice);
+}
+
+#[test]
+fn it_is_told_once_however_often_the_session_is_asked_for() {
+    let a = alone();
+    let cases: [(&str, Kind, &[Plan], usize); 4] = [
+        ("with a new id", Kind::Interview, &[ASKS, CONFLICT, ASKS], 3),
+        ("with room", Kind::Practice, &[ASKS, CONFLICT, ASKS], 3),
+        ("told after a 409", Kind::Interview, &[CONFLICT, ASKS, ASKS], 3),
+        ("told between two", Kind::Interview, &[CONFLICT, ASKS, CONFLICT, ASKS], 4),
+    ];
+    for (what, over, plans, opens) in cases {
+        let f = Fake::new();
+        let mut b = before_that(&a, &f);
+        // Room for the last one is made by ending a practice.
+        let kinds = if plans.len() == 4 { vec![Kind::Practice, over] } else { vec![over] };
+        for kind in &kinds {
+            b = left_over(&f, &b, *kind).0;
+        }
+        f.wants(&[MADE_UP]);
+        f.plan("open", plans);
+        assert_eq!(seat(&b, Kind::Interview).unwrap_err(), Trouble::TooOld, "{what}: {:?}", trail(&f));
+        a_moment();
+        assert_eq!((opened(&f, kinds.len()).len(), f.asked("agree").len()), (opens, 1), "{what}");
+        assert!(!f.files().contains(&f.asked("open").last().unwrap().id), "{what}: it is given up");
+    }
+}
+
 #[test]
 fn only_that_very_refusal_of_a_session_has_it_told() {
     let a = alone();
@@ -235,7 +346,21 @@ fn a_slow_service_gets_no_more_time_than_it_had() {
         f.plan("agree", &[c.1.clone()]);
         (f, b, c)
     }).collect();
+    // A 409 after it was told begins no other half a minute.
+    let f = Fake::new();
+    let (b, _) = left_over(&f, &before_that(&a, &f), Kind::Interview);
+    f.plan("open", &[ASKS, CONFLICT]);
+    f.always("open", Plan::Never);
+    f.wants(&[MADE_UP]);
+    f.plan("agree", &[SLOW]);
     std::thread::scope(|s| {
+        s.spawn(|| {
+            let t = Instant::now();
+            let r = seat(&b, Kind::Interview);
+            let took = t.elapsed().as_secs_f64();
+            assert_eq!((r.err(), f.asked("agree").len()), (Some(Trouble::NoConnection), 1), "a 409: {:?}", trail(&f));
+            assert!(f.asked("open").len() > 3 && took < 33.5, "a 409: {took} seconds, {:?}", trail(&f));
+        });
         for (f, b, (open, agree, is, most, went)) in &all {
             s.spawn(move || {
                 let t = Instant::now();

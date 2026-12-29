@@ -127,14 +127,18 @@
 //!   is neither shown nor said, and signs nobody out: a 401 for it is left at that.
 //! - When a session is refused: `PUT /v1/interviews/<id>` says `403 agreement_required` until the account
 //!   has told it the versions that are in force there. Then what is held goes, and after a 204 the same
-//!   PUT, with the same id, once more. Whatever that says is the end of it: there is no
-//!   third time, also not after a 5xx, until there is another question.
-//! - All of that is within what a session may take anyway, which is three tries that nobody answers, a
-//!   little over 31 seconds. What isn't there by then is `NoConnection`. Pressing stop ends it at once.
+//!   PUT, with the same id, once more. Whatever that says is the end of it, also a 5xx, until there is
+//!   another question. Only a 409 is what it is without agreements: a new id for one that is
+//!   used up, and room made by ending what nobody uses (`interview/service.rs`), or the interview
+//!   would lose its suggestions for having been told.
+//! - It is told once at most for each session that is opened, whatever comes in between: after that
+//!   `agreement_required` isn't told again.
+//! - All of that, the 409s too, is within what a session may take anyway, which is three tries that nobody
+//!   answers, a little over 31 seconds. What isn't there by then is `NoConnection`. Pressing stop ends it at once.
 //! - Without the 204 the PUT doesn't go again, and it is what the trouble is elsewhere: `SignedOut` for 401,
 //!   renewed once before that; `TooFast` for 429; `Unavailable` for the 5xx, and for 404, as a service
 //!   without the path is one that isn't ready; `NoConnection`. All of these keep the id for the next try.
-//! - A 400 for the versions, or another 403 after the 204, is `service::Trouble::TooOld`: the service wants
+//! - A 400 for the versions, or another `agreement_required` after the 204, is `service::Trouble::TooOld`: the service wants
 //!   texts that this build doesn't have. It is for good, for this interview, and the id is given up.
 //! - If nothing is held, as in a self-test that is `=agreed`, nothing goes and it is
 //!   `service::Trouble::Notice` with [`Stop::Unagreed`]. Any other 403 is `Other`, as ever.
