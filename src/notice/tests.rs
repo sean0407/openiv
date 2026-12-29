@@ -95,11 +95,12 @@ fn what_nothing_goes_for_is_said_in_both_languages() {
     let head = include_str!("../notice.rs").split("#![allow").next().unwrap();
     let block = head.split("//! ```text\n").nth(1).unwrap().split("//! ```").next().unwrap();
     let lines: Vec<&str> = block.lines().map(|l| l.trim_start_matches("//!").trim()).collect();
-    assert_eq!(lines.len(), 10);
+    assert_eq!(lines.len(), 12);
     for words in lines.chunks(2) {
         assert_eq!(crate::i18n::translate(true, words[0]), words[1]);
     }
-    assert_eq!((Trouble::Unmarked.text(), LEFT_BEHIND), (lines[6], lines[8]));
+    assert_eq!((Trouble::Unmarked.text(), LEFT_BEHIND, Trouble::TooOld.text(), Trouble::TooOld.elsewhere()), (lines[6], lines[8], lines[10], lines[10]));
+    assert!(Trouble::says(Trouble::TooOld.text()), "it says all there is to say");
     // While there is no button, it says when there will be one. The rest is as it was.
     assert_eq!(while_it_runs(Stop::Unagreed.text()), lines[4]);
     for other in [Stop::Unfinished.text(), Trouble::NoneLeft.text(), "HTTP 500", ""] {

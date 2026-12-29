@@ -46,6 +46,7 @@
 //!   next one has to fit into the 4 hours it has, too. An older one is ended first. If
 //!   the service says 409 to it, there is a new id, once. One that is in use, also by
 //!   another program, is nobody else's.
+//! - A 403 `agreement_required`: the service hasn't been told what they agreed to. See `notice`.
 //! - A 409 for a new id: too many are open. Those that the file has and nobody uses
 //!   are ended, and it goes once more.
 //! - If the service says 409 or 404 to a question of an interview, its session is
@@ -148,8 +149,8 @@
 //!   `NoConnection` for every error of the network, no answer in time and one that
 //!   breaks off; `Other` for the rest; and `Late`, `Cancelled`, `Refused`, `Keychain`
 //!   (`account`), `Running` and `NotYours` (below); then `Locked`, `Unsure` and `Deleted`.
-//!   `Unmarked` and `Notice` are in `notice`.
-//! - For good, in an interview (`Stopped`): the first four and `Conflict`. The rest is
+//!   `Unmarked`, `Notice` and `TooOld` are in `notice`.
+//! - For good, in an interview (`Stopped`): the first four, `Conflict` and `TooOld`. The rest is
 //!   `Failed`: the next question is asked.
 //!
 //! **Deleting the account** ([`Backend::delete_or_ask`]) takes the account's own address,
@@ -257,6 +258,9 @@ pub enum Trouble {
     Deleted,
     /// What they agreed to can't be marked as used, so nobody is signed in: see `notice`.
     Unmarked,
+    /// The service wants texts that this build doesn't have: see `notice`.
+    #[allow(dead_code, reason = "not built yet")]
+    TooOld,
     /// It never went, as they haven't agreed: see `notice`.
     Notice(Stop),
 }
@@ -290,6 +294,7 @@ impl Trouble {
             Trouble::Unsure => "The account may already be deleted. Try again in a moment, or sign in again to see.",
             Trouble::Deleted => "The account is deleted.",
             Trouble::Unmarked => "What you agreed to can't be updated on this Mac, so you aren't signed in. Check that the disk isn't full, and try again.",
+            Trouble::TooOld => "This version of the App is too old: the privacy notice and the terms have changed. Update the App and try again.",
             Trouble::Notice(why) => why.text(),
         }
     }
@@ -636,6 +641,11 @@ impl Backend {
             }
         }
     }
+
+    /// Tells the service what they agreed to, by the way: nobody waits for it or hears of it.
+    /// See `notice`.
+    #[allow(dead_code, reason = "not built yet")]
+    pub fn tell_agreed(&self) {}
 
     /// An interview or a practice is on.
     pub fn running(&self) -> bool {
@@ -1011,7 +1021,7 @@ mod tests {
     use super::super::cards::Card;
     use super::super::claude::{Client, Out};
     use super::super::coach::Ai;
-    use super::super::fake::{Asked, Fake, Plan, breaks_off, events, is_uuid};
+    use super::super::fake::{Asked, Fake, Plan, breaks_off, events, is_uuid, versions};
     use super::super::import::State;
     use super::super::{Consent, Interview, Lang, Line, Log, Phase, Plan as Goes, once, practice, review, vet};
     use super::*;
@@ -1076,6 +1086,89 @@ mod tests {
         for (trouble, words) in ALL.iter().zip(lines.chunks(2)) {
             assert_eq!((trouble.text(), crate::i18n::translate(true, trouble.text())), (words[0], words[1]), "{trouble:?}");
         }
+    }
+
+    /// The stand-in for the service, as its contract has it: not the App.
+    #[test]
+    fn the_stand_in_takes_two_versions_and_nothing_else() {
+        use crate::notice::texts::{MADE_UP, REAL};
+        let f = Fake::new();
+        let b = f.ready();
+        let status = |method: &str, path: &str, body: &Value| b.account().ask(method, path, Some(body), &|| false).unwrap().status;
+        let tell = |body: &Value| status("POST", "/v1/agreements", body);
+        let put = |id: &str| status("PUT", &format!("/v1/interviews/{id}"), &json!({"kind": "interview"}));
+        let of = |t| {
+            let [privacy, terms] = versions(&t);
+            json!({"privacy": privacy, "terms": terms})
+        };
+        // One that is older than all this.
+        let first = uuid();
+        assert_eq!((tell(&of(MADE_UP)), put(&first)), (404, 200));
+        f.wants(&[MADE_UP, REAL]);
+        let next = uuid();
+        assert_eq!((put(&first), put(&next)), (200, 403), "one that is open goes on");
+        let [p, t] = versions(&MADE_UP);
+        for bad in [json!({}), json!({"privacy": p}), json!({"privacy": p, "terms": t, "at": 1}), json!({"privacy": p, "terms": 1}), json!({"privacy": p, "terms": &t[1..]}), json!({"privacy": t, "terms": p}), json!([p, t])] {
+            assert_eq!(tell(&bad), 400, "{bad}");
+        }
+        assert!(f.told().is_empty());
+        // Known, and not in force: it is kept, and opens nothing.
+        assert_eq!((tell(&of(MADE_UP)), tell(&of(MADE_UP)), put(&next)), (204, 204, 403));
+        assert_eq!((f.told(), tell(&of(REAL)), put(&next)), (vec![versions(&MADE_UP)], 204, 200));
+        // Another account begins with nothing.
+        b.delete(&b.me().unwrap(), "me@example.com").unwrap();
+        assert!(f.told().is_empty());
+        let out = Client::new(&f.url, String::new(), Duration::from_secs(5)).unwrap();
+        assert_eq!(out.fetch("POST", "/v1/agreements", None, Some(&of(REAL)), Duration::from_secs(5), &|| false).unwrap().status, 401);
+    }
+
+    /// See `notice`: another question changes nothing about it.
+    #[test]
+    fn an_app_that_is_too_old_is_so_for_good() {
+        let why = Trouble::TooOld.text();
+        assert!(matches!(Trouble::TooOld.in_a_call(), claude::Trouble::Never(w) if w == why));
+        assert!(matches!(outside(Trouble::TooOld.in_a_call()), claude::Trouble::Never(w) if w == why));
+    }
+
+    /// The service has other texts in force: everything on this Mac goes on, and nobody asks on and on.
+    #[test]
+    fn an_interview_with_an_app_that_is_too_old_only_lacks_the_suggestions() {
+        use crate::notice::{for_tests::alone, texts::{MADE_UP, REAL}};
+        let a = alone();
+        let f = Fake::new();
+        a.agree();
+        let b = f.ready();
+        // Which ones these are makes no difference.
+        f.wants(&[MADE_UP, REAL]);
+        let iv = listen(&f, setup(&f, &b, Kind::Interview), true, &[(1.0, Q1), (3.0, Q2)]);
+        let l = see(&iv, "both questions", 10, |l| l.lines.len() == 2 && l.shown.is_some());
+        goes_on(&l, 2);
+        let l = see(&iv, "why", 5, |l| l.coach.ai == Ai::Stopped(Trouble::TooOld.text().into()));
+        assert_eq!(l.coach.offer, coach::Offer::No, "another try wouldn't help");
+        std::thread::sleep(Duration::from_secs(1));
+        assert_eq!((f.asked("open").len(), f.asked("agree").len(), messages(&f), f.left()), (2, 1, 0, 5));
+        goes_on(&iv.log().clone(), 2);
+        end(iv);
+        assert!(!f.files().contains(&f.asked("open")[0].id), "it was never open");
+    }
+
+    #[test]
+    fn an_interview_that_is_refused_at_first_has_its_answer_and_costs_one() {
+        use crate::notice::{for_tests::alone, texts::{MADE_UP, REAL}};
+        let a = alone();
+        let f = Fake::new();
+        a.agree();
+        let b = f.ready();
+        f.wants(&[MADE_UP]);
+        let iv = listen(&f, setup(&f, &b, Kind::Interview), true, &[(1.0, Q1), (4.0, Q2)]);
+        see(&iv, "the answer", 10, |l| answered(l) && l.coach.ai == Ai::Ready);
+        assert_eq!((ids(&f.asked("open")).len(), f.asked("open").len(), f.asked("agree").len(), f.left()), (1, 2, 1, 4));
+        // What is open goes on, whatever is in force by now.
+        f.wants(&[MADE_UP, REAL]);
+        see(&iv, "the second answer", 10, |l| messages(&f) == 2 && answered(l) && l.coach.ai == Ai::Ready);
+        assert_eq!((f.asked("open").len(), f.asked("agree").len(), f.left()), (2, 1, 4));
+        end(iv);
+        until("its end", 5, || f.asked("end").len() == 1);
     }
 
     /// See `notice`: it won't be any better in a moment.
