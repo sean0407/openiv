@@ -105,6 +105,7 @@ class Decides(unittest.TestCase):
     def test_only_listed_files(self):
         self.change(LISTED, *ALSO_LISTED)
         self.skips()
+        self.assertRegex(self.said, rf"main.*{self.git('rev-parse', 'HEAD~1')}\.\.{self.git('rev-parse', 'HEAD')}")
 
     def test_a_mac_file(self):
         self.change(LISTED, MAC)
@@ -290,6 +291,18 @@ class Decides(unittest.TestCase):
         self.runs(GITHUB_BASE_REF="", **fork)
 
 
+def code(text):
+    """Without comments of `//`; one that may be inside a text stays."""
+    out = []
+    for line in text.splitlines():
+        for m in re.finditer(r"(?:^|(?<=\s))//", line):
+            if re.sub(r"\\.|'\"'", "", line[:m.start()]).count('"') % 2 == 0:
+                line = line[:m.start()]
+                break
+        out.append(line)
+    return "\n".join(out)
+
+
 class Listed(unittest.TestCase):
     """What the list may have."""
 
@@ -309,15 +322,20 @@ class Listed(unittest.TestCase):
         Not what a program puts together from parts, see test_who_goes_through_folders."""
         packages = {str(Path(f).parent) for f in files if Path(f).name == "Cargo.toml"}
         folders = {str(p) for f in listed for p in Path(f).parents if str(p) != "."}
-        names = {Path(f).name for f in listed}
+        names = {}
+        for f in listed:
+            names.setdefault(Path(f).name, set()).add(Path(f).parent.name)
         found = []
         for f in files:
             if f in listed or not f.startswith(MAC_FILES) or f.startswith(NOT_MAC) or Path(f).suffix not in (".rs", ".swift", ".toml", ".json", ".sh", ".py", ".plist", ".yml", ".html", ".js"):
                 continue
-            code = "\n".join(l for l in text(f).splitlines() if not re.match(r"\s*(//|#(?!\[)|<!--)", l))
+            now = "\n".join(l for l in text(f).splitlines() if not re.match(r"\s*(//|#(?!\[)|<!--)", l))
+            if f.endswith((".rs", ".swift", ".js")):
+                now = code(now)
             near = [str(Path(f).parent)] + [p for p in packages if p == "." or f.startswith(p + "/")]
-            quoted = set(re.findall(r'"([^"\n]+)"', code))
-            for word in quoted | set(re.findall(r"[^\s\"'`=:,;(){}<>|&]+", code)):
+            quoted = set(re.findall(r'"([^"\n]+)"', now))
+            parts = {p for q in quoted for p in q.split("/")} | ({".."} if re.search(r"\.(parent|ancestors|pop)\(\)", now) else set())
+            for word in quoted | set(re.findall(r"[^\s\"'`=:,;(){}<>|&]+", now)):
                 word = word.removeprefix("$PWD/")
                 if word.startswith("/") or word == "." or len(word) > 300:
                     continue
@@ -325,42 +343,51 @@ class Listed(unittest.TestCase):
                     to = os.path.normpath(os.path.join(at, word))
                     if to in listed or to in folders and word in quoted:
                         found.append(f"{f}: {word}")
-                if word in quoted and word in names:
+                # A name alone counts where the code also has its folder's name, or goes up.
+                if word in quoted and word in names and (names[word] | {".."}) & parts:
                     found.append(f"{f}: {word}")
         return sorted(set(found))
 
     def test_nothing_on_the_mac_reads_them(self):
         text = lambda f: (ROOT / f).read_text(errors="replace")
         found = [x for x in self.reads(self.files, self.listed, text) if x not in FINE]
-        self.assertEqual(found, [], "take the file off the list in needs-mac.sh, or see why it is fine and add it to FINE")
+        self.assertEqual(found, [], "each is FILE: NAME. If FILE reads the listed file of that NAME, take that off UNRELATED in needs-mac.sh; if it is something else, add the line to FINE")
 
     def test_the_search_finds_them(self):
         at = CODE_AT.rsplit("/", 1)[0]
         up = os.path.relpath(REAL_LISTED, at)
         package = os.path.relpath(REAL_LISTED, PACKAGE)
         folder, name = package.rsplit("/", 1) if "/" in package else (".", package)
-        for code in (f'include_str!("{up}")', f'Path::new(env!("CARGO_MANIFEST_DIR")).join("{package}")', f'read(root.join("x").join("{name}"))', f'fs::read_dir(root.join("{folder}/"))' if folder != "." else f'include_bytes!("{up}")'):
-            with self.subTest(code):
+        for says in (f'include_str!("{up}")', f'Path::new(env!("CARGO_MANIFEST_DIR")).join("{package}")', f'read(root.join("{Path(REAL_LISTED).parent.name}").join("{name}"))', f'read(here.parent().join("{name}"))', f'fs::read_dir(root.join("{folder}/"))' if folder != "." else f'include_bytes!("{up}")'):
+            with self.subTest(says):
                 files = [CODE_AT, REAL_LISTED, f"{PACKAGE}/Cargo.toml".removeprefix("./")]
-                self.assertTrue(self.reads(files, {REAL_LISTED}, lambda f: code if f == CODE_AT else ""))
-                self.assertFalse(self.reads(files, {REAL_LISTED}, lambda f: f"// {code}" if f == CODE_AT else ""))
+                self.assertTrue(self.reads(files, {REAL_LISTED}, lambda f: says if f == CODE_AT else ""))
+                for quiet in (f"// {says}", f"    let a = 1; // {says}"):
+                    self.assertFalse(self.reads(files, {REAL_LISTED}, lambda f: quiet if f == CODE_AT else ""))
+        self.assertFalse(self.reads(files, {REAL_LISTED}, lambda f: f'dir.join("{name}")' if f == CODE_AT else ""))
+
+    def test_what_a_comment_is(self):
+        for text, left in (("a() // b", "a() "), ("// b", ""), ('x("https://a") // b', 'x("https://a") '), ('x(" // b")', 'x(" // b")'), ('x("\\" // b")', 'x("\\" // b")'), ("x('\"') // b", "x('\"') ")):
+            self.assertEqual(code(text), left)
 
     def test_who_goes_through_folders(self):
         """Those that use the project's folder without a fixed name behind it could read anything."""
         found = {}
         for f in self.files:
             if f.startswith(MAC_FILES) and f.endswith(".rs"):
-                n = len(re.findall(r'env!\("CARGO_MANIFEST_DIR"\)\)?(?!\)?\s*\.join\(")', (ROOT / f).read_text()))
+                n = len(re.findall(r'env!\("CARGO_MANIFEST_DIR"\)\)?(?!\)?\s*\.join\(")', code((ROOT / f).read_text())))
                 if n:
                     found[f] = n
-        self.assertEqual(found, FOLDER, "it may read a listed file: look, then change FOLDER")
+        self.assertEqual(found, FOLDER, "a file uses CARGO_MANIFEST_DIR more or less often than before. Look there: if it may read a file listed in needs-mac.sh, take that off UNRELATED; then put the new count into FOLDER")
 
     def test_what_the_tests_look_for_in_every_file(self):
         """repo() in src/moving/tests.rs reads them all. Another use of it, or another word, needs a look at WORDS."""
         tests = (ROOT / "src/moving/tests.rs").read_text()
-        self.assertEqual(sum((ROOT / f).read_text().count("repo()") for f in self.files if f.endswith(".rs")), 6)
-        self.assertIn('low.contains("%s") || low.contains("%s")\n' % tuple(WORDS[:2]), tests)
-        self.assertIn('text.split("%s").skip(1)' % WORDS[2], tests)
+        uses = sum(len(re.findall(r"\brepo\(\)", code((ROOT / f).read_text()))) for f in self.files if f.endswith(".rs"))
+        why = "look at what the tests with repo() look for in documents: WORDS in needs-mac.sh and here has to have it; then change this check"
+        self.assertEqual(uses, 6, why)
+        self.assertIn('low.contains("%s") || low.contains("%s")\n' % tuple(WORDS[:2]), tests, why)
+        self.assertIn('text.split("%s").skip(1)' % WORDS[2], tests, why)
 
 
 class Workflow(unittest.TestCase):
@@ -368,12 +395,22 @@ class Workflow(unittest.TestCase):
 
     def setUp(self):
         self.text = (ROOT / ".github/workflows/test.yml").read_text()
-        parts = re.split(r"(?m)^  ([\w-]+):\n", self.text.split("\njobs:\n")[1])
+        parts = re.split(r"(?m)^  ([\w-]+):.*\n", self.text.split("\njobs:\n")[1])
         self.jobs = dict(zip(parts[1::2], parts[2::2]))
+
+    def test_when_each_job_runs(self):
+        """`all` without always() is skipped when a job before it fails, and GitHub takes skipped for passed."""
+        event = "github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository"
+        for j, t in self.jobs.items():
+            want = "needs.decide.outputs.mac == 'true'" if j in MAC_JOBS else f"always() && ({event})" if j == "all" else event
+            self.assertEqual(re.findall(r"(?m)^    if: (.*)$", t), [want], f"the job `{j}` in test.yml needs exactly this `if`; change both only if the rule itself changes")
+        self.assertEqual(self.jobs["all"].count("if:"), 1, "no step of `all` may be left out: take the `if` off the step")
+        for line in ("      mac: ${{ steps.mac.outputs.mac }}\n", "      - id: mac\n", "        run: .github/needs-mac.sh\n"):
+            self.assertIn(line, self.jobs["decide"], "the answer of needs-mac.sh has to get out of `decide`")
 
     def test_who_waits_for_the_answer(self):
         macs = {j for j, t in self.jobs.items() if "runs-on: macos" in t}
-        self.assertEqual(macs, MAC_JOBS)
+        self.assertEqual(macs, MAC_JOBS, "a job on a Mac came or went: change MAC_JOBS, and `needs` and the `case` of `all`")
         for j, t in self.jobs.items():
             if j in macs:
                 self.assertIn("    needs: decide\n    if: needs.decide.outputs.mac == 'true'\n", t)
@@ -384,7 +421,7 @@ class Workflow(unittest.TestCase):
     def test_all_passes_only_if_all_did(self):
         job = self.jobs["all"]
         others = [j for j in self.jobs if j != "all"]
-        self.assertEqual(re.search(r"needs: \[(.*)\]", job)[1].split(", "), others)
+        self.assertEqual(re.search(r"needs: \[(.*)\]", job)[1].split(", "), others, "`all` has to wait for every other job, in their order: change its `needs`")
         env = dict(re.findall(r"(?m)^          (\w+): \$\{\{ needs\.([\w.-]+) \}\}$", job))
         run = re.sub("(?m)^          ", "", job.split("run: |\n")[1])
         rest = [j for j in others if j != "decide"]
@@ -397,7 +434,7 @@ class Workflow(unittest.TestCase):
                 if r.returncode == 0:
                     passed.append(now)
         good = {f"{j}.result": "success" for j in others}
-        self.assertEqual(passed, [good | {"decide.outputs.mac": "true"}, good | {"decide.outputs.mac": "false"} | {f"{j}.result": "skipped" for j in rest if j in MAC_JOBS}])
+        self.assertEqual(passed, [good | {"decide.outputs.mac": "true"}, good | {"decide.outputs.mac": "false"} | {f"{j}.result": "skipped" for j in rest if j in MAC_JOBS}], "look at `env` and `case` of `all`: these are the only two ways to pass")
 
     def test_main_ends_no_run(self):
         self.assertIn("\n  group: test-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}\n  cancel-in-progress: true\n", self.text)
