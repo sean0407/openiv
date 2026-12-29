@@ -1234,6 +1234,107 @@ mod tests {
         }
     }
 
+    /// The service says that whoever is signed in is out, and somebody else signs in.
+    fn next_one(f: &Fake, b: &Backend) {
+        f.plan("me", &[Plan::Say(401, "signed_out", None)]);
+        f.plan("refresh", &[Plan::Say(401, "signed_out", None)]);
+        assert_eq!(b.me(), Err(Trouble::SignedOut));
+        assert!(f.kept().is_none());
+        b.account().sign_in(&|url| f.browse(url), Duration::from_secs(5), &go()).unwrap();
+    }
+
+    /// The first PUT is on its way while they change, and has its 409 only then.
+    #[test]
+    fn a_new_id_for_one_that_is_used_up_isnt_opened_for_the_next_one() {
+        let f = Fake::new();
+        let b = f.ready();
+        let s = open(&b, Kind::Interview);
+        let old = s.id().to_string();
+        std::mem::forget(s);
+        b.account().ask("POST", &end_of(&old), None, &|| false).and_then(Reply::done).unwrap();
+        let (b, n) = (f.backend(), f.asked("open").len());
+        let (go_on, kept) = (Arc::new(AtomicBool::new(false)), std::cell::RefCell::new(None));
+        f.plan("open", &[Plan::Held(go_on.clone())]);
+        let r = b.seat_until(Kind::Interview, &|| {
+            if kept.borrow().is_none() && f.asked("open").len() > n {
+                next_one(&f, &b);
+                *kept.borrow_mut() = Some(f.kept());
+                go_on.store(true, SeqCst);
+            }
+            false
+        });
+        let went: Vec<_> = f.asked("open")[n..].iter().map(|a| a.id.clone()).collect();
+        assert_eq!((r.map(|_| ()), went), (Err(Trouble::SignedOut), vec![old.clone()]));
+        assert!(!f.files().contains(&old), "its 409 did come");
+        assert_eq!(kept.into_inner(), Some(f.kept()), "the next one is signed in, and stays so");
+    }
+
+    /// Two practices that are left over, and somebody who is signed in. Returns their ids.
+    fn no_room(f: &Fake) -> (Backend, [String; 2]) {
+        let b = f.ready();
+        let ids = [(); 2].map(|_| {
+            let s = open(&b, Kind::Practice);
+            let id = s.id().to_string();
+            std::mem::forget(s);
+            id
+        });
+        (f.backend(), ids)
+    }
+
+    /// `stop` is asked before anything else is looked at. So the time that it is asked in is the
+    /// last: whoever asks once more goes on, and gets the answer that is held.
+    #[test]
+    fn no_room_is_made_for_somebody_who_is_gone() {
+        use crate::notice::{for_tests::alone, texts::MADE_UP};
+        let a = alone();
+        let f = Fake::new();
+        a.agree();
+        let (b, ids) = no_room(&f);
+        f.wants(&[MADE_UP]);
+        let (n, go_on, kept) = (f.asked("open").len(), Arc::new(AtomicBool::new(false)), std::cell::RefCell::new(None));
+        f.plan("end", &[Plan::Held(go_on.clone())]);
+        let r = b.seat_until(Kind::Interview, &|| {
+            if kept.borrow().is_some() {
+                go_on.store(true, SeqCst);
+            } else if !f.asked("end").is_empty() {
+                a.agree();
+                next_one(&f, &b);
+                *kept.borrow_mut() = Some(f.kept());
+            }
+            false
+        });
+        go_on.store(true, SeqCst);
+        assert_eq!((r.map(|_| ()), f.asked("open").len() - n, f.asked("agree").len(), f.asked("end").len()), (Err(Trouble::SignedOut), 2, 1, 1));
+        assert!(ids.iter().all(|id| f.files().contains(id)), "the one that was held was given up");
+        assert_eq!(kept.into_inner(), Some(f.kept()), "the next one is signed in, and stays so");
+    }
+
+    /// The same with its time. Two tries that nobody answers and a slow answer to what it is told leave
+    /// two seconds for making room, which has three by itself.
+    #[test]
+    fn making_room_after_it_was_told_has_no_time_of_its_own() {
+        use crate::notice::{for_tests::alone, texts::MADE_UP};
+        let a = alone();
+        let f = Fake::new();
+        a.agree();
+        let (b, ids) = no_room(&f);
+        f.wants(&[MADE_UP]);
+        let (n, told, ended) = (f.asked("open").len(), Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        f.plan("open", &[Plan::Never, Plan::Never]);
+        f.plan("agree", &[Plan::Held(told.clone())]);
+        f.plan("end", &[Plan::Held(ended.clone())]);
+        let r = b.seat_until(Kind::Interview, &|| {
+            // It began before that.
+            let since = f.asked("open").get(n).map_or(Duration::ZERO, |a| a.at.elapsed());
+            told.fetch_or(since >= LONGEST - Duration::from_millis(2200), SeqCst);
+            ended.fetch_or(since >= LONGEST, SeqCst);
+            false
+        });
+        ended.store(true, SeqCst);
+        assert_eq!((r.map(|_| ()), f.asked("open").len() - n, f.asked("agree").len(), f.asked("end").len()), (Err(Trouble::NoConnection), 4, 1, 1));
+        assert!(ids.iter().all(|id| f.files().contains(id)), "the one that was held was given up");
+    }
+
     /// See `notice`: another question changes nothing about it.
     #[test]
     fn an_app_that_is_too_old_is_so_for_good() {
