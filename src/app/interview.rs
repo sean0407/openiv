@@ -3477,7 +3477,9 @@ fn running(ui: &mut Ui, st: &mut State, log: &Log) {
                 log.mine.problem.as_ref().map(|e| ("Your microphone isn't heard", tf("Your microphone isn't heard: {}", &[&t(e)]))),
                 log.lang_problem.as_ref().map(|e| ("The language didn't change", tf("The language stays as it was: {}", &[&t(e)]))),
             ].into_iter().flatten().collect();
-            st.why &= !why.is_empty();
+            // A low panel only names them, in place of its title.
+            let named = height < 140.0 && !why.is_empty();
+            st.why &= named;
             // It scrolls if it is longer than its room, and shows that it does.
             let say_why = |ui: &mut Ui, room: f32| {
                 ui.spacing_mut().scroll.dormant_handle_opacity = 0.6;
@@ -3489,8 +3491,6 @@ fn running(ui: &mut Ui, st: &mut State, log: &Log) {
                     }
                 });
             };
-            // A low panel only names them, in place of its title.
-            let named = height < 140.0 && !why.is_empty();
             ui.allocate_ui_with_layout(vec2(ui.available_width(), 28.0), Layout::right_to_left(Align::Center), |ui| {
                 if log.phase == Phase::Listening {
                     ui.allocate_ui_with_layout(vec2(132.0, 28.0), Layout::left_to_right(Align::Center), |ui| {
