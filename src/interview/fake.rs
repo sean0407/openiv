@@ -1,6 +1,7 @@
 //! For tests: the service on this Mac, as its contract has it ("HTTP", "登入規則",
 //! "扣場規則"), without Google, Claude or a database. All in it is made up. It
-//! writes down what it is asked, and can be told to go wrong.
+//! writes down what it is asked, and can be told to go wrong. It only asks for agreements once it
+//! is told which ([`Fake::wants`]).
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
@@ -15,6 +16,7 @@ use serde_json::{Value, json};
 
 use super::account::{Account, Now, Store};
 use super::service::{Backend, Service};
+use crate::notice::Texts;
 
 /// What happens to a request instead of the usual.
 #[derive(Clone, Debug)]
@@ -36,7 +38,7 @@ pub enum Plan {
 /// A request as it came.
 #[derive(Clone, Debug)]
 pub struct Asked {
-    /// "start", "token", "refresh", "logout", "me", "delete", "open",
+    /// "start", "token", "refresh", "logout", "me", "delete", "agree", "open",
     /// "messages", "end", "direct" (Claude's own) or "other".
     pub what: &'static str,
     pub id: String,
@@ -69,6 +71,10 @@ struct World {
     sittings: HashMap<String, Sitting>,
     opened: HashMap<String, usize>,
     left: i64,
+    /// The versions that it knows, the ones in force last. None: it is a service that has no
+    /// `/v1/agreements`, and asks for nothing.
+    versions: Option<Vec<[String; 2]>>,
+    told: Vec<[String; 2]>,
     says: VecDeque<Vec<(u64, Vec<u8>)>>,
     hung_up: Vec<Instant>,
     pages: Vec<String>,
@@ -167,6 +173,10 @@ pub fn breaks_off(text: &str) -> String {
     all[..n].to_string() + "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"ai_failed\"}}\n\n"
 }
 
+pub fn versions(t: &Texts) -> [String; 2] {
+    [t.privacy.version(), t.terms.version()]
+}
+
 type Fail = (u16, &'static str);
 const BAD: Fail = (400, "bad_request");
 const OUT: Fail = (401, "signed_out");
@@ -263,6 +273,17 @@ impl Fake {
     /// This from now on, and nothing that was to come.
     pub fn only_says(&self, pieces: Vec<(u64, Vec<u8>)>) {
         self.shared.world.lock().unwrap().says = [pieces].into();
+    }
+
+    /// From now on it knows these texts, and the last ones are in force.
+    pub fn wants(&self, texts: &[Texts]) {
+        self.shared.world.lock().unwrap().versions = Some(texts.iter().map(versions).collect());
+    }
+
+    /// The versions that the account has agreed to, as far as it knows: the privacy notice's, and
+    /// the terms'.
+    pub fn told(&self) -> Vec<[String; 2]> {
+        self.shared.world.lock().unwrap().told.clone()
     }
 
     pub fn left(&self) -> i64 {
@@ -403,6 +424,7 @@ impl Shared {
             ("POST", ["v1", "auth", "logout"]) => ("logout", ""),
             ("GET", ["v1", "me"]) => ("me", ""),
             ("DELETE", ["v1", "me"]) => ("delete", ""),
+            ("POST", ["v1", "agreements"]) => ("agree", ""),
             ("PUT", ["v1", "interviews", id]) => ("open", *id),
             ("POST", ["v1", "interviews", id, "messages"]) => ("messages", *id),
             ("POST", ["v1", "interviews", id, "end"]) => ("end", *id),
@@ -527,6 +549,21 @@ impl Shared {
                 }
                 w.access.clear();
                 w.refresh.clear();
+                if what == "delete" {
+                    w.told.clear();
+                }
+                Ok((204, Value::Null))
+            }
+            "agree" => {
+                let known = w.versions.as_ref().ok_or((404, "not_found"))?;
+                let word = |k: &str| body[k].as_str().filter(|v| v.len() == 43 && v.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))).map(String::from).ok_or(BAD);
+                let both = [word("privacy")?, word("terms")?];
+                if body.as_object().is_none_or(|o| o.len() != 2) || (0..2).any(|i| !known.iter().any(|k| k[i] == both[i])) {
+                    return Err(BAD);
+                }
+                if !w.told.contains(&both) {
+                    w.told.push(both);
+                }
                 Ok((204, Value::Null))
             }
             "me" => Ok((200, json!({"id": "user-1", "email": "me@example.com", "interviews_left": w.left}))),
@@ -541,6 +578,9 @@ impl Shared {
                         return Err((409, "conflict"));
                     }
                     return Ok((200, json!({"id": id, "kind": kind, "state": "open", "charged": s.charged})));
+                }
+                if w.versions.as_ref().and_then(|v| v.last()).is_some_and(|v| !w.told.contains(v)) {
+                    return Err((403, "agreement_required"));
                 }
                 let open = |prep: bool| w.sittings.values().filter(|s| !s.ended && now < s.until && (s.kind == "prep") == prep).count();
                 let unpaid = w.sittings.values().filter(|s| s.kind == "interview" && !s.ended && now < s.until && !s.charged).count();
