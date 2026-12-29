@@ -896,10 +896,15 @@ impl Listening<'_> {
         });
         let mut steady = pace::Level::default();
         while !stop.load(Ordering::SeqCst) && play.long.is_none_or(|l| talk.now() < l) {
+            let t = Instant::now();
             self.language(talk);
             let mut next = talk.next(LOOK);
+            practice::note("ear next", t);
+            let t = Instant::now();
             // First how loud they were: words may not cover all of it yet.
             self.levels(talk.levels(), since, &mut steady);
+            practice::note("ear levels", t);
+            let t = Instant::now();
             if let Some((feeder, said)) = &asked {
                 for s in said.try_iter() {
                     match s {
@@ -909,11 +914,14 @@ impl Listening<'_> {
                     }
                 }
             }
+            practice::note("ear push", t);
+            let t = Instant::now();
             while let Some(e) = next {
                 self.hear(talk, e)?;
                 (self.wake)();
                 next = talk.next(Duration::ZERO);
             }
+            practice::note("ear hear", t);
         }
         Ok(())
     }

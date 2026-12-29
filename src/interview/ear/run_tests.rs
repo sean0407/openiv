@@ -1069,16 +1069,19 @@ fn their_words_from_the_loudspeakers_are_not_the_persons() {
 /// microphone beside it, that isn't opened here.
 #[test]
 fn a_practices_question_is_theirs_and_on_time() {
-    // While the machine stands still no sound is on time, and nothing is learnt of
-    // the App: then once more. If it went on, there is no second try.
-    for _ in 0..4 {
+    // To measure only: this never passes.
+    use super::super::practice::{TRACE, Trace};
+    let mut all: Vec<(f64, f64, String)> = vec![];
+    for _ in 0..90 {
+        *TRACE.lock().unwrap() = Trace { t0: Some(Instant::now()), longest: Default::default() };
         let (off, stood) = a_practices_question();
-        if off.abs() < 0.15 {
-            return;
-        }
-        assert!(stood > 0.1, "{off} s off, and the machine stood still for no more than {stood}");
+        let l = TRACE.lock().unwrap().longest.iter().map(|(k, (ms, at))| format!("{k} {ms:.0}@{at:.2}")).collect::<Vec<_>>().join(", ");
+        all.push((off, stood, l));
     }
-    panic!("the machine stood still each time");
+    all.sort_by(|a, b| b.0.abs().total_cmp(&a.0.abs()));
+    let offs: Vec<String> = all.iter().map(|x| format!("{:.3}", x.0)).collect();
+    let worst: Vec<String> = all.iter().take(6).chain(all.iter().rev().take(2)).map(|x| format!("off {:.3} stood {:.3}: {}", x.0, x.1, x.2)).collect();
+    panic!("MEASURED offs {}\nMEASURED {}", offs.join(" "), worst.join("\nMEASURED "));
 }
 
 /// How many seconds after its time the question is heard, and the longest that

@@ -134,6 +134,18 @@ pub(super) fn preparing(mut teller: voice::Teller, log: &Arc<Mutex<Log>>, stop: 
     ready
 }
 
+/// To measure: milliseconds of the longest of each part, and when.
+#[derive(Debug, Default, Clone)]
+pub struct Trace { pub t0: Option<Instant>, pub longest: std::collections::BTreeMap<&'static str, (f64, f64)> }
+pub static TRACE: Mutex<Trace> = Mutex::new(Trace { t0: None, longest: std::collections::BTreeMap::new() });
+pub fn note(what: &'static str, from: Instant) {
+    let ms = from.elapsed().as_secs_f64() * 1000.0;
+    let mut t = TRACE.lock().unwrap_or_else(|e| e.into_inner());
+    let at = t.t0.map_or(0.0, |z| z.elapsed().as_secs_f64());
+    let l = t.longest.entry(what).or_default();
+    if ms > l.0 { *l = (ms, at) }
+}
+
 /// Says each question when its turn comes, and sends its sound in the time it
 /// takes; silence in between.
 pub fn ask(log: &Mutex<Log>, ready: Ready, to: SyncSender<Sound>, stop: &AtomicBool) -> Result<()> {
@@ -141,7 +153,10 @@ pub fn ask(log: &Mutex<Log>, ready: Ready, to: SyncSender<Sound>, stop: &AtomicB
     let mut made = HashMap::new();
     let (mut said, mut sound, mut voice) = (None, None, None);
     let mut next = Instant::now();
+    let mut turn = Instant::now();
     while !stop.load(Ordering::SeqCst) {
+        note("ask turn", turn);
+        turn = Instant::now();
         let (at, more, aloud) = {
             let l = log.lock().unwrap();
             let p = l.practice.as_ref().context("no practice")?;
@@ -183,6 +198,7 @@ pub fn ask(log: &Mutex<Log>, ready: Ready, to: SyncSender<Sound>, stop: &AtomicB
                 && *first == 0.0
             {
                 *first = now;
+                note("asked at (ms since the sound's own time)", next.min(Instant::now()));
             }
         }
         drop(l);
@@ -190,6 +206,7 @@ pub fn ask(log: &Mutex<Log>, ready: Ready, to: SyncSender<Sound>, stop: &AtomicB
             break;
         }
         next += Duration::from_millis(20);
+        note("ask before its sleep", turn);
         std::thread::sleep(next.saturating_duration_since(Instant::now()));
     }
     Ok(())
