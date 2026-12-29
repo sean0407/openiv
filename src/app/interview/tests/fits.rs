@@ -1206,3 +1206,86 @@ fn a_long_window_title_can_be_told_from_another() {
     crate::i18n::CHINESE_HERE.set(before);
     none(faults);
 }
+
+/// A problem that comes back is only named: its reasons were open for the one before.
+#[test]
+fn a_problem_that_comes_back_doesnt_open_by_itself() {
+    talks(&LOW, |talk| {
+        if !talk.click(WHY[talk.zh]) || talk.shows(WORD) {
+            return vec!["the reasons don't open".into()];
+        }
+        let wrong = {
+            let l = talk.st.live.as_ref().unwrap().log();
+            [l.mine.problem.is_some(), l.lang_problem.is_some()]
+        };
+        talk.wrong([false, false]);
+        talk.wrong(wrong);
+        closed(talk)
+    });
+}
+
+/// Nor do they stay open behind a panel that was made taller and low again.
+#[test]
+fn reasons_are_closed_after_the_panel_was_taller() {
+    talks(&LOW, |talk| {
+        if !talk.click(WHY[talk.zh]) || talk.shows(WORD) {
+            return vec!["the reasons don't open".into()];
+        }
+        talk.high(141.0);
+        talk.high(139.0);
+        closed(talk)
+    });
+}
+
+/// What isn't as in a low panel whose problems are only named.
+fn closed(talk: &Talk) -> Vec<String> {
+    let mut faults = vec![];
+    if !talk.last_words() {
+        faults.push("the last words aren't there".into());
+    }
+    if talk.says(WHY[talk.zh]).is_none() || talk.says(HIDE[talk.zh]).is_some() {
+        faults.push(format!("no \"{}\", or \"{}\"", WHY[talk.zh], HIDE[talk.zh]));
+    }
+    faults
+}
+
+/// The texts that are there as a whole, as painted, with the picker at such a title.
+fn painted(talk: &mut Talk, title: &str) -> Vec<String> {
+    talk.st.way = Some(Way::Window(7, title.into()));
+    talk.look(vec![vec![], vec![]]);
+    let glyphs = |s: &OnScreen| s.text.rows.iter().flat_map(|r| r.glyphs.iter().map(|g| g.chr)).collect::<String>();
+    talk.seen.iter().filter(|s| talk.rows(s).iter().all(|r| *r)).map(glyphs).collect()
+}
+
+/// Titles that differ at the end can be told apart, however long they are: `page`
+/// comes to one with the picker, in a window this high.
+fn told_apart(height: f32, page: impl Fn(&mut Talk)) {
+    let before = crate::i18n::CHINESE_HERE.get();
+    let mut faults = vec![];
+    for (width, zh) in [(360.0, 0), (360.0, 1), (460.0, 0), (460.0, 1)] {
+        let mut talk = Talk::new(vec2(width, height), zh, [false, false]);
+        page(&mut talk);
+        // The second is too long for two lines, by far.
+        for times in [1, 6] {
+            let title = |end: &str| format!("Meeting — {}{end}", COMPANY.repeat(times));
+            let (one, other) = (painted(&mut talk, &title("一")), painted(&mut talk, &title("二")));
+            assert!(one.iter().any(|s| s.starts_with("Meeting")), "no picker: {one:?}");
+            if one == other {
+                faults.push(format!("{width} wide, {}: {} letters look the same", ["en", "zh"][zh], title("一").chars().count()));
+            }
+        }
+    }
+    crate::i18n::CHINESE_HERE.set(before);
+    none(faults);
+}
+
+#[test]
+fn a_title_too_long_for_two_lines_keeps_its_end() {
+    told_apart(420.0, |talk| talk.change(|l| l.look.on = true));
+}
+
+/// All of the page before an interview is in sight.
+#[test]
+fn the_page_before_an_interview_keeps_the_end_of_a_title() {
+    told_apart(9_000.0, |talk| talk.st.live = None);
+}
