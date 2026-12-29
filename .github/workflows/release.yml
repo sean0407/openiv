@@ -18,6 +18,10 @@ concurrency:
   group: release
 env:
   TAG: ${{ inputs.tag || github.ref_name }}
+  # The service this version is for (src/interview/service.rs), from the
+  # project's Actions variables: also what is tested. Without it, it would be the
+  # build that asks everybody for a key of their own.
+  OPENWHY_API: ${{ vars.OPENWHY_API }}
 jobs:
   release:
     runs-on: macos-26
@@ -36,6 +40,12 @@ jobs:
           grep -qx "version = \"$version\"" Cargo.toml
           test -s "release-notes/$version.txt"
           git merge-base --is-ancestor HEAD origin/main
+      - name: It is known which service it is for
+        run: |
+          case "$OPENWHY_API" in
+          https://?*) echo "for $OPENWHY_API" ;;
+          *) echo "::error::Set the Actions variable OPENWHY_API to the service's address, such as https://api.example.com"; exit 1 ;;
+          esac
       - run: rustup toolchain install 1.101.0 --profile minimal --no-self-update && rustup default 1.101.0
       # Without its texts a version can't use the cloud, and everybody would get it.
       - name: The privacy notice and the terms are finished

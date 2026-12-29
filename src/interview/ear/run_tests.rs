@@ -1072,11 +1072,16 @@ fn a_practices_question_is_theirs_and_on_time() {
     // While the machine stands still no sound is on time, and nothing is learnt of
     // the App: then once more. If it went on, there is no second try.
     for _ in 0..4 {
+        *practice::LONGEST.lock().unwrap() = [0.0; 3];
         let (off, stood) = a_practices_question();
         if off.abs() < 0.15 {
             return;
         }
-        assert!(stood > 0.1, "{off} s off, and the machine stood still for no more than {stood}");
+        let [worked, slept, passed_on] = *practice::LONGEST.lock().unwrap();
+        assert!(
+            stood > 0.1,
+            "{off} s off, and the machine stood still for no more than {stood}. The longest: {worked} at work on the sound or waiting to hand it over, {slept} asleep, {passed_on} until it was passed on"
+        );
     }
     panic!("the machine stood still each time");
 }
