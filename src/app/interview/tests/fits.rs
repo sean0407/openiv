@@ -587,6 +587,20 @@ fn an_interview_under_way_fits() {
     none(faults);
 }
 
+/// What the toolbar says beside "End" and "New Interview" leaves them their place.
+#[test]
+fn the_toolbar_has_room_for_what_it_says_and_its_button() {
+    let mut faults = vec![];
+    let mut st = person();
+    for (name, phase) in [("downloading", Phase::Downloading), ("stopping", Phase::Stopping), ("ended", Phase::Ended(None)), ("stopped by a problem", Phase::Ended(Some(PATH.into())))] {
+        with(&mut st, log!(Log::default(); phase: phase));
+        // The page below has a test of its own.
+        let toolbar = |f: &String| f.contains("button") || ["Downloading", "Stopp", "Ended", "End", "New Interview"].iter().any(|t| f.contains(t));
+        faults.extend(Page { name, sizes: &ALL, fields: &[], must: &[] }.faults(&mut st).into_iter().filter(toolbar));
+    }
+    none(faults);
+}
+
 /// Both sides' words with their names, and why one of them isn't heard, or not in
 /// another language.
 #[test]
@@ -594,9 +608,36 @@ fn an_interview_with_the_microphone_fits() {
     none(both_sides(&HEARD, |p, st| p.faults(st)));
 }
 
+/// The words still have the room for a line of theirs, below one that says why.
+#[test]
+fn the_conversation_has_room_below_a_problem() {
+    let mut faults = both_sides(&HEARD, room);
+    assert!(faults.is_empty(), "without one: {faults:?}");
+    faults = both_sides(&UNHEARD, room);
+    none(faults);
+}
+
+/// Where the last words show less than one line.
+fn room(page: &Page, st: &mut State) -> Vec<String> {
+    let mut faults = vec![];
+    for size in page.sizes {
+        let seen = screen(*size, false, vec![], |ui| super::super::window(ui, st));
+        let last = seen.iter().rfind(|s| s.text.text().ends_with(WORD)).expect("the last words");
+        let (room, row) = (last.clip.height(), last.text.rows.last().unwrap().rect().height());
+        if room < row {
+            faults.push(format!("{}, {}x{}: {room:.1} for lines of {row:.1}", page.name, size.x, size.y));
+        }
+    }
+    faults
+}
+
 /// A name, why the language stays, and why the microphone isn't heard.
 type Said = (&'static str, Option<&'static str>, Option<&'static str>);
 const HEARD: [Said; 1] = [("microphone", None, None)];
+const UNHEARD: [Said; 2] = [
+    ("no microphone", None, Some("OpenWhy may not use the microphone. Allow it in System Settings > Privacy & Security > Microphone.")),
+    ("other language", Some("Apple's speech recognition for this language isn't ready yet. Try again in a minute."), None),
+];
 
 fn both_sides(all: &[Said], look: impl Fn(&Page, &mut State) -> Vec<String>) -> Vec<String> {
     let mut faults = vec![];
