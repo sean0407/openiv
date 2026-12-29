@@ -377,6 +377,7 @@ const ZH: &[(&str, &str)] = &[
     ("Back to the Text", "回到文字"),
     ("There is hardly any text in it. If it is a scan or needs a login, paste the text instead.", "裡面幾乎沒有文字。如果是掃描檔或需要登入，請改用貼上文字。"),
     ("The file can't be read.", "無法讀取這個檔案。"),
+    ("This can't be read here. Paste the text instead.", "這裡無法讀取內容，請改用貼上文字。"),
     ("The file is too big.", "檔案太大。"),
     ("Only PDF, Word and text files can be read.", "只能讀取 PDF、Word 和文字檔。"),
     ("The PDF is locked with a password.", "這份 PDF 有密碼保護。"),
@@ -549,9 +550,9 @@ const ZH: &[(&str, &str)] = &[
     ("Pictures of a window or area you choose go to Claude when you press the button. They aren't saved. Needs the cloud AI too.", "按下按鈕時，把你選的視窗或區域截圖送到 Claude；截圖不存檔。也要開啟雲端 AI。"),
     ("What should Claude read on the screen?", "要讓 Claude 讀哪裡？"),
     ("During the interview press Read Screen or ⌃⌥S. You can change this then, too.", "面試中按「讀取畫面」或 ⌃⌥S。面試中也能改。"),
-    ("a screen that is gone", "已移除的螢幕"),
+    ("a lost screen", "已移除的螢幕"),
     ("Screen {}", "螢幕 {}"),
-    ("Choose what to read…", "選擇要讀的畫面…"),
+    ("Pick what to read…", "選擇要讀的畫面…"),
     ("Part of {}", "{} 的一部分"),
     ("All of {}", "整個{}"),
     ("Mark a part of {}…", "框選{}的一部分…"),
@@ -580,6 +581,9 @@ const ZH: &[(&str, &str)] = &[
     ("macOS doesn't answer", "macOS 沒有回應，請再試一次。"),
     ("the devices take too long to open", "開啟收音太久沒有回應，請再試一次。"),
     ("Your microphone isn't heard: {}", "聽不到你的麥克風：{}"),
+    ("Your microphone isn't heard", "聽不到你的麥克風"),
+    ("Why?", "原因"),
+    ("Hide", "收起"),
     ("What do they speak?", "對方說哪種語言？"),
     ("Chinese", "中文"),
     ("English", "英文"),
@@ -587,6 +591,7 @@ const ZH: &[(&str, &str)] = &[
     ("Changing the language…", "正在切換語言…"),
     ("Downloading the language…", "正在下載語言…"),
     ("The language stays as it was: {}", "語言沒有切換：{}"),
+    ("The language didn't change", "語言沒有切換"),
     ("Nothing was heard.", "沒有聽到內容。"),
     ("No sound yet. Check that the call plays on this Mac and isn't muted.", "還沒有聲音。請確認通話聲音從這台 Mac 播放，而且沒有靜音。"),
     ("Their words appear here.", "對方說的話會出現在這裡。"),
@@ -963,6 +968,27 @@ const ZH: &[(&str, &str)] = &[
     ("Make Choices", "產生選項"),
     ("Make New Choices", "重新產生選項"),
     ("The text you looked over and sent goes to Claude once more. It costs at most US${}.", "你看過並送出的那份內容會再送給 Claude 一次，最多花費 US${}。"),
+    // Before anything goes to the cloud: see `notice`.
+    ("Nothing was sent. First read the privacy notice and the terms in the Interview window, and agree to them.", "沒有送出任何資料。請先在面試視窗閱讀並同意隱私權告知與服務條款。"),
+    ("Nothing was sent. This version's privacy notice and terms aren't finished, so it can't use the cloud.", "沒有送出任何資料。這個版本的隱私權告知與服務條款還沒完成，不能使用雲端功能。"),
+    ("Nothing was sent. After this interview, read the privacy notice and the terms in this window, and agree to them.", "沒有送出任何資料。這場面試結束後，請在這個視窗閱讀並同意隱私權告知與服務條款。"),
+    ("What you agreed to can't be updated on this Mac, so you aren't signed in. Check that the disk isn't full, and try again.", "無法更新這台 Mac 上的同意紀錄，所以沒有登入。請確認磁碟還有空間，再試一次。"),
+    ("This version of the App is too old: the privacy notice and the terms have changed. Update the App and try again.", "這個版本的 App 太舊，隱私權告知與服務條款已經更新。請更新 App 再試。"),
+    ("What you agreed to is still on this Mac and can't be updated, so whoever signs in next may not be asked. Check that the disk isn't full.", "你的同意紀錄還留在這台 Mac 上，無法更新，下一位登入的人可能不會被詢問。請確認磁碟還有空間。"),
+    ("Before Anything Goes to the Cloud", "使用雲端功能之前"),
+    ("Nothing leaves this Mac until you agree. Recording, your cards and saved interviews work without it.", "在你同意之前，任何資料都不會離開這台 Mac。不同意也能錄影、使用經歷卡和查看面試紀錄。"),
+    ("These texts have changed since you last agreed. Please read them again.", "內容在你上次同意之後有更新，請重新閱讀。"),
+    ("Privacy Notice", "隱私權告知"),
+    ("Terms of Service", "服務條款"),
+    ("I have read the privacy notice and agree to it", "我已閱讀並同意隱私權告知"),
+    ("I have read the terms of service and agree to them", "我已閱讀並同意服務條款"),
+    ("Agree", "同意"),
+    ("Not Now", "先不要"),
+    ("Your agreement can't be saved on this Mac, so nothing is sent. Try again.", "你的同意無法存在這台 Mac 上，所以不會送出任何資料。請再試一次。"),
+    ("This version can't use the cloud: its privacy notice and terms aren't finished. Nothing is sent.", "這個版本不能使用雲端功能：隱私權告知與服務條款還沒完成。不會送出任何資料。"),
+    ("Go On Without the Cloud", "不用雲端，繼續"),
+    ("Nothing goes to the cloud: you haven't agreed yet.", "還沒同意，不會送出任何資料到雲端。"),
+    ("Read and Agree…", "閱讀並同意…"),
     // A build for the service: see `interview::service`.
     ("You are signed out, so there are no suggestions. Text and cards go on. Sign in again before the next interview.", "你已登出，這場不會有 AI 建議；逐字稿和經歷卡照常。下次面試前請重新登入。"),
     ("There are no interviews left, so there are no suggestions. Text and cards go on.", "沒有剩餘場次，這場不會有 AI 建議；逐字稿和經歷卡照常。"),
@@ -1135,7 +1161,7 @@ mod tests {
             "MPEG-4 (.mp4)", "HOME", "REC_DEBUG_PREVIEW", "RecMenuTarget", "4K", "Sonnet 5.6", "Haiku 5.5", "US$", "US${:.2}",
         ];
         let known: std::collections::HashSet<&str> = ZH.iter().map(|(en, _)| *en).collect();
-        let missing: Vec<String> = [include_str!("app/ui.rs"), include_str!("app/menubar.rs"), include_str!("app/interview.rs"), include_str!("app/interview/score_view.rs"), include_str!("app/interview/facts_view.rs"), include_str!("app/interview/account_view.rs")]
+        let missing: Vec<String> = [include_str!("app/ui.rs"), include_str!("app/menubar.rs"), include_str!("app/interview.rs"), include_str!("app/interview/score_view.rs"), include_str!("app/interview/facts_view.rs"), include_str!("app/interview/account_view.rs"), include_str!("app/interview/notice_view.rs")]
             .iter()
             .flat_map(|src| literals(src))
             .filter(|l| l.chars().next().is_some_and(|c| c.is_uppercase()) || l.contains(' '))
@@ -1185,7 +1211,7 @@ mod tests {
     /// egui's own widgets don't translate: their text must come through t.
     #[test]
     fn no_text_goes_to_egui_untranslated() {
-        let ui = [include_str!("app/mod.rs"), include_str!("app/ui.rs"), include_str!("app/widgets.rs"), include_str!("app/preview.rs"), include_str!("app/interview.rs"), include_str!("app/interview/score_view.rs"), include_str!("app/interview/facts_view.rs"), include_str!("app/interview/account_view.rs")].map(code).concat();
+        let ui = [include_str!("app/mod.rs"), include_str!("app/ui.rs"), include_str!("app/widgets.rs"), include_str!("app/preview.rs"), include_str!("app/interview.rs"), include_str!("app/interview/score_view.rs"), include_str!("app/interview/facts_view.rs"), include_str!("app/interview/account_view.rs"), include_str!("app/interview/notice_view.rs")].map(code).concat();
         for call in ["ui.label(\"", ".button(\"", "Button::new(\"", "RichText::new(\"", "on_hover_text(\"", "hint_text(\""] {
             for (i, _) in ui.match_indices(call) {
                 let text = ui[i + call.len()..].split('"').next().unwrap();

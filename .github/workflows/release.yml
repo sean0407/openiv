@@ -37,6 +37,11 @@ jobs:
           test -s "release-notes/$version.txt"
           git merge-base --is-ancestor HEAD origin/main
       - run: rustup toolchain install 1.101.0 --profile minimal --no-self-update && rustup default 1.101.0
+      # Without its texts a version can't use the cloud, and everybody would get it.
+      - name: The privacy notice and the terms are finished
+        run: cargo test --release --locked notice::tests::the_real_texts_are_finished -- --ignored --exact
+      - name: The App has no made-up texts
+        run: cargo test --release --locked notice::tests::a_released_app_has_no_made_up_texts -- --ignored --exact
       # The tests look into the videos they make with ffmpeg. They also check
       # that Info.plist has the version in Cargo.toml.
       - run: brew install --quiet ffmpeg

@@ -47,6 +47,7 @@ use serde_json::Value;
 use super::account::Secret;
 use super::budget::Usage;
 use super::service;
+use crate::notice::{self, Stop};
 
 /// This build asks Claude itself. One for the service has none of what only that
 /// needs: see `service`.
@@ -169,16 +170,24 @@ impl Client {
                 r.setValue_forHTTPHeaderField(Some(&NSString::from_str(v)), &NSString::from_str(k));
             }
         }
-        let (task, rx) = self.begin(&r);
+        let (task, rx) = match self.begin(&r) {
+            Ok(begun) => begun,
+            Err(why) => return Call::failed(Some(Trouble::Never(why.text().into()))),
+        };
         Call { task: Some(task), rx, buf: vec![], streamed: body["stream"] == true, usage: None, reached: false, stop: None, far: None, over: false }
     }
 
-    fn begin(&self, r: &NSURLRequest) -> (Retained<NSURLSessionDataTask>, Receiver<Raw>) {
+    /// Everything that goes to Claude or the service begins here, if it may: see `notice`.
+    fn begin(&self, r: &NSURLRequest) -> Result<(Retained<NSURLSessionDataTask>, Receiver<Raw>), Stop> {
+        let words = |s: Option<Retained<NSString>>| s.map(|s| s.to_string()).unwrap_or_default();
+        let (base, url) = (words(self.url.absoluteString()), words(r.URL().and_then(|u| u.absoluteString())));
+        let path = url.strip_prefix(&base).filter(|p| p.starts_with('/')).unwrap_or(&url);
+        notice::may_go(&words(r.HTTPMethod()), path)?;
         let task = self.session.dataTaskWithRequest(r);
         let (tx, rx) = channel();
         self.calls.lock().unwrap().insert(task.taskIdentifier(), tx);
         task.resume();
-        (task, rx)
+        Ok((task, rx))
     }
 
     /// For the service. `idle`: how long nothing at all may come.
@@ -201,7 +210,7 @@ impl Client {
     /// Asks the service, whose answer comes in one piece. Setting `stop` hangs up.
     pub fn fetch(&self, method: &str, path: &str, access: Option<&Secret>, body: Option<&Value>, patience: Duration, stop: &dyn Fn() -> bool) -> Result<Reply, Lost> {
         objc2::rc::autoreleasepool(|_| {
-            let (task, rx) = self.begin(&self.request(method, path, access, body, patience));
+            let (task, rx) = self.begin(&self.request(method, path, access, body, patience)).map_err(Lost::Notice)?;
             let (end, mut all) = (Instant::now() + patience, vec![]);
             let r = loop {
                 match rx.recv_timeout(Duration::from_millis(10)) {
@@ -228,7 +237,10 @@ impl Client {
     pub fn ask(self: &Arc<Client>, path: &str, access: &Secret, body: &Value, patience: Duration, renew: Renew, refused: Refused) -> Call {
         // As with Claude directly: see `new`.
         let request = self.request("POST", path, Some(access), Some(body), Duration::from_secs_f64((patience.as_secs_f64() / 2.0).min(60.0)));
-        let (task, rx) = self.begin(&request);
+        let (task, rx) = match self.begin(&request) {
+            Ok(begun) => begun,
+            Err(why) => return Call::failed(Some(service::Trouble::Notice(why).in_a_call())),
+        };
         let far = Far { client: self.clone(), request, renew: Some(renew), coming: None, refused: Some(refused), newer: None, until: Instant::now() + patience };
         Call { task: Some(task), rx, buf: vec![], streamed: true, usage: None, reached: false, stop: None, far: Some(far), over: false }
     }
@@ -257,6 +269,8 @@ pub enum Lost {
     /// It may have.
     Maybe,
     Stopped,
+    /// It may not go: see `notice`.
+    Notice(Stop),
 }
 
 /// Begins to get newer credentials, on a thread of its own.
@@ -401,8 +415,10 @@ impl Call {
                 f.coming = None;
                 bear(&f.request, &access);
                 f.newer = Some(access);
-                let (task, rx) = f.client.begin(&f.request);
-                (self.task, self.rx) = (Some(task), rx);
+                match f.client.begin(&f.request) {
+                    Ok((task, rx)) => (self.task, self.rx) = (Some(task), rx),
+                    Err(why) => return Some(service::Trouble::Notice(why)),
+                }
                 None
             }
             Err(t) => Some(t),

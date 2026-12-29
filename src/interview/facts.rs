@@ -2878,6 +2878,7 @@ pub(crate) mod tests {
 
     /// Its own book, for one of these tests.
     fn real(name: &str) -> impl Fn() -> Setup + use<> {
+        crate::notice::for_tests::agreed();
         let key = std::env::var("OPENWHY_FACTS_KEY").expect("OPENWHY_FACTS_KEY: an API key; this costs money");
         let book = std::env::temp_dir().join(format!("openwhy-facts-real-{}-{name}", std::process::id())).join("claude.json");
         Book::update(&book, |b| b.limit = 1.0).unwrap();

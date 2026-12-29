@@ -25,6 +25,9 @@
 //!   capitals don't matter). During an interview there is `Trouble::Running` in place of
 //!   the field and the button. Any interviews that are left are said to be lost
 //!   before that, with their number; with none left there is nothing to say.
+//! - Without having agreed to the notice and the terms (`notice`) nobody can say who it
+//!   is: there are both ways out, and Delete Account asks that first. Sign In leads to the
+//!   texts instead, which is up to the window.
 //! - If nobody knows whether it was deleted, it says that it may be, and asks. Until
 //!   that is known there is only that, trying again, and signing out.
 //!
@@ -150,12 +153,16 @@ pub(super) fn show(ui: &mut Ui, s: &mut Shown) -> Option<Click> {
             if s.trouble.is_none() {
                 w::hint(ui, "Reading…");
             }
+            let unagreed = matches!(s.trouble, Some(Trouble::Notice(_)));
             ui.horizontal(|ui| {
-                if s.trouble.is_some() && button(ui, on, t("Try Again")) {
+                if s.trouble.is_some() && !unagreed && button(ui, on, t("Try Again")) {
                     click = Some(Click::Again);
                 }
                 if button(ui, on, t("Sign Out")) {
                     click = Some(Click::SignOut);
+                }
+                if unagreed && button(ui, on, t("Delete Account")) {
+                    click = Some(Click::AskToDelete);
                 }
             });
         }
@@ -216,6 +223,8 @@ enum Came {
     In(Result<(), Trouble>),
     Out(Result<(), Trouble>),
     Deleted(Result<(), Trouble>),
+    /// Whose account is about to be deleted.
+    Leaves(Me),
 }
 
 /// The account in the window: what shows, and what is on its way.
@@ -251,6 +260,12 @@ fn browse(service: &Service, url: &str, open: &dyn Fn(&str)) -> anyhow::Result<(
 }
 
 impl Desk {
+    /// In place of the browser.
+    #[cfg(test)]
+    pub fn open_with(&mut self, open: impl Fn(&str) + Send + Sync + 'static) {
+        self.open = Arc::new(open);
+    }
+
     /// Does it on a thread of its own.
     fn off<T: Send + 'static>(act: impl FnOnce() -> T + Send + 'static) -> Receiver<T> {
         let (tx, rx) = channel();
@@ -263,6 +278,10 @@ impl Desk {
 
     /// Whether somebody is signed in; who it is comes later.
     pub fn refresh(&mut self, backend: &Backend) -> bool {
+        self.look(backend, Backend::me)
+    }
+
+    fn look(&mut self, backend: &Backend, ask: fn(&Backend) -> Result<Me, Trouble>) -> bool {
         if self.still {
             return matches!(self.shown.who, Who::In(_));
         }
@@ -276,7 +295,7 @@ impl Desk {
                 self.shown.who = Who::In(Me::default());
             }
             let b = backend.clone();
-            self.asked = Some(Desk::off(move || b.me()));
+            self.asked = Some(Desk::off(move || ask(&b)));
         } else if matches!(self.shown.who, Who::In(_)) {
             self.shown = Shown { trouble: Some(if backend.unsure() { Trouble::Unsure } else { Trouble::SignedOut }), ..Shown::default() };
         }
@@ -319,6 +338,7 @@ impl Desk {
             Came::In(Err(e)) => self.shown = Shown { trouble: Some(e), ..Shown::default() },
             Came::Out(Ok(())) => {}
             Came::Out(Err(_)) => self.shown.said = Some("You are signed out on this Mac, and nothing of it is kept here. The service couldn't be told."),
+            Came::Leaves(me) => self.shown = Shown { who: Who::In(me), deleting: Some(String::new()), ..Shown::default() },
             Came::Deleted(Ok(())) => {
                 self.shown = Shown { said: Some(Trouble::Deleted.text()), ..Shown::default() };
                 news = Some(false);
@@ -355,8 +375,14 @@ impl Desk {
                 let (stop, open) = (self.stop.clone(), self.open.clone());
                 self.shown = Shown { who: Who::SigningIn, ..Shown::default() };
                 let browse = move |url: &str| browse(b.account().service(), url, &*open);
-                let account = backend.account().clone();
-                self.doing = Some(Desk::off(move || Came::In(account.sign_in(&browse, PATIENCE, &stop))));
+                let backend = backend.clone();
+                self.doing = Some(Desk::off(move || {
+                    let r = backend.account().sign_in(&browse, PATIENCE, &stop);
+                    if r.is_ok() {
+                        backend.tell_agreed();
+                    }
+                    Came::In(r)
+                }));
             }
             // It says when it has.
             Click::Cancel if self.shown.who == Who::SigningIn => self.stop.store(true, SeqCst),
@@ -366,6 +392,14 @@ impl Desk {
                 self.shown = Shown { busy: true, ..Shown::default() };
                 self.doing = Some(Desk::off(move || Came::Out(b.sign_out())));
                 return Some(false);
+            }
+            Click::AskToDelete if self.shown.who == Who::In(Me::default()) => {
+                (self.asked, self.shown.trouble) = (None, None);
+                self.doing = Some(Desk::off(move || match b.who_leaves() {
+                    Ok(me) => Came::Leaves(me),
+                    Err(Trouble::Deleted) => Came::Deleted(Ok(())),
+                    Err(e) => Came::Deleted(Err(e)),
+                }));
             }
             Click::AskToDelete => (self.shown.deleting, self.shown.trouble) = (Some(String::new()), None),
             Click::Delete => {
@@ -384,7 +418,8 @@ impl Desk {
                 if !backend.unsure() {
                     self.shown.trouble = None;
                 }
-                return Some(self.refresh(backend));
+                // Whether it is deleted belongs to deleting it: see `notice`.
+                return Some(self.look(backend, if backend.unsure() { Backend::who_leaves } else { Backend::me }));
             }
         }
         None

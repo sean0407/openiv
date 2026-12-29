@@ -46,6 +46,7 @@
 //!   next one has to fit into the 4 hours it has, too. An older one is ended first. If
 //!   the service says 409 to it, there is a new id, once. One that is in use, also by
 //!   another program, is nobody else's.
+//! - A 403 `agreement_required`: the service hasn't been told what they agreed to. See `notice`.
 //! - A 409 for a new id: too many are open. Those that the file has and nobody uses
 //!   are ended, and it goes once more.
 //! - If the service says 409 or 404 to a question of an interview, its session is
@@ -148,7 +149,8 @@
 //!   `NoConnection` for every error of the network, no answer in time and one that
 //!   breaks off; `Other` for the rest; and `Late`, `Cancelled`, `Refused`, `Keychain`
 //!   (`account`), `Running` and `NotYours` (below); then `Locked`, `Unsure` and `Deleted`.
-//! - For good, in an interview (`Stopped`): the first four and `Conflict`. The rest is
+//!   `Unmarked`, `Notice` and `TooOld` are in `notice`.
+//! - For good, in an interview (`Stopped`): the first four, `Conflict` and `TooOld`. The rest is
 //!   `Failed`: the next question is asked.
 //!
 //! **Deleting the account** ([`Backend::delete_or_ask`]) takes the account's own address,
@@ -160,6 +162,7 @@
 //! means that it didn't, a 401 for the renewal, too, that it did. Until then it is
 //! [`Trouble::Unsure`], `file` stays, and [`Backend::me`] finds out. Cards, saved interviews and all else on this Mac stay.
 
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
@@ -169,11 +172,12 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use serde_json::{Value, json};
 
-use super::account::{Account, Me, Secret, Store, nap};
+use super::account::{Account, Me, PATIENCE, Secret, Store, nap};
 use super::cards::Card;
 use super::claude::{self, Call, Key, Out, Reply};
 use super::coach::{self, Setup};
 use super::{Source, address, budget};
+use crate::notice::{self, Stop};
 
 /// Where the service is, without a slash at the end.
 #[derive(Clone, Debug, PartialEq)]
@@ -253,6 +257,12 @@ pub enum Trouble {
     /// Whether the account is deleted.
     Unsure,
     Deleted,
+    /// What they agreed to can't be marked as used, so nobody is signed in: see `notice`.
+    Unmarked,
+    /// The service wants texts that this build doesn't have: see `notice`.
+    TooOld,
+    /// It never went, as they haven't agreed: see `notice`.
+    Notice(Stop),
 }
 
 /// What nothing says any more: a check looks out for it.
@@ -283,6 +293,9 @@ impl Trouble {
             Trouble::Locked => "The sign-in can't be read from this Mac's keychain. Allow OpenWhy to use it, then try again.",
             Trouble::Unsure => "The account may already be deleted. Try again in a moment, or sign in again to see.",
             Trouble::Deleted => "The account is deleted.",
+            Trouble::Unmarked => "What you agreed to can't be updated on this Mac, so you aren't signed in. Check that the disk isn't full, and try again.",
+            Trouble::TooOld => "This version of the App is too old: the privacy notice and the terms have changed. Update the App and try again.",
+            Trouble::Notice(why) => why.text(),
         }
     }
 
@@ -300,15 +313,14 @@ impl Trouble {
     /// say all there is to say.
     pub fn says(text: &str) -> bool {
         use Trouble::*;
-        [SignedOut, NoneLeft, DailyLimit, SpendLimit, TooFast(Duration::ZERO), Conflict, TooLarge, AiFailed, Unavailable, NoConnection, Other, Keychain, Locked].iter().any(|t| t.text() == text || t.elsewhere() == text)
+        [SignedOut, NoneLeft, DailyLimit, SpendLimit, TooFast(Duration::ZERO), Conflict, TooLarge, AiFailed, Unavailable, NoConnection, Other, Keychain, Locked, TooOld, Notice(Stop::Unagreed), Notice(Stop::Unfinished)].iter().any(|t| t.text() == text || t.elsewhere() == text)
     }
 
     /// What this reply, which is no good one, means.
     pub(super) fn said(r: &Reply) -> Trouble {
-        let v: Value = serde_json::from_slice(&r.body).unwrap_or_default();
         // Its own words may repeat what was sent.
         eprintln!("rec: interview: the service refused ({})", r.status);
-        match (r.status, v["error"]["code"].as_str().unwrap_or_default()) {
+        match (r.status, r.code().as_str()) {
             (401, _) => Trouble::SignedOut,
             (402, _) => Trouble::NoneLeft,
             (409, _) => Trouble::Conflict,
@@ -330,7 +342,7 @@ impl Trouble {
     fn as_said(&self, text: &str) -> claude::Trouble {
         let text = text.to_string();
         match self {
-            Trouble::SignedOut | Trouble::NoneLeft | Trouble::DailyLimit | Trouble::SpendLimit | Trouble::Conflict => claude::Trouble::Never(text),
+            Trouble::SignedOut | Trouble::NoneLeft | Trouble::DailyLimit | Trouble::SpendLimit | Trouble::Conflict | Trouble::TooOld | Trouble::Notice(_) => claude::Trouble::Never(text),
             Trouble::TooFast(wait) => claude::Trouble::Later(*wait, text),
             _ => claude::Trouble::Later(Duration::from_secs(1), text),
         }
@@ -350,6 +362,17 @@ impl Reply {
     /// It, if it is a good one.
     pub(super) fn done(self) -> Result<Reply, Trouble> {
         if (200..300).contains(&self.status) { Ok(self) } else { Err(Trouble::said(&self)) }
+    }
+
+    /// Which error it is, in the service's own word for it.
+    fn code(&self) -> String {
+        let v: Value = serde_json::from_slice(&self.body).unwrap_or_default();
+        v["error"]["code"].as_str().unwrap_or_default().into()
+    }
+
+    /// See `notice`.
+    fn wants_agreement(&self) -> bool {
+        self.status == 403 && self.code() == "agreement_required"
     }
 }
 
@@ -374,6 +397,16 @@ impl Note {
         // SAFETY: signal 0 only asks whether it is there.
         self.kind != Kind::Prep && self.by != 0 && self.by != std::process::id() && unsafe { libc::kill(self.by as i32, 0) } == 0
     }
+}
+
+/// A session that is being opened, with whatever a 409 makes of it.
+struct Opening<'a> {
+    /// The sign-in that it is for.
+    whose: u64,
+    began: Instant,
+    /// The service was told what they agreed to: see `notice`.
+    told: Cell<bool>,
+    stop: &'a dyn Fn() -> bool,
 }
 
 struct In {
@@ -521,19 +554,20 @@ impl Backend {
         self.retire(kind);
         self.send_some_ends(stop);
         let (mut id, mut at, old) = self.claim(kind);
-        let mut r = self.open(&id, kind, stop);
+        let opening = Opening { whose: self.account().whose(), began: Instant::now(), told: Cell::new(false), stop };
+        let mut r = self.open(&id, kind, &opening);
         if r == Err(Trouble::Conflict) && old {
             self.give_back(&id, true);
             (id, at, _) = self.claim(kind);
-            r = self.open(&id, kind, stop);
+            r = self.open(&id, kind, &opening);
         }
         if r == Err(Trouble::Conflict) && self.make_room(kind, &id) {
-            self.send_some_ends(stop);
-            r = self.open(&id, kind, stop);
+            self.send_some_ends(&|| self.over(&opening));
+            r = self.open(&id, kind, &opening);
         }
         if let Err(t) = r {
             // Only then is it certain that it isn't open. Else it is this one next time.
-            let for_good = matches!(t, Trouble::NoneLeft | Trouble::DailyLimit | Trouble::SpendLimit | Trouble::Conflict | Trouble::TooLarge | Trouble::Other);
+            let for_good = matches!(t, Trouble::NoneLeft | Trouble::DailyLimit | Trouble::SpendLimit | Trouble::Conflict | Trouble::TooLarge | Trouble::TooOld | Trouble::Other);
             self.give_back(&id, for_good);
             return Err(t);
         }
@@ -608,15 +642,30 @@ impl Backend {
     }
 
     /// Asks for it until it is there: three times, or only once if that didn't help
-    /// before.
-    fn open(&self, id: &str, kind: Kind, stop: &dyn Fn() -> bool) -> Result<(), Trouble> {
+    /// before. The service is told what they agreed to if it wants that, once for all of an
+    /// opening.
+    fn open(&self, id: &str, kind: Kind, opening: &Opening) -> Result<(), Trouble> {
         let mut left = if self.it.tried.lock().unwrap().contains(id) { 0 } else { 2 };
+        let over = || self.over(opening);
+        let put = || self.account().ask_of(opening.whose, "PUT", &format!("/v1/interviews/{id}"), Some(&json!({"kind": kind})), &over);
+        let why = |t: Trouble| match t {
+            _ if opening.told.get() && self.account().whose() != opening.whose => Trouble::SignedOut,
+            Trouble::Cancelled if !(opening.stop)() => Trouble::NoConnection,
+            t => t,
+        };
         loop {
-            let r = self.account().ask("PUT", &format!("/v1/interviews/{id}"), Some(&json!({"kind": kind})), stop).and_then(Reply::done);
-            match r {
+            let mut r = put();
+            if r.as_ref().is_ok_and(Reply::wants_agreement) && !opening.told.replace(true) {
+                left = 0;
+                r = self.tell(opening.whose, &over).and_then(|()| put());
+            }
+            if r.as_ref().is_ok_and(Reply::wants_agreement) {
+                r = Err(Trouble::TooOld);
+            }
+            match r.map_err(why).and_then(Reply::done) {
                 Err(Trouble::Unavailable | Trouble::NoConnection | Trouble::AiFailed) if left > 0 => {
                     left -= 1;
-                    nap(Duration::from_millis(700), stop)?;
+                    nap(PAUSE, &over).map_err(why)?;
                 }
                 Err(t) => {
                     if matches!(t, Trouble::Unavailable | Trouble::NoConnection | Trouble::AiFailed) {
@@ -626,6 +675,35 @@ impl Backend {
                 }
                 Ok(_) => return Ok(()),
             }
+        }
+    }
+
+    /// Whether to give it up. Once it was told, all of it has the time that a session may take, and
+    /// is for whoever it began with.
+    fn over(&self, o: &Opening) -> bool {
+        (o.stop)() || o.told.get() && (o.began.elapsed() >= LONGEST || self.account().whose() != o.whose)
+    }
+
+    /// Tells the service what they agreed to, by the way: nobody waits for it or hears of it.
+    /// See `notice`.
+    pub fn tell_agreed(&self) {
+        // First whose it is: if they leave from here on, nothing goes.
+        let (account, whose) = (self.account().clone(), self.account().whose());
+        let Some(both) = agreed() else { return };
+        std::thread::spawn(move || {
+            let _ = account.ask_once(whose, "POST", AGREEMENTS, &both);
+        });
+    }
+
+    /// The same for a session that was refused without it.
+    fn tell(&self, whose: u64, stop: &dyn Fn() -> bool) -> Result<(), Trouble> {
+        let both = agreed().ok_or(Trouble::Notice(Stop::Unagreed))?;
+        let r = self.account().ask_of(whose, "POST", AGREEMENTS, Some(&both), stop)?;
+        match r.status {
+            204 => Ok(()),
+            400 => Err(Trouble::TooOld),
+            404 => Err(Trouble::Unavailable),
+            _ => Err(Trouble::said(&r)),
         }
     }
 
@@ -649,7 +727,7 @@ impl Backend {
     fn send_ends(&self, stop: &dyn Fn() -> bool) {
         for n in self.notes().iter().filter(|n| n.owed) {
             // Without a connection the others won't get there either.
-            if stop() || matches!(self.finish(&n.id, stop), Err(Trouble::NoConnection | Trouble::SignedOut)) {
+            if stop() || matches!(self.finish(&n.id, stop), Err(Trouble::NoConnection | Trouble::SignedOut | Trouble::Notice(_))) {
                 break;
             }
         }
@@ -698,10 +776,13 @@ impl Backend {
     /// At once nobody is signed in on this Mac. Then it ends what is open, and tells
     /// the service.
     pub fn sign_out(&self) -> Result<(), Trouble> {
-        let kept = self.account().leave();
-        let had = kept.as_ref().ok().cloned().flatten();
-        self.end_all(true, |_| self.account().of(&had));
-        self.account().log_out(kept)
+        let _ = notice::use_up();
+        notice::leaving(|| {
+            let kept = self.account().leave();
+            let had = kept.as_ref().ok().cloned().flatten();
+            self.end_all(true, |_| self.account().of(&had));
+            self.account().log_out(kept)
+        })
     }
 
     /// Who is signed in. After a deletion that nobody knows about, that also says
@@ -722,6 +803,12 @@ impl Backend {
         r
     }
 
+    /// The same for somebody who is about to delete it, also without having agreed to
+    /// the notice.
+    pub fn who_leaves(&self) -> Result<Me, Trouble> {
+        notice::leaving(|| self.me())
+    }
+
     /// Whether the account may be deleted: `me` finds out.
     pub fn unsure(&self) -> bool {
         self.it.unsure.load(SeqCst)
@@ -734,41 +821,44 @@ impl Backend {
 
     /// `unsure` is called if it has to find out whether it is deleted.
     pub fn delete_or_ask(&self, me: &Me, typed: &str, unsure: &dyn Fn()) -> Result<(), Trouble> {
-        if !same_address(typed, &me.email) {
-            return Err(Trouble::NotYours);
-        }
-        // None begins meanwhile.
-        let turns = [Kind::Interview, Kind::Practice].map(|k| self.it.opening[k as usize].try_lock());
-        if turns.iter().any(|t| matches!(t, Err(TryLockError::WouldBlock))) || self.running() {
-            return Err(Trouble::Running);
-        }
-        let began = Instant::now();
-        let (trouble, lost) = match self.account().ask_for("DELETE", "/v1/me", Some(&json!({"confirm": me.email})), &|| false) {
-            Ok(r) if (200..300).contains(&r.status) => {
-                self.clear();
-                return Ok(());
+        notice::leaving(|| {
+            if !same_address(typed, &me.email) {
+                return Err(Trouble::NotYours);
             }
-            Ok(r) if r.status >= 500 || r.status == 408 => (Trouble::said(&r), false),
-            Ok(r) => return Err(Trouble::said(&r)),
-            Err((t, false)) => return Err(t),
-            Err((t, true)) => (t, true),
-        };
-        self.it.unsure.store(true, SeqCst);
-        unsure();
-        if lost {
-            // It may still be at it.
-            let _ = nap(AT_IT.saturating_sub(began.elapsed()), &|| false);
-        }
-        match self.me() {
-            Ok(_) => Err(trouble),
-            Err(Trouble::Deleted) => Ok(()),
-            Err(t) => Err(t),
-        }
+            // None begins meanwhile.
+            let turns = [Kind::Interview, Kind::Practice].map(|k| self.it.opening[k as usize].try_lock());
+            if turns.iter().any(|t| matches!(t, Err(TryLockError::WouldBlock))) || self.running() {
+                return Err(Trouble::Running);
+            }
+            let began = Instant::now();
+            let (trouble, lost) = match self.account().ask_for("DELETE", "/v1/me", Some(&json!({"confirm": me.email})), &|| false) {
+                Ok(r) if (200..300).contains(&r.status) => {
+                    self.clear();
+                    return Ok(());
+                }
+                Ok(r) if r.status >= 500 || r.status == 408 => (Trouble::said(&r), false),
+                Ok(r) => return Err(Trouble::said(&r)),
+                Err((t, false)) => return Err(t),
+                Err((t, true)) => (t, true),
+            };
+            self.it.unsure.store(true, SeqCst);
+            unsure();
+            if lost {
+                // It may still be at it.
+                let _ = nap(AT_IT.saturating_sub(began.elapsed()), &|| false);
+            }
+            match self.me() {
+                Ok(_) => Err(trouble),
+                Err(Trouble::Deleted) => Ok(()),
+                Err(t) => Err(t),
+            }
+        })
     }
 
     /// The account is deleted: nothing of it is left here.
     fn clear(&self) {
         self.it.unsure.store(false, SeqCst);
+        let _ = notice::use_up();
         self.account().forget();
         *self.it.prep.lock().unwrap() = None;
         let _disk = self.it.disk.lock().unwrap();
@@ -819,6 +909,18 @@ impl Backend {
 
 /// The service is done with a request after 8 seconds, whatever comes of it.
 const AT_IT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 9 });
+
+/// Between two tries for a session.
+const PAUSE: Duration = Duration::from_millis(700);
+/// What a session may take: three tries that nobody answers.
+const LONGEST: Duration = Duration::from_millis(3 * PATIENCE.as_millis() as u64 + 2 * PAUSE.as_millis() as u64);
+
+const AGREEMENTS: &str = "/v1/agreements";
+
+/// What the service is told: the versions they agreed to, and never just those of this build.
+fn agreed() -> Option<Value> {
+    notice::real().agreement().map(|a| json!({"privacy": a.privacy, "terms": a.terms}))
+}
 
 fn end_of(id: &str) -> String {
     format!("/v1/interviews/{id}/end")
@@ -991,7 +1093,7 @@ mod tests {
     use super::super::cards::Card;
     use super::super::claude::{Client, Out};
     use super::super::coach::Ai;
-    use super::super::fake::{Asked, Fake, Plan, breaks_off, events, is_uuid};
+    use super::super::fake::{Asked, Fake, Plan, breaks_off, events, is_uuid, versions};
     use super::super::import::State;
     use super::super::{Consent, Interview, Lang, Line, Log, Phase, Plan as Goes, once, practice, review, vet};
     use super::*;
@@ -1055,6 +1157,238 @@ mod tests {
         assert_eq!(lines.len(), ALL.len() * 2);
         for (trouble, words) in ALL.iter().zip(lines.chunks(2)) {
             assert_eq!((trouble.text(), crate::i18n::translate(true, trouble.text())), (words[0], words[1]), "{trouble:?}");
+        }
+    }
+
+    /// The stand-in for the service, as its contract has it: not the App.
+    #[test]
+    fn the_stand_in_takes_two_versions_and_nothing_else() {
+        use crate::notice::texts::{MADE_UP, REAL};
+        let f = Fake::new();
+        let b = f.ready();
+        let status = |method: &str, path: &str, body: &Value| b.account().ask(method, path, Some(body), &|| false).unwrap().status;
+        let tell = |body: &Value| status("POST", "/v1/agreements", body);
+        let put = |id: &str| status("PUT", &format!("/v1/interviews/{id}"), &json!({"kind": "interview"}));
+        let of = |t| {
+            let [privacy, terms] = versions(&t);
+            json!({"privacy": privacy, "terms": terms})
+        };
+        // One that is older than all this.
+        let first = uuid();
+        assert_eq!((tell(&of(MADE_UP)), put(&first)), (404, 200));
+        f.wants(&[MADE_UP, REAL]);
+        let next = uuid();
+        assert_eq!((put(&first), put(&next)), (200, 403), "one that is open goes on");
+        let [p, t] = versions(&MADE_UP);
+        for bad in [json!({}), json!({"privacy": p}), json!({"privacy": p, "terms": t, "at": 1}), json!({"privacy": p, "terms": 1}), json!({"privacy": p, "terms": &t[1..]}), json!({"privacy": t, "terms": p}), json!([p, t])] {
+            assert_eq!(tell(&bad), 400, "{bad}");
+        }
+        assert!(f.told().is_empty());
+        // Known, and not in force: it is kept, and opens nothing.
+        assert_eq!((tell(&of(MADE_UP)), tell(&of(MADE_UP)), put(&next)), (204, 204, 403));
+        assert_eq!((f.told(), tell(&of(REAL)), put(&next)), (vec![versions(&MADE_UP)], 204, 200));
+        // Another account begins with nothing.
+        b.delete(&b.me().unwrap(), "me@example.com").unwrap();
+        assert!(f.told().is_empty());
+        let out = Client::new(&f.url, String::new(), Duration::from_secs(5)).unwrap();
+        assert_eq!(out.fetch("POST", "/v1/agreements", None, Some(&of(REAL)), Duration::from_secs(5), &|| false).unwrap().status, 401);
+    }
+
+    /// Somebody leaves and the next one signs in, in the pause before another try and while it is
+    /// told what they agreed to. `stop` is asked all the while, so that is where it happens.
+    #[test]
+    fn a_session_is_only_opened_for_who_asked_for_it() {
+        use crate::notice::{for_tests::alone, texts::MADE_UP};
+        let a = alone();
+        for (what, in_between) in [("open", "a pause"), ("agree", "telling")] {
+            for signs_out in [true, false] {
+                let how = format!("{in_between}, signs out: {signs_out}");
+                let f = Fake::new();
+                a.agree();
+                let b = f.ready();
+                f.wants(&[MADE_UP]);
+                let told = Arc::new(AtomicBool::new(false));
+                f.plan(what, &[if what == "open" { Plan::Say(503, "unavailable", None) } else { Plan::Held(told.clone()) }]);
+                let next = std::cell::RefCell::new(None);
+                let r = b.seat_until(Kind::Interview, &|| {
+                    if next.borrow().is_none() && f.asked(what).len() == 1 {
+                        if signs_out {
+                            b.sign_out().unwrap();
+                        } else {
+                            // The service says that they are out.
+                            f.plan("me", &[Plan::Say(401, "signed_out", None)]);
+                            f.plan("refresh", &[Plan::Say(401, "signed_out", None)]);
+                            assert_eq!(b.me(), Err(Trouble::SignedOut));
+                        }
+                        assert!(f.kept().is_none());
+                        a.agree();
+                        b.account().sign_in(&|url| f.browse(url), Duration::from_secs(5), &go()).unwrap();
+                        *next.borrow_mut() = Some(f.kept());
+                        told.store(true, SeqCst);
+                    }
+                    false
+                });
+                assert_eq!(next.into_inner(), Some(f.kept()), "{how}: the next one is signed in, and stays so");
+                assert_eq!((r.map(|_| ()), f.asked("open").len(), f.asked("agree").len()), (Err(Trouble::SignedOut), 1, (what == "agree") as usize), "{how}");
+            }
+        }
+    }
+
+    /// The service says that whoever is signed in is out, and somebody else signs in.
+    fn next_one(f: &Fake, b: &Backend) {
+        f.plan("me", &[Plan::Say(401, "signed_out", None)]);
+        f.plan("refresh", &[Plan::Say(401, "signed_out", None)]);
+        assert_eq!(b.me(), Err(Trouble::SignedOut));
+        assert!(f.kept().is_none());
+        b.account().sign_in(&|url| f.browse(url), Duration::from_secs(5), &go()).unwrap();
+    }
+
+    /// The first PUT is on its way while they change, and has its 409 only then.
+    #[test]
+    fn a_new_id_for_one_that_is_used_up_isnt_opened_for_the_next_one() {
+        let f = Fake::new();
+        let b = f.ready();
+        let s = open(&b, Kind::Interview);
+        let old = s.id().to_string();
+        std::mem::forget(s);
+        b.account().ask("POST", &end_of(&old), None, &|| false).and_then(Reply::done).unwrap();
+        let (b, n) = (f.backend(), f.asked("open").len());
+        let (go_on, kept) = (Arc::new(AtomicBool::new(false)), std::cell::RefCell::new(None));
+        f.plan("open", &[Plan::Held(go_on.clone())]);
+        let r = b.seat_until(Kind::Interview, &|| {
+            if kept.borrow().is_none() && f.asked("open").len() > n {
+                next_one(&f, &b);
+                *kept.borrow_mut() = Some(f.kept());
+                go_on.store(true, SeqCst);
+            }
+            false
+        });
+        let went: Vec<_> = f.asked("open")[n..].iter().map(|a| a.id.clone()).collect();
+        assert_eq!((r.map(|_| ()), went), (Err(Trouble::SignedOut), vec![old.clone()]));
+        assert!(!f.files().contains(&old), "its 409 did come");
+        assert_eq!(kept.into_inner(), Some(f.kept()), "the next one is signed in, and stays so");
+    }
+
+    /// Two practices that are left over, and somebody who is signed in. Returns their ids.
+    fn no_room(f: &Fake) -> (Backend, [String; 2]) {
+        let b = f.ready();
+        let ids = [(); 2].map(|_| {
+            let s = open(&b, Kind::Practice);
+            let id = s.id().to_string();
+            std::mem::forget(s);
+            id
+        });
+        (f.backend(), ids)
+    }
+
+    /// `stop` is asked before anything else is looked at. So the time that it is asked in is the
+    /// last: whoever asks once more goes on, and gets the answer that is held.
+    #[test]
+    fn no_room_is_made_for_somebody_who_is_gone() {
+        use crate::notice::{for_tests::alone, texts::MADE_UP};
+        let a = alone();
+        let f = Fake::new();
+        a.agree();
+        let (b, ids) = no_room(&f);
+        f.wants(&[MADE_UP]);
+        let (n, go_on, kept) = (f.asked("open").len(), Arc::new(AtomicBool::new(false)), std::cell::RefCell::new(None));
+        f.plan("end", &[Plan::Held(go_on.clone())]);
+        let r = b.seat_until(Kind::Interview, &|| {
+            if kept.borrow().is_some() {
+                go_on.store(true, SeqCst);
+            } else if !f.asked("end").is_empty() {
+                a.agree();
+                next_one(&f, &b);
+                *kept.borrow_mut() = Some(f.kept());
+            }
+            false
+        });
+        go_on.store(true, SeqCst);
+        assert_eq!((r.map(|_| ()), f.asked("open").len() - n, f.asked("agree").len(), f.asked("end").len()), (Err(Trouble::SignedOut), 2, 1, 1));
+        assert!(ids.iter().all(|id| f.files().contains(id)), "the one that was held was given up");
+        assert_eq!(kept.into_inner(), Some(f.kept()), "the next one is signed in, and stays so");
+    }
+
+    /// The same with its time. Two tries that nobody answers and a slow answer to what it is told leave
+    /// two seconds for making room, which has three by itself.
+    #[test]
+    fn making_room_after_it_was_told_has_no_time_of_its_own() {
+        use crate::notice::{for_tests::alone, texts::MADE_UP};
+        let a = alone();
+        let f = Fake::new();
+        a.agree();
+        let (b, ids) = no_room(&f);
+        f.wants(&[MADE_UP]);
+        let (n, told, ended) = (f.asked("open").len(), Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        f.plan("open", &[Plan::Never, Plan::Never]);
+        f.plan("agree", &[Plan::Held(told.clone())]);
+        f.plan("end", &[Plan::Held(ended.clone())]);
+        let r = b.seat_until(Kind::Interview, &|| {
+            // It began before that.
+            let since = f.asked("open").get(n).map_or(Duration::ZERO, |a| a.at.elapsed());
+            told.fetch_or(since >= LONGEST - Duration::from_millis(2200), SeqCst);
+            ended.fetch_or(since >= LONGEST, SeqCst);
+            false
+        });
+        ended.store(true, SeqCst);
+        assert_eq!((r.map(|_| ()), f.asked("open").len() - n, f.asked("agree").len(), f.asked("end").len()), (Err(Trouble::NoConnection), 4, 1, 1));
+        assert!(ids.iter().all(|id| f.files().contains(id)), "the one that was held was given up");
+    }
+
+    /// See `notice`: another question changes nothing about it.
+    #[test]
+    fn an_app_that_is_too_old_is_so_for_good() {
+        let why = Trouble::TooOld.text();
+        assert!(matches!(Trouble::TooOld.in_a_call(), claude::Trouble::Never(w) if w == why));
+        assert!(matches!(outside(Trouble::TooOld.in_a_call()), claude::Trouble::Never(w) if w == why));
+    }
+
+    /// The service has other texts in force: everything on this Mac goes on, and nobody asks on and on.
+    #[test]
+    fn an_interview_with_an_app_that_is_too_old_only_lacks_the_suggestions() {
+        use crate::notice::{for_tests::alone, texts::{MADE_UP, REAL}};
+        let a = alone();
+        let f = Fake::new();
+        a.agree();
+        let b = f.ready();
+        // Which ones these are makes no difference.
+        f.wants(&[MADE_UP, REAL]);
+        let iv = listen(&f, setup(&f, &b, Kind::Interview), true, &[(1.0, Q1), (3.0, Q2)]);
+        let l = see(&iv, "both questions", 10, |l| l.lines.len() == 2 && l.shown.is_some());
+        goes_on(&l, 2);
+        let l = see(&iv, "why", 5, |l| l.coach.ai == Ai::Stopped(Trouble::TooOld.text().into()));
+        assert_eq!(l.coach.offer, coach::Offer::No, "another try wouldn't help");
+        std::thread::sleep(Duration::from_secs(1));
+        assert_eq!((f.asked("open").len(), f.asked("agree").len(), messages(&f), f.left()), (2, 1, 0, 5));
+        goes_on(&iv.log().clone(), 2);
+        end(iv);
+        assert!(!f.files().contains(&f.asked("open")[0].id), "it was never open");
+    }
+
+    #[test]
+    fn an_interview_that_is_refused_at_first_has_its_answer_and_costs_one() {
+        use crate::notice::{for_tests::alone, texts::{MADE_UP, REAL}};
+        let a = alone();
+        let f = Fake::new();
+        a.agree();
+        let b = f.ready();
+        f.wants(&[MADE_UP]);
+        let iv = listen(&f, setup(&f, &b, Kind::Interview), true, &[(1.0, Q1), (4.0, Q2)]);
+        see(&iv, "the answer", 10, |l| answered(l) && l.coach.ai == Ai::Ready);
+        assert_eq!((ids(&f.asked("open")).len(), f.asked("open").len(), f.asked("agree").len(), f.left()), (1, 2, 1, 4));
+        // What is open goes on, whatever is in force by now.
+        f.wants(&[MADE_UP, REAL]);
+        see(&iv, "the second answer", 10, |l| messages(&f) == 2 && answered(l) && l.coach.ai == Ai::Ready);
+        assert_eq!((f.asked("open").len(), f.asked("agree").len(), f.left()), (2, 1, 4));
+        end(iv);
+        until("its end", 5, || f.asked("end").len() == 1);
+    }
+
+    /// See `notice`: it won't be any better in a moment.
+    #[test]
+    fn what_wasnt_agreed_to_isnt_tried_again() {
+        for stop in [crate::notice::Stop::Unagreed, crate::notice::Stop::Unfinished] {
+            assert!(matches!(Trouble::Notice(stop).in_a_call(), claude::Trouble::Never(why) if why == stop.text()));
         }
     }
 
