@@ -3448,6 +3448,23 @@ fn running(ui: &mut Ui, st: &mut State, log: &Log) {
         .exact_size(height)
         .frame(egui::Frame::NONE.fill(p.window).inner_margin(Margin::symmetric(16, 10)))
         .show(ui, |ui| {
+            let why: Vec<String> = [
+                log.lang_problem.as_ref().map(|e| tf("The language stays as it was: {}", &[&t(e)])),
+                log.mine.problem.as_ref().map(|e| tf("Your microphone isn't heard: {}", &[&t(e)])),
+            ].into_iter().flatten().collect();
+            // It scrolls if it is longer than its room, and shows that it does.
+            let say_why = |ui: &mut Ui, room: f32| {
+                ui.spacing_mut().scroll.dormant_handle_opacity = 0.6;
+                ScrollArea::vertical().id_salt("why").auto_shrink([false, true]).max_height(room).min_scrolled_height(0.0).show(ui, |ui| {
+                    // Beside its bar, not under it.
+                    ui.set_max_width(ui.available_width() - 8.0);
+                    for e in &why {
+                        ui.add(Label::new(RichText::new(e).size(SECONDARY).color(ORANGE)).wrap()).on_hover_text(e);
+                    }
+                });
+            };
+            // In a low panel it takes the place of the title, not of the words.
+            let instead = height < 140.0 && log.want == log.lang && !why.is_empty();
             ui.allocate_ui_with_layout(vec2(ui.available_width(), 28.0), Layout::right_to_left(Align::Center), |ui| {
                 if log.phase == Phase::Listening {
                     ui.allocate_ui_with_layout(vec2(132.0, 28.0), Layout::left_to_right(Align::Center), |ui| {
@@ -3458,6 +3475,10 @@ fn running(ui: &mut Ui, st: &mut State, log: &Log) {
                             l.speak(lang);
                         }
                     });
+                }
+                if instead {
+                    ui.with_layout(Layout::top_down(Align::Min), |ui| say_why(ui, 28.0));
+                    return;
                 }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     let text = match log.want != log.lang {
@@ -3470,11 +3491,10 @@ fn running(ui: &mut Ui, st: &mut State, log: &Log) {
                 });
             });
             ui.add_space(4.0);
-            if let Some(e) = &log.lang_problem {
-                ui.add(Label::new(RichText::new(tf("The language stays as it was: {}", &[&t(e)])).size(SECONDARY).color(ORANGE)).truncate()).on_hover_text(t(e));
-            }
-            if let Some(e) = &log.mine.problem {
-                ui.add(Label::new(RichText::new(tf("Your microphone isn't heard: {}", &[&t(e)])).size(SECONDARY).color(ORANGE)).truncate()).on_hover_text(t(e));
+            if height >= 140.0 && !why.is_empty() {
+                // Two lines of the words stay below it.
+                let room = ui.available_height() - 40.0;
+                ui.scope(|ui| say_why(ui, room));
             }
             // However low it is, it stays inside the panel.
             ScrollArea::vertical().auto_shrink(false).min_scrolled_height(0.0).stick_to_bottom(true).show(ui, |ui| {
