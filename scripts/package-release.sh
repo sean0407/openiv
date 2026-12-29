@@ -30,6 +30,12 @@ codesign --verify --deep --strict "$APP"
 # permissions. OpenWhy's own; see release.yml.
 CERT="${REC_CERTIFICATE:-271c9e14a2de27b380466a26ff8d6b218cd906b2}"
 codesign --verify -R="identifier \"io.github.sean0407.openwhy\" and certificate leaf = H\"$CERT\"" "$APP"
+# A build has the paths it was made at, and with them the name of whoever made it.
+# GitHub's Macs have none.
+if [ "$HOME" != /Users/runner ] && LC_ALL=C grep -rqaF "$HOME/" "$APP"; then
+	echo "$APP has paths of this account in it: publish with GitHub's release instead" >&2
+	exit 1
+fi
 ditto -c -k --sequesterRsrc --keepParent "$APP" "dist/$ZIP"
 if [ -z "$URL" ]; then
 	echo "packed dist/$ZIP; no appcast.xml, as updates are off (SUFeedURL is empty)"

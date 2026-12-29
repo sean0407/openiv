@@ -63,6 +63,8 @@ cargo test --release --locked
 
 發佈用的專案建立以前，更新功能是關閉的。建立後，把 `support/Info.plist` 的 `SUFeedURL` 填成 `https://github.com/帳號/專案/releases/latest/download/appcast.xml`，更新功能、設定裡的選項與打包腳本就會一起打開；同時把上面「更新」一節改寫。
 
+第一次發佈前，在 GitHub 專案的 Settings → Secrets and variables → Actions → Variables 加 `OPENWHY_API`，填後端的網址，例如 `https://api.example.com`；沒填就不會發佈。
+
 1. 改 `Cargo.toml`、`Cargo.lock` 與 `support/Info.plist` 的版本號，並寫 `release-notes/版本.txt`。
 2. 推上 `main`，再推標籤，例如 `v0.4.1`。
 
