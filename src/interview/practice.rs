@@ -134,6 +134,18 @@ pub(super) fn preparing(mut teller: voice::Teller, log: &Arc<Mutex<Log>>, stop: 
     ready
 }
 
+/// For a check that fails: the longest, in seconds, that `ask` worked, that it
+/// slept, and that the round took in which `run` passes the sound on.
+#[cfg(test)]
+pub static LONGEST: Mutex<[f64; 3]> = Mutex::new([0.0; 3]);
+
+#[cfg(test)]
+pub fn took(what: usize, since: &mut Instant) {
+    let mut l = LONGEST.lock().unwrap();
+    l[what] = l[what].max(since.elapsed().as_secs_f64());
+    *since = Instant::now();
+}
+
 /// Says each question when its turn comes, and sends its sound in the time it
 /// takes; silence in between.
 pub fn ask(log: &Mutex<Log>, ready: Ready, to: SyncSender<Sound>, stop: &AtomicBool) -> Result<()> {
@@ -141,6 +153,8 @@ pub fn ask(log: &Mutex<Log>, ready: Ready, to: SyncSender<Sound>, stop: &AtomicB
     let mut made = HashMap::new();
     let (mut said, mut sound, mut voice) = (None, None, None);
     let mut next = Instant::now();
+    #[cfg(test)]
+    let mut since = Instant::now();
     while !stop.load(Ordering::SeqCst) {
         let (at, more, aloud) = {
             let l = log.lock().unwrap();
@@ -190,7 +204,11 @@ pub fn ask(log: &Mutex<Log>, ready: Ready, to: SyncSender<Sound>, stop: &AtomicB
             break;
         }
         next += Duration::from_millis(20);
+        #[cfg(test)]
+        took(0, &mut since);
         std::thread::sleep(next.saturating_duration_since(Instant::now()));
+        #[cfg(test)]
+        took(1, &mut since);
     }
     Ok(())
 }

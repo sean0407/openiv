@@ -895,6 +895,8 @@ impl Listening<'_> {
             (feeder, asking(ready, self.log, stop))
         });
         let mut steady = pace::Level::default();
+        #[cfg(test)]
+        let mut since_last = Instant::now();
         while !stop.load(Ordering::SeqCst) && play.long.is_none_or(|l| talk.now() < l) {
             self.language(talk);
             let mut next = talk.next(LOOK);
@@ -913,6 +915,10 @@ impl Listening<'_> {
                 self.hear(talk, e)?;
                 (self.wake)();
                 next = talk.next(Duration::ZERO);
+            }
+            #[cfg(test)]
+            if asked.is_some() {
+                practice::took(2, &mut since_last);
             }
         }
         Ok(())
