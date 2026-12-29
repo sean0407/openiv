@@ -1476,6 +1476,7 @@ mod tests {
 
     #[test]
     fn the_page_before_an_interview_says_how_many_and_opens_the_list() {
+        crate::notice::for_tests::agreed();
         let home = Home::new();
         let mut st = State::new();
         st.for_test(cards());

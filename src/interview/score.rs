@@ -657,6 +657,7 @@ pub(crate) mod tests {
 
     /// Gives one reply after the other, the last one again and again.
     pub(crate) fn claude(replies: &[Reply]) -> Place {
+        crate::notice::for_tests::agreed();
         static N: AtomicUsize = AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!("openwhy-score-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1630,6 +1631,7 @@ pub(crate) mod tests {
 
     /// Which of the answers above, and its score.
     fn real(kind: usize) -> Score {
+        crate::notice::for_tests::agreed();
         let key = std::env::var("OPENWHY_SCORE_KEY").expect("OPENWHY_SCORE_KEY: an API key; this costs money");
         let dir = std::env::temp_dir().join(format!("openwhy-score-real-{}-{kind}", std::process::id()));
         let book = dir.join("claude.json");

@@ -1194,6 +1194,7 @@ mod tests {
     /// A stand-in for the API: gives `reply` to every call, and hands over
     /// what it was sent. And a setup that calls it, with a book of its own.
     fn api(limit: f64, reply: String) -> (std::sync::mpsc::Receiver<String>, coach::Setup) {
+        crate::notice::for_tests::agreed();
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/v1/messages", server.local_addr().unwrap());
@@ -1374,6 +1375,34 @@ mod tests {
         iv.look(look::Way::File("/nowhere.png".into()), Arc::new(|| {}));
         std::thread::sleep(Duration::from_millis(500));
         assert!(iv.log().look.problem.is_some() && sent.try_recv().is_err());
+    }
+
+    /// The notice and the terms: see `notice`.
+    #[test]
+    fn without_them_agreeing_an_interview_sends_neither_words_nor_pictures() {
+        use crate::notice::{Stop, for_tests::alone};
+        let a = alone();
+        let (sent, setup) = api(200.0, stream("Q: 幻覺\n- [1] 準確率 92%"));
+        let iv = with_coach(ASKS, ALL, setup);
+        iv.look(question(), Arc::new(|| {}));
+        let s = until(&iv, |s| matches!(s.ai, coach::Ai::Stopped(_) | coach::Ai::Failed(_)));
+        assert_eq!(s.ai, coach::Ai::Stopped(Stop::Unagreed.text().into()), "for good, and why");
+        iv.watch(Some(question()));
+        std::thread::sleep(Duration::from_millis(1500));
+        assert!(sent.try_recv().is_err());
+        let log = iv.log();
+        assert!(log.phase == Phase::Listening && log.shown.is_some() && log.coach.cost == 0.0, "the text and the cards go on");
+        drop(log);
+        drop(iv);
+        // One that is running isn't interrupted, whatever becomes of the file.
+        a.agree();
+        let (sent, setup) = api(200.0, stream("Q: 幻覺\n- [1] 準確率 92%"));
+        let iv = with_coach(ASKS, ALL, setup);
+        until(&iv, |s| s.cost > 0.0);
+        std::fs::write(crate::notice::file(), "{").unwrap();
+        while sent.try_recv().is_ok() {}
+        iv.look(question(), Arc::new(|| {}));
+        assert!(sent.recv_timeout(Duration::from_secs(5)).unwrap().contains("image/jpeg"));
     }
 
     /// Not even with the next question.

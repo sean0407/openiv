@@ -37,11 +37,13 @@ use crate::interview::vet::{self, Basic, Done, Finding, Vet};
 use crate::interview::voice::{self, Pace, Tone, Trial, Voice};
 use crate::interview::yours::{self, Ask, Choice, Desk, Offer, Pick, Place};
 use crate::interview::{Agreed, Consent, Interview, Lang, Line, Log, Phase, Plan, Source, Who};
+use crate::notice::{self, Now};
 use crate::settings::Settings;
 use crate::tcc::{self, Status};
 
 mod account_view;
 mod facts_view;
+mod notice_view;
 mod score_view;
 
 const ORANGE: Color32 = Color32::from_rgb(0xff, 0x95, 0x00);
@@ -97,6 +99,8 @@ pub struct State {
     #[allow(dead_code)]
     backend: Option<Backend>,
     account: account_view::Desk,
+    /// The privacy notice and the terms are in place of the pages: see `notice_view`.
+    notice: Option<notice_view::Shown>,
     /// The key being typed in; gone once it is in the keychain.
     key: String,
     key_problem: Option<String>,
@@ -140,6 +144,8 @@ pub struct State {
     way: Option<Way>,
     /// An area is being marked.
     marking: Option<Marking>,
+    /// In a low panel: why something isn't heard, in place of the words.
+    why: bool,
 }
 
 /// A display's picture, to mark an area on.
@@ -761,6 +767,7 @@ impl State {
             shown: false,
             backend: Backend::real(),
             account: account_view::Desk::default(),
+            notice: (to_ask() != Now::Agreed).then(Default::default),
             key: String::new(),
             key_problem: None,
             removing_key: false,
@@ -787,6 +794,7 @@ impl State {
             past_problem: None,
             way: None,
             marking: None,
+            why: false,
         }
     }
 
@@ -987,6 +995,8 @@ impl State {
         self.import = self.import.take().filter(|i| i.drafts.is_some());
         self.checking = self.checking.take().filter(|c| c.running.is_some() || c.typing(&self.cards));
         self.again();
+        // Without ticks.
+        self.notice = self.notice.take().map(|_| Default::default());
         self.shown = false;
     }
 
@@ -1034,7 +1044,7 @@ impl State {
         self.score = score::Auto::default();
         self.facts.again();
         (self.marking, self.asking, self.review, self.trial) = (None, None, None, None);
-        (self.review_saved, self.looking, self.deleting, self.past_problem) = (false, None, false, None);
+        (self.review_saved, self.looking, self.deleting, self.past_problem, self.why) = (false, None, false, None, false);
         self.key.clear();
         self.refresh();
         self.consent = Consent::default();
@@ -1187,70 +1197,76 @@ pub fn window(ui: &mut Ui, st: &mut State) {
             toolbar(ui, |ui| {
                 ui.label(RichText::new(t("Interview")).font(theme::semibold(BODY)));
                 ui.add_space(6.0);
-                if let Some(log) = &log {
-                    status(ui, log);
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| match log.as_ref().map(|l| &l.phase) {
-                    None if st.checking.is_some() => {
-                        // Leaving stops it, but it was paid for.
-                        let busy = st.checking.as_ref().is_some_and(|c| c.running.is_some());
-                        let ask = busy || st.checking.as_ref().is_some_and(|c| c.typing(&st.cards));
-                        let sure = st.leaving && ask;
-                        let b = ui.button(if sure { RichText::new(t(if busy { "Stop the check?" } else { "Leave without your answers?" })).color(ORANGE) } else { t("Back").into() });
-                        if b.clicked() && (sure || !ask) {
-                            (st.checking, st.leaving) = (None, false);
-                            st.refresh();
-                        } else if b.clicked() {
-                            st.leaving = true;
-                        } else if b.clicked_elsewhere() {
-                            st.leaving = false;
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    match log.as_ref().map(|l| &l.phase) {
+                        None if st.checking.is_some() => {
+                            // Leaving stops it, but it was paid for.
+                            let busy = st.checking.as_ref().is_some_and(|c| c.running.is_some());
+                            let ask = busy || st.checking.as_ref().is_some_and(|c| c.typing(&st.cards));
+                            let sure = st.leaving && ask;
+                            let b = ui.button(if sure { RichText::new(t(if busy { "Stop the check?" } else { "Leave without your answers?" })).color(ORANGE) } else { t("Back").into() });
+                            if b.clicked() && (sure || !ask) {
+                                (st.checking, st.leaving) = (None, false);
+                                st.refresh();
+                            } else if b.clicked() {
+                                st.leaving = true;
+                            } else if b.clicked_elsewhere() {
+                                st.leaving = false;
+                            }
+                        }
+                        None if st.import.is_some() => {
+                            let left = st.import.as_ref().is_some_and(Importing::undecided);
+                            let sure = st.leaving && left;
+                            let b = ui.button(if sure { RichText::new(t("Discard the drafts?")).color(ORANGE) } else { t("Back").into() });
+                            if b.clicked() && (sure || !left) {
+                                (st.import, st.leaving) = (None, false);
+                                st.refresh();
+                            } else if b.clicked() {
+                                st.leaving = true;
+                            } else if b.clicked_elsewhere() {
+                                st.leaving = false;
+                            }
+                        }
+                        None if st.looking.is_some() => {
+                            if ui.button(t("Back")).clicked() {
+                                st.looking = st.looking.flatten().map(|_| None);
+                                (st.deleting, st.past_problem) = (false, None);
+                            }
+                        }
+                        None if st.facts.open => {
+                            if ui.button(t("Back")).clicked() {
+                                st.facts.close();
+                            }
+                        }
+                        None => {}
+                        Some(Phase::Ended(_)) => {
+                            if ui.button(t("New Interview")).on_hover_text(t("Clears this one's text. The next one needs its own consent.")).clicked() {
+                                st.again();
+                            }
+                        }
+                        Some(Phase::Stopping) => {
+                            ui.add_enabled(false, Button::new(t("End")));
+                        }
+                        Some(_) => {
+                            if ui.button(t("End")).clicked()
+                                && let Some(l) = &st.live
+                            {
+                                l.stop();
+                            }
                         }
                     }
-                    None if st.import.is_some() => {
-                        let left = st.import.as_ref().is_some_and(Importing::undecided);
-                        let sure = st.leaving && left;
-                        let b = ui.button(if sure { RichText::new(t("Discard the drafts?")).color(ORANGE) } else { t("Back").into() });
-                        if b.clicked() && (sure || !left) {
-                            (st.import, st.leaving) = (None, false);
-                            st.refresh();
-                        } else if b.clicked() {
-                            st.leaving = true;
-                        } else if b.clicked_elsewhere() {
-                            st.leaving = false;
-                        }
-                    }
-                    None if st.looking.is_some() => {
-                        if ui.button(t("Back")).clicked() {
-                            st.looking = st.looking.flatten().map(|_| None);
-                            (st.deleting, st.past_problem) = (false, None);
-                        }
-                    }
-                    None if st.facts.open => {
-                        if ui.button(t("Back")).clicked() {
-                            st.facts.close();
-                        }
-                    }
-                    None => {}
-                    Some(Phase::Ended(_)) => {
-                        if ui.button(t("New Interview")).on_hover_text(t("Clears this one's text. The next one needs its own consent.")).clicked() {
-                            st.again();
-                        }
-                    }
-                    Some(Phase::Stopping) => {
-                        ui.add_enabled(false, Button::new(t("End")));
-                    }
-                    Some(_) => {
-                        if ui.button(t("End")).clicked()
-                            && let Some(l) = &st.live
-                        {
-                            l.stop();
-                        }
+                    // What the button leaves, in two lines if one is too short.
+                    if let Some(log) = &log {
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| status(ui, log));
                     }
                 });
             });
         });
     if log.as_ref().is_some_and(|l| l.phase != Phase::Listening) {
         st.marking = None;
+    }
+    if log.is_none() && noticed(ui, st) {
+        return;
     }
     // A practice that was being thought of doesn't begin behind another page.
     if log.is_some() || st.import.is_some() || st.looking.is_some() || st.checking.is_some() || st.facts.open {
@@ -1270,6 +1286,51 @@ pub fn window(ui: &mut Ui, st: &mut State) {
     }
 }
 
+/// Whether they have agreed, as far as the window goes: one of a script only asks if
+/// it is told to.
+fn to_ask() -> Now {
+    if super::scripted() && notice::made_up().is_none() { Now::Agreed } else { notice::now() }
+}
+
+/// The privacy notice and the terms, in place of all else: then it returns true. Or that
+/// nothing goes without them.
+fn noticed(ui: &mut Ui, st: &mut State) -> bool {
+    let now = to_ask();
+    let Some(shown) = &mut st.notice else {
+        if now != Now::Agreed {
+            let frame = egui::Frame::NONE.fill(theme::pal(ui).sidebar).inner_margin(Margin { left: 16, right: 16, top: 4, bottom: 8 });
+            if egui::Panel::top("interview-notice").frame(frame).show(ui, |ui| notice_view::strip(ui, now)).inner {
+                st.notice = Some(Default::default());
+            }
+        }
+        return false;
+    };
+    // They agreed to these, and it is used: nothing has changed.
+    let now = if now == Now::Agreed { Now::Ask { again: false } } else { now };
+    let real = notice::real();
+    match notice_view::page(ui, shown, now, &real.texts()) {
+        Some(notice_view::Click::Agree) => {
+            let signed_in = st.backend.as_ref().filter(|b| b.account().signed_in());
+            match real.agree(shown.ticked, signed_in.is_some()) {
+                Ok(()) => {
+                    if let Some(b) = signed_in {
+                        b.tell_agreed();
+                    }
+                    st.notice = None;
+                    st.refresh();
+                }
+                Err(e) => {
+                    eprintln!("rec: agreement.json can't be written: {e:#}");
+                    shown.unsaved = true;
+                }
+            }
+        }
+        Some(notice_view::Click::NotNow) => st.notice = None,
+        None => {}
+    }
+    true
+}
+
 fn status(ui: &mut Ui, log: &Log) {
     let gray = theme::pal(ui).secondary;
     let (text, color) = match &log.phase {
@@ -1284,7 +1345,7 @@ fn status(ui: &mut Ui, log: &Log) {
         Phase::Ended(None) => (t("Ended").to_string(), gray),
         Phase::Ended(Some(_)) => (t("Stopped by a problem").to_string(), ORANGE),
     };
-    ui.label(RichText::new(text).font(theme::semibold(SECONDARY + 1.0)).color(color));
+    ui.add(Label::new(RichText::new(text).font(theme::semibold(SECONDARY + 1.0)).color(color)).wrap());
 }
 
 /// For whatever the window asks Claude itself.
@@ -1448,7 +1509,7 @@ fn voicing(ui: &mut Ui, st: &mut State) {
     let label = 76.0;
     w::field(ui, "Voice", label, |ui| {
         let shown = now.as_ref().map_or(auto.clone(), |v| voice_name(v, lang));
-        egui::ComboBox::from_id_salt("voice").width(ui.available_width()).truncate().icon(w::popup_chevrons).selected_text(shown).show_ui(ui, |ui| {
+        egui::ComboBox::from_id_salt("voice").width(ui.available_width()).wrap().icon(w::popup_chevrons).selected_text(shown).show_ui(ui, |ui| {
             ui.set_max_width(320.0);
             if ui.add(Button::selectable(now.is_none(), auto.as_str()).truncate()).clicked() {
                 *say.picked(lang) = None;
@@ -1837,7 +1898,9 @@ fn prepare(ui: &mut Ui, st: &mut State) {
             st.guess();
             heading(ui, "What should Claude read on the screen?");
             w::card(ui, |ui| {
-                ways(ui, st, ui.available_width());
+                if let Some(name) = ways(ui, st, ui.available_width()) {
+                    long_name(ui, &name);
+                }
                 w::hint(ui, "During the interview press Read Screen or ⌃⌥S. You can change this then, too.");
             });
         }
@@ -2659,12 +2722,12 @@ fn noted(ui: &mut Ui, m: &mut Memory) {
                         gone = Some(n);
                     }
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        ui.add(Label::new(RichText::new(&f.label).font(theme::semibold(SECONDARY + 1.0))).truncate());
+                        ui.add(Label::new(RichText::new(&f.label).font(theme::semibold(SECONDARY + 1.0))).wrap());
                     });
                 });
             });
             if !f.about.is_empty() {
-                ui.add(Label::new(RichText::new(tf("Project (stays on this Mac): {}", &[&f.about])).size(SECONDARY).color(p.secondary)).truncate());
+                ui.add(Label::new(RichText::new(tf("Project (stays on this Mac): {}", &[&f.about])).size(SECONDARY).color(p.secondary)).wrap());
             }
             ScrollArea::vertical().id_salt(("noted", &f.label)).max_height(180.0).show(ui, |ui| {
                 let id = field(f.id);
@@ -2709,11 +2772,13 @@ fn noted(ui: &mut Ui, m: &mut Memory) {
         if places.iter().any(|p| p.was.is_some()) && ui.button(t(if m.reveal { "Hide What It Was" } else { "Show What It Was" })).clicked() {
             m.reveal = !m.reveal;
         }
-        ScrollArea::vertical().id_salt("places").max_height(260.0).show(ui, |ui| {
+        // Where a name takes two lines, as many places show as elsewhere.
+        let room = if ui.available_width() < 380.0 { 300.0 } else { 260.0 };
+        ScrollArea::vertical().id_salt("places").max_height(room).show(ui, |ui| {
             for place in places.iter().take(m.listed) {
                 w::divider(ui);
                 let label = if place.label.is_empty() { t("an answer you pasted") } else { &place.label };
-                ui.add(Label::new(RichText::new(tf("{}, line {}", &[&label, &place.line.to_string()])).size(SECONDARY).color(p.secondary)).truncate());
+                ui.add(Label::new(RichText::new(tf("{}, line {}", &[&label, &place.line.to_string()])).size(SECONDARY).color(p.secondary)).wrap());
                 ui.add(Label::new(RichText::new(&place.around).size(SECONDARY + 1.0)).wrap());
                 let Some(was) = &place.was else {
                     ui.add(Label::new(RichText::new(t("A real key by its form, or an address with a password: it can't be put back.")).size(SECONDARY).color(p.secondary)).wrap());
@@ -2767,14 +2832,14 @@ fn remembered(ui: &mut Ui, m: &mut Memory) {
                         let mut changed = ui.add_enabled(ok, egui::Checkbox::without_text(&mut on)).changed();
                         let r = ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 1.0;
-                            ui.add(Label::new(RichText::new(&f.name).size(BODY)).selectable(false).truncate());
+                            ui.add(Label::new(RichText::new(&f.name).size(BODY)).selectable(false).wrap());
                             let kb = f.size.div_ceil(1000).to_string();
                             let size = tf(if f.too_big() { "{} KB, too big" } else { "{} KB" }, &[&kb]);
                             let mut about = [f.source().as_str(), &past::date(f.at), &size].join(" · ");
                             if read {
                                 about = [t("Read, see below"), &about].join(" · ");
                             }
-                            ui.add(Label::new(RichText::new(about).size(SECONDARY).color(p.secondary)).selectable(false).truncate());
+                            ui.add(Label::new(RichText::new(about).size(SECONDARY).color(p.secondary)).selectable(false).wrap());
                         });
                         // The words too, as anywhere on a Mac.
                         if ok && r.response.interact(Sense::click()).clicked() {
@@ -2839,7 +2904,7 @@ fn drafts(ui: &mut Ui, st: &mut State, i: &mut Importing, over: &mut bool) {
         if let Some(added) = i.done.get(&n) {
             let title = if d.card.title.is_empty() { t("No title") } else { &d.card.title };
             let text = if *added { tf("Added: {}", &[&title]) } else { tf("Left out: {}", &[&title]) };
-            ui.add(Label::new(RichText::new(text).size(SECONDARY + 1.0).color(p.secondary)).truncate());
+            ui.add(Label::new(RichText::new(text).size(SECONDARY + 1.0).color(p.secondary)).wrap());
             ui.add_space(6.0);
             continue;
         }
@@ -3051,7 +3116,7 @@ fn checking(ui: &mut Ui, st: &mut State) {
                         }
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                             let text = if f.done == Done::Added { tf("Added: {}", &[&f.quote]) } else { tf("Left as it is: {}", &[&f.quote]) };
-                            ui.add(Label::new(RichText::new(text).size(SECONDARY + 1.0).color(p.secondary)).truncate());
+                            ui.add(Label::new(RichText::new(text).size(SECONDARY + 1.0).color(p.secondary)).wrap());
                         });
                     });
                 }
@@ -3185,12 +3250,12 @@ fn finding(ui: &mut Ui, cards: &mut Vec<Card>, locked: bool, c: &mut Checking, n
     done
 }
 
-/// Choose what Claude reads.
-fn ways(ui: &mut Ui, st: &mut State, width: f32) {
+/// Choose what Claude reads. Returns the name of it if the box is too narrow for that.
+fn ways(ui: &mut Ui, st: &mut State, width: f32) -> Option<String> {
     let displays = look::displays();
-    let name = |id: u32| displays.iter().position(|d| d.0 == id).map_or(t("a screen that is gone").to_string(), |i| tf("Screen {}", &[&(i + 1).to_string()]));
+    let name = |id: u32| displays.iter().position(|d| d.0 == id).map_or(t("a lost screen").to_string(), |i| tf("Screen {}", &[&(i + 1).to_string()]));
     let current = match &st.way {
-        None => t("Choose what to read…").to_string(),
+        None => t("Pick what to read…").to_string(),
         Some(Way::Window(_, label)) => label.clone(),
         Some(Way::Area(id, _)) => tf("Part of {}", &[&name(*id)]),
         Some(Way::Display(id)) => tf("All of {}", &[&name(*id)]),
@@ -3220,6 +3285,21 @@ fn ways(ui: &mut Ui, st: &mut State, width: f32) {
     if st.way != was {
         changed(st);
     }
+    let s = ui.spacing();
+    let room = width - 2.0 * s.button_padding.x - s.icon_spacing - s.icon_width;
+    let long = ui.painter().layout_no_wrap(current.clone(), egui::TextStyle::Button.resolve(ui.style()), Color32::PLACEHOLDER).size().x > room;
+    long.then_some(current)
+}
+
+/// The name of what is read, below its box: in two lines, without its middle if that is
+/// still too long. Names of windows often differ at the end.
+fn long_name(ui: &mut Ui, name: &str) {
+    let color = theme::pal(ui).secondary;
+    let fits = |s: &str| ui.painter().layout(s.into(), egui::FontId::proportional(SECONDARY), color, ui.available_width()).rows.len() <= 2;
+    let all: Vec<char> = name.chars().collect();
+    let part = |n: usize| all[..n.div_ceil(2)].iter().chain(&['…']).chain(&all[all.len() - n / 2..]).collect::<String>();
+    let name = if fits(name) { name.into() } else { part((1..all.len()).collect::<Vec<_>>().partition_point(|n| fits(&part(*n)))) };
+    ui.add(Label::new(RichText::new(name).size(SECONDARY).color(color)).wrap());
 }
 
 /// What is watched is another thing now.
@@ -3234,7 +3314,7 @@ fn reader(ui: &mut Ui, st: &mut State, log: &Log) {
     let p = theme::pal(ui);
     egui::Panel::top("interview-screen").frame(egui::Frame::NONE.fill(p.window).inner_margin(Margin::symmetric(16, 8))).show(ui, |ui| {
         let ready = st.may_look();
-        ui.horizontal(|ui| {
+        let long = ui.horizontal(|ui| {
             let b = Button::new(t(if log.look.busy { "Reading…" } else { "Read Screen" }));
             if ui.add_enabled(ready && !log.look.busy, b).on_hover_text("⌃⌥S").clicked() {
                 st.look();
@@ -3250,9 +3330,12 @@ fn reader(ui: &mut Ui, st: &mut State, log: &Log) {
                 }
                 let auto = RichText::new(t("Auto")).size(SECONDARY + 1.0).color(if on { ORANGE } else { p.text });
                 ui.label(auto).on_hover_text(t("Reads it by itself when it changes, at most every 10 seconds. Off again after each interview."));
-                ways(ui, st, ui.available_width());
-            });
-        });
+                ways(ui, st, ui.available_width())
+            }).inner
+        }).inner;
+        if let Some(name) = long {
+            long_name(ui, &name);
+        }
         let say = |ui: &mut Ui, text: String, color: Color32| {
             ui.add_space(2.0);
             ui.add(Label::new(RichText::new(text).size(SECONDARY).color(color)).wrap());
@@ -3396,6 +3479,24 @@ fn running(ui: &mut Ui, st: &mut State, log: &Log) {
         .exact_size(height)
         .frame(egui::Frame::NONE.fill(p.window).inner_margin(Margin::symmetric(16, 10)))
         .show(ui, |ui| {
+            let why: Vec<(&str, String)> = [
+                log.mine.problem.as_ref().map(|e| ("Your microphone isn't heard", tf("Your microphone isn't heard: {}", &[&t(e)]))),
+                log.lang_problem.as_ref().map(|e| ("The language didn't change", tf("The language stays as it was: {}", &[&t(e)]))),
+            ].into_iter().flatten().collect();
+            // A low panel only names them, in place of its title.
+            let named = height < 140.0 && !why.is_empty();
+            st.why &= named;
+            // It scrolls if it is longer than its room, and shows that it does.
+            let say_why = |ui: &mut Ui, room: f32| {
+                ui.spacing_mut().scroll.dormant_handle_opacity = 0.6;
+                ScrollArea::vertical().id_salt("why").auto_shrink([false, true]).max_height(room).min_scrolled_height(0.0).show(ui, |ui| {
+                    // Beside its bar, not under it.
+                    ui.set_max_width(ui.available_width() - 8.0);
+                    for (_, e) in &why {
+                        ui.add(Label::new(RichText::new(e).size(SECONDARY).color(ORANGE)).wrap());
+                    }
+                });
+            };
             ui.allocate_ui_with_layout(vec2(ui.available_width(), 28.0), Layout::right_to_left(Align::Center), |ui| {
                 if log.phase == Phase::Listening {
                     ui.allocate_ui_with_layout(vec2(132.0, 28.0), Layout::left_to_right(Align::Center), |ui| {
@@ -3407,22 +3508,43 @@ fn running(ui: &mut Ui, st: &mut State, log: &Log) {
                         }
                     });
                 }
+                let changes = log.want != log.lang;
+                let text = match changes {
+                    true if log.fetching => "Downloading the language…",
+                    true => "Changing the language…",
+                    false if log.mine.on => "The conversation",
+                    false => "What they say",
+                };
+                if named {
+                    // As narrow as leaves the longest of these whole in the smallest window.
+                    (ui.spacing_mut().button_padding.x, ui.spacing_mut().item_spacing.x) = (4.0, 3.0);
+                    if ui.button(RichText::new(t(if st.why { "Hide" } else { "Why?" })).size(SECONDARY)).clicked() {
+                        st.why = !st.why;
+                    }
+                    ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        let lines: Vec<_> = why.iter().map(|(short, _)| (*short, ORANGE)).chain(changes.then_some((text, p.secondary))).collect();
+                        // One or two, in the middle.
+                        ui.add_space(14.0 - 7.0 * lines.len() as f32);
+                        for (line, color) in lines {
+                            ui.add(Label::new(RichText::new(t(line)).size(SECONDARY).color(color)).truncate());
+                        }
+                    });
+                    return;
+                }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    let text = match log.want != log.lang {
-                        true if log.fetching => "Downloading the language…",
-                        true => "Changing the language…",
-                        false if log.mine.on => "The conversation",
-                        false => "What they say",
-                    };
                     ui.add(Label::new(RichText::new(t(text)).font(theme::semibold(SECONDARY)).color(p.secondary)).truncate());
                 });
             });
             ui.add_space(4.0);
-            if let Some(e) = &log.lang_problem {
-                ui.add(Label::new(RichText::new(tf("The language stays as it was: {}", &[&t(e)])).size(SECONDARY).color(ORANGE)).truncate()).on_hover_text(t(e));
+            if named && st.why {
+                let room = ui.available_height();
+                return say_why(ui, room);
             }
-            if let Some(e) = &log.mine.problem {
-                ui.add(Label::new(RichText::new(tf("Your microphone isn't heard: {}", &[&t(e)])).size(SECONDARY).color(ORANGE)).truncate()).on_hover_text(t(e));
+            if !named && !why.is_empty() {
+                // Two lines of the words stay below it.
+                let room = ui.available_height() - 40.0;
+                ui.scope(|ui| say_why(ui, room));
             }
             // However low it is, it stays inside the panel.
             ScrollArea::vertical().auto_shrink(false).min_scrolled_height(0.0).stick_to_bottom(true).show(ui, |ui| {
@@ -3518,10 +3640,19 @@ fn account(st: &mut State) {
 /// The key, the model and the money; with a service the account, and no money.
 fn claude(ui: &mut Ui, st: &mut State) {
     account(st);
+    if st.backend.is_some() && notice::real().left_behind() {
+        warning(ui, t(notice::LEFT_BEHIND));
+        ui.add_space(6.0);
+    }
     w::card(ui, |ui| {
         if let Some(b) = &st.backend {
-            if let Some(signed_in) = account_view::show(ui, &mut st.account.shown).and_then(|c| st.account.act(c, b)) {
-                st.has_key = signed_in;
+            match account_view::show(ui, &mut st.account.shown) {
+                Some(account_view::Click::SignIn) if notice::at_the_door() != Now::Agreed => st.notice = Some(Default::default()),
+                click => {
+                    if let Some(signed_in) = click.and_then(|c| st.account.act(c, b)) {
+                        st.has_key = signed_in;
+                    }
+                }
             }
         } else if st.has_key {
             w::row(ui, "API key: in the keychain", |ui| {
@@ -3632,7 +3763,7 @@ fn suggests(ui: &mut Ui, c: &Shown, sent: &[Card]) -> bool {
         // It is trying again.
         Ai::Failed(_) if c.thinking => {}
         Ai::Failed(e) => trouble(ui, silent(e)),
-        Ai::Stopped(e) if Trouble::says(e) => trouble(ui, t(e).into()),
+        Ai::Stopped(e) if Trouble::says(e) => trouble(ui, t(notice::while_it_runs(e)).into()),
         Ai::Stopped(e) => trouble(ui, tf("Claude is off: {}", &[&t(e)])),
     }
     let mut more = false;
@@ -3878,6 +4009,8 @@ mod tests {
     use super::*;
     use crate::interview::yours::stand::{Stand, until};
     use crate::interview::yours::{Ask, Pick};
+
+    mod fits;
 
     #[test]
     fn an_address_is_told_from_a_description() {
@@ -4521,17 +4654,18 @@ mod tests {
     }
 
     /// The thread in the background holds the other end of the flag.
+    /// Without a sleep: a Mac makes one of 2 ms up to 27 ms long.
     fn ends(halt: Arc<AtomicBool>) -> Duration {
         let at = Instant::now();
         while Arc::strong_count(&halt) > 1 && at.elapsed() < Duration::from_secs(60) {
-            std::thread::sleep(Duration::from_millis(2));
+            std::thread::yield_now();
         }
         at.elapsed()
     }
 
     #[test]
     fn a_scan_can_be_cancelled_and_ends_with_the_window() {
-        let long = "我帶過 25 人的門市團隊，負責 a1 b2 c3 的盤點 key=。\n".repeat(3_000);
+        let long = "我帶過 25 人的門市團隊，負責 a1 b2 c3 的盤點 key=。\n".repeat(30_000);
         let start = |st: &mut State| {
             let i = st.import.as_mut().unwrap();
             i.send();
@@ -4545,7 +4679,7 @@ mod tests {
             (st.has_key, st.import) = (true, Some(i));
             st
         };
-        // How long it takes when nobody stops it.
+        // How long it takes when nobody stops it: a lot longer than to stop.
         let mut st = page(&long);
         let at = Instant::now();
         start(&mut st);
@@ -4556,7 +4690,7 @@ mod tests {
         let halt = start(&mut st);
         st.import.as_mut().unwrap().cancel();
         let took = ends(halt);
-        assert!(took * 3 < whole, "{took:?} of {whole:?}");
+        assert!(took * 10 < whole, "{took:?} of {whole:?}");
         let i = st.import.as_ref().unwrap();
         assert!(i.memory.as_ref().unwrap().scan.is_none() && i.memory.as_ref().unwrap().notes.pasted.text == long && i.problem.as_deref().is_some_and(|p| p.starts_with("Stopped")));
         // The window closes.
@@ -4564,7 +4698,7 @@ mod tests {
         st.closed();
         assert!(st.import.is_none());
         let took = ends(halt);
-        assert!(took * 3 < whole, "{took:?} of {whole:?}");
+        assert!(took * 10 < whole, "{took:?} of {whole:?}");
         // The button, on either page.
         let (mut st, _tx) = scanning(LONG);
         let shown = pressed(360.0, "取消", |ui| importing(ui, &mut st));

@@ -102,9 +102,10 @@
 //! languages, and none before it. The microphone's hears the new language from
 //! then on, while the old one still writes its last words. The shared part has
 //! two ways:
-//! - `set_lang`: the last 10 s are heard again, on both sides, and the lines
-//!   since then are "void". That is more than today: every line of those 10 s
-//!   would be there twice, on the screen, in the saved text and for Claude.
+//! - `set_lang`: the last 10 s are heard again, on both sides, and a sentence
+//!   that isn't settled yet from its beginning, up to 30 s. The lines since then
+//!   are "void". That is more than today: every line of those 10 s would be
+//!   there twice, on the screen, in the saved text and for Claude.
 //! - `set_lang_from_now`: all lines stay, nothing is heard again, and the words
 //!   may stop for 4.5 s. The question that made the person change the language
 //!   would get no answer.
@@ -141,8 +142,9 @@
 //! that `run` hands over keeps the reason ([`Quick::why`]).
 //!
 //! One thing is worse, and only the shared part could change it: today a last
-//! line of up to 30 s is heard again. It hears no more than 10 s, and none of a
-//! sentence that began before that: that one is there in the old language only.
+//! line of up to 30 s is heard again. So is one that they are still saying, but
+//! one that is settled only if it began in the last 10 s: else it is there in the
+//! old language only.
 //!
 //! **A transcriber that crashes.** Today theirs ends the interview and says why,
 //! the person's own only that side. The same then. Neither starts it again.
@@ -1040,6 +1042,10 @@ mod stand_in {
         child: Arc<Mutex<Child>>,
         sound: Option<Sender<Vec<f32>>>,
         heard: Arc<Mutex<Vec<Heard>>>,
+        /// Whether it got any sound. Before that it has no words, whatever the script
+        /// says, as no engine has: a session takes words of nothing for none, and
+        /// they are gone once the language changes.
+        fed: bool,
         gone: Receiver<()>,
     }
 
@@ -1086,12 +1092,13 @@ mod stand_in {
                 h.lock().unwrap().push(Heard::Failed(Why::Failed(format!("the transcriber stopped ({status})"))));
                 drop(working);
             });
-            Ok(Box::new(Program { child, sound: Some(sound), heard, gone }))
+            Ok(Box::new(Program { child, sound: Some(sound), heard, fed: false, gone }))
         }
     }
 
     impl Hearing for Program {
         fn push(&mut self, samples: &[f32]) -> Result<()> {
+            self.fed |= !samples.is_empty();
             if self.sound.as_ref().is_none_or(|s| s.send(samples.to_vec()).is_err()) {
                 // Why is among what it said, in a moment.
                 let _ = self.gone.recv_timeout(Duration::from_secs(1));
@@ -1104,7 +1111,10 @@ mod stand_in {
         }
 
         fn poll(&mut self) -> Vec<Heard> {
-            std::mem::take(&mut self.heard.lock().unwrap())
+            let mut heard = self.heard.lock().unwrap();
+            let words = heard.iter().position(|h| !self.fed && matches!(h, Heard::Partial(..) | Heard::Final(..)));
+            let some = words.unwrap_or(heard.len());
+            heard.drain(..some).collect()
         }
 
         fn finish(mut self: Box<Self>) -> Vec<Heard> {

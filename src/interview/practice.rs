@@ -371,6 +371,7 @@ mod tests {
     #[test]
     #[ignore = "asks Claude five times and costs money: needs OPENWHY_PRACTICE_KEY, OPENWHY_PRACTICE_CASES and OPENWHY_PRACTICE_OUT"]
     fn real_questions_fit_each_job() {
+        crate::notice::for_tests::agreed();
         match each_job(|n| std::env::var(n).ok(), "https://api.anthropic.com/v1/messages", MOST) {
             Ok(said) => println!("{}", said.join("\n")),
             Err(e) => panic!("{e}"),

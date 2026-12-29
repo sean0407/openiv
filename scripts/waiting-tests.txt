@@ -1,0 +1,45 @@
+# Tests that take 5 to 36 seconds and spend them waiting: for an answer that
+# doesn't come, or a limit. scripts/test.sh runs eight of them at once, each as a
+# program of its own. The longest first. Not here: a test with a limit of less than
+# about a second, one that measures speed, plays, records or draws, or
+# comes back to a port it gave up.
+interview::tests::when_claude_fails_the_interview_goes_on
+interview::facts::tests::all_that_goes_out_keeps_the_talk_and_not_the_secrets
+interview::facts::tests::nothing_secret_goes_along_with_a_live_question
+interview::batch::tests::it_stops_before_a_call_that_could_be_too_much
+interview::service::tests::making_room_after_it_was_told_has_no_time_of_its_own
+interview::batch::tests::the_key_is_read_once_and_no_question_knows_of_another
+interview::batch::tests::nothing_is_asked_before_they_agree
+interview::tests::nothing_is_sent_without_consent_or_beyond_the_limit
+interview::tests::more_words_dont_take_the_answer_away
+interview::tests::no_picture_without_consent_to_it
+interview::service::tests::a_session_that_is_over_is_only_followed_by_another_if_they_want_it
+interview::tests::talk_after_a_question_isnt_asked_about_over_and_over
+interview::tests::without_the_other_language_it_goes_on
+interview::service::tests::a_session_is_asked_for_with_the_same_id_until_it_is_there
+interview::score::tests::what_cant_be_read_is_asked_for_once_more_and_no_more
+interview::tests::the_screen_is_only_watched_when_told
+interview::tests::without_them_agreeing_an_interview_sends_neither_words_nor_pictures
+interview::tests::a_watched_picture_is_gone_once_it_is_turned_off
+interview::facts::tests::a_confirmed_fact_is_used_and_one_that_isnt_never
+interview::tests::a_watched_picture_comes_after_the_question_before_it
+interview::tests::a_picture_is_tried_once_more
+interview::score::tests::without_consent_nothing_is_sent_and_nothing_written
+notice::told_tests::what_is_told_by_the_way_ends_with_the_sign_in
+interview::service::tests::too_fast_waits_as_long_as_it_is_told
+interview::facts::tests::a_no_before_the_words_cant_be_left_out
+interview::tests::a_picture_of_another_place_is_gone
+interview::score::tests::with_little_time_left_it_says_why_instead_of_trying_again
+interview::service::tests::an_answer_that_breaks_off_is_asked_for_once_more
+interview::tests::a_question_brings_points_from_the_cards
+interview::service::tests::a_question_goes_again_with_a_renewed_sign_in
+interview::service::tests::a_session_that_may_be_open_keeps_its_id
+interview::service::tests::nobody_says_an_account_is_deleted_or_not_before_that_is_known
+interview::tests::the_language_changes_while_it_listens
+interview::tests::an_answer_cut_short_counts_in_full
+interview::score::tests::a_few_things_to_list_are_no_made_up_numbers
+interview::score::tests::an_answer_is_more_than_getting_from_one_question_to_the_next
+interview::facts::tests::during_an_interview_it_is_said_once_that_something_didnt_go
+interview::tests::a_stuck_transcriber_can_be_stopped
+notice::told_tests::whatever_the_service_says_to_it_the_session_isnt_asked_for_again
+interview::service::tests::an_interview_that_is_refused_at_first_has_its_answer_and_costs_one
