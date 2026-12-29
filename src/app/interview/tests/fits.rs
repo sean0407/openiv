@@ -506,6 +506,8 @@ fn files(name: &str) -> (std::path::PathBuf, State) {
 /// The last page before it goes.
 #[test]
 fn the_page_with_all_that_goes_fits() {
+    // By itself: not only while another test's person has.
+    crate::notice::for_tests::agreed();
     let mut st = last_page(&[QUESTION, ANSWER, CORPORATION, WORD, ADDRESS].join("\n"));
     st.import.as_mut().unwrap().problem = Some("Stopped. Nothing was sent.".into());
     Page { name: "goes", sizes: &LOW, fields: &[], must: &[WORD, ADDRESS] }.fits(&mut st);
